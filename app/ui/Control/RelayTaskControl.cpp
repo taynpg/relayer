@@ -55,9 +55,10 @@ StatusStyle statusStyle(RelayTaskControl::Status status)
 }
 
 // 列布局。与 v1 的"序号/名称/大小/状态/速度/用时"相比：速度与用时
-// 合并进"进度"（v2 的单文件进度由 CoreService 100ms 一次直接给，
-// 平均速度与用时在日志里，表格不重复展示），新增"对端"与"相对目录"
-// ——v2 每行可指定对端与落点，这是对照表带来的新能力，得看得见。
+// 合并进"进度"（v2 的单文件进度由 CoreService 100ms 一次直接给），
+// 新增"对端"与"相对目录"——v2 每行可指定对端与落点，这是对照表带来的
+// 新能力，得看得见；另有"平均速度"（当前速度是 1 秒窗口的快照，总会
+// 上下浮动，判断"这条线到底多快"要看平均值）。
 enum Column {
     kColIndex = 0,
     kColName,
@@ -66,6 +67,7 @@ enum Column {
     kColSize,
     kColStatus,
     kColProgress,
+    kColAvgSpeed,
     kColCount,
 };
 
@@ -133,7 +135,7 @@ void RelayTaskControl::buildLayout()
     table_->setColumnCount(kColCount);
     table_->setHorizontalHeaderLabels({QStringLiteral("序号"), QStringLiteral("名称"), QStringLiteral("对端"),
                                        QStringLiteral("相对目录"), QStringLiteral("大小"), QStringLiteral("状态"),
-                                       QStringLiteral("进度")});
+                                       QStringLiteral("进度"), QStringLiteral("平均速度")});
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->verticalHeader()->setVisible(false);
@@ -144,6 +146,7 @@ void RelayTaskControl::buildLayout()
     table_->setColumnWidth(kColSize, 90);
     table_->setColumnWidth(kColStatus, 70);
     table_->setColumnWidth(kColProgress, 150);
+    table_->setColumnWidth(kColAvgSpeed, 100);
     table_->horizontalHeader()->setSectionResizeMode(kColName, QHeaderView::Stretch);
     table_->horizontalHeader()->setStretchLastSection(false);
 
@@ -293,6 +296,7 @@ void RelayTaskControl::startTasks(const RelayTaskItems& items, const ConnInfo& c
     active_.clear();
     trackers_.clear();
     progressText_.clear();
+    avgText_.clear();
     updateButtons();
     emit logMessage(QStringLiteral("[任务] 开始：%1 个文件\n").arg(rows_.size()));
     fillWindow();
@@ -492,12 +496,16 @@ void RelayTaskControl::onSendTaskProgress(qint64 taskId, quint64 bytesDone, quin
     }
     // 每行一个 tracker：并发时共用一份会把别的任务的速率画到这一行上。
     progressText_[row] = trackers_[row].update(bytesDone, bytesTotal, bytesPerSecond);
+    avgText_[row] = trackers_[row].averageText();
     const int viewRow = viewRowOf(row);
     if (viewRow < 0) {
         return;   // 不在当前页：文本已存，切页时 fillRow 会取
     }
     if (auto* it = table_->item(viewRow, kColProgress)) {
         it->setText(progressText_.value(row));
+    }
+    if (auto* it = table_->item(viewRow, kColAvgSpeed)) {
+        it->setText(avgText_.value(row));
     }
 }
 
@@ -534,6 +542,7 @@ void RelayTaskControl::onRetryFailed()
     active_.clear();
     trackers_.clear();
     progressText_.clear();
+    avgText_.clear();
     updateButtons();
     emit logMessage(QStringLiteral("[任务] 重传失败项\n"));
     fillWindow();
@@ -551,6 +560,7 @@ void RelayTaskControl::onClearClicked()
     }
     rows_.clear();
     progressText_.clear();
+    avgText_.clear();
     page_ = 0;
     renderPage();
     updateSummary();
@@ -623,6 +633,7 @@ void RelayTaskControl::fillRow(int viewRow, int modelRow)
     // 进度按模型行的文本恢复：翻到别的页再翻回来不该是空白，
     // 也不该等下一次 100ms 回调才填上。
     table_->setItem(viewRow, kColProgress, mkItem(progressText_.value(modelRow)));
+    table_->setItem(viewRow, kColAvgSpeed, mkItem(avgText_.value(modelRow)));
 }
 
 void RelayTaskControl::renderPage()

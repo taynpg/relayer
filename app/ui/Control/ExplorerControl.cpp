@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <memory>
 
+#include "Base/InputDialog.h"
 #include "Base/MenuIcons.h"
 #include "model/PathText.h"
 #include "relayer/cli/Client.h"
@@ -951,8 +952,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
         [this, absPath, name]() {
             bool ok = false;
             const QString newName =
-                QInputDialog::getText(this, QStringLiteral("重命名"), QStringLiteral("新名字"), QLineEdit::Normal, name, &ok)
-                    .trimmed();
+                relayer::app::askText(this, QStringLiteral("重命名"), QStringLiteral("新名字"), name, &ok).trimmed();
             if (!ok || newName.isEmpty() || newName == name) {
                 return;
             }
@@ -1142,8 +1142,7 @@ void ExplorerControl::onRename(int row)
     const QString oldName = table_->item(row, toInt(ExpColumn::Name))->text();
     bool ok = false;
     const QString newName =
-        QInputDialog::getText(this, QStringLiteral("重命名"), QStringLiteral("请输入新文件名"), QLineEdit::Normal, oldName, &ok)
-            .trimmed();
+        relayer::app::askText(this, QStringLiteral("重命名"), QStringLiteral("请输入新文件名"), oldName, &ok).trimmed();
     if (!ok || newName.isEmpty() || newName == oldName) {
         return;
     }

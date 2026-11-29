@@ -141,8 +141,10 @@ void MainWindow::buildLayout()
     // 不设显式 minimumSize：它会**覆盖**布局算出的真实最小值（Qt 的规则是
     // 显式 minimumSize 优先于 minimumSizeHint），窗口就能开到比内容还小，
     // 底部按钮行被截掉一截——用户实测"默认尺寸盖住了分页行，拖一下才露出"。
-    // 保持 960x460 的默认打开尺寸即可；真实最小值交给布局自己说话。
-    taskControl_->resize(960, 460);
+    // 保持默认打开尺寸即可；真实最小值交给布局自己说话。多了一列
+    // 「平均速度」之后给到 1040：那 100px 不抢，名称列会被挤得看不下
+    // 完整文件名（名称列是 Stretch，剩下多少它拿多少）。
+    taskControl_->resize(1040, 460);
 
     auto* tabWidget = new QTabWidget(this);
     tabWidget->addTab(log_, QStringLiteral("日志"));

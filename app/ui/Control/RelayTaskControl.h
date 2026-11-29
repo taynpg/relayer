@@ -152,6 +152,11 @@ public:
     // 100ms 回调才填上。
     QHash<int, QString> progressText_;
 
+    // 每行的平均速度文本（"11.9MiB/s"）。同样按行存：它和进度不是同一条
+    // 时间基线（当前速度是 1 秒窗口，平均速度自第一笔进度起算），而且在
+    // tracker 被摘掉之后（传完/失败）还要能显示。
+    QHash<int, QString> avgText_;
+
     relayer::app::CoreService* core_ = nullptr;
     relayer::app::ConnInfo conn_;
 

@@ -143,6 +143,9 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 - **每块 open/close 一次文件 = 每块 ~9ms**（Windows）：写盘流要整段复用，在锁内
   seek/write/flush；`finalize`/`abort` 前必须显式关闭。
 - **"大块吞吐更高"在单 TCP 上是错觉**：吞吐看每块固定开销。
+- **速度是"最近 1 秒窗口"的速率**（`cli::Client` 的 `SpeedMeter`），不是
+  两次 100ms 回调之间的增量——0.1 秒窗口上测速会放大块级抖动（实测旧算法
+  54–216 MiB/s 乱跳，新算法相邻差中位 3.4 MiB/s）。显示层的平均速度另算。
 - **`packDirectory` 只有 1.3 MiB/s**（preset 1 vs 6 几乎无差；系统 `tar | xz -1`
   2.5 MiB/s）。瓶颈是 xz 的 LZ 搜索，不是我们的 I/O 循环；要快就换 zstd/多线程 xz。
 - **命名约定要端到端核对"方向"**：数据连接叫 `<id>~d`（后缀），而过滤函数曾按
@@ -170,6 +173,9 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 **杂项**
 
 - MSYS2 的 GNU tar 不认 `D:/xxx`（当远程主机名），要在目录内用相对路径。
+- **`QInputDialog` 的窗口宽度 = 布局 sizeHint**（它给布局设了 `QLayout::SetFixedSize`），
+  给对话框设 `minimumWidth` 会被覆盖（设 560 只得 482）；要撑的是输入框自己的
+  最小宽度。`app/Base/InputDialog.h` 的 `askText` 是替代静态 `getText` 的统一入口。
 - **`QSaveFile::commit()` 靠 rename 覆盖目标：目标文件还有读句柄开着时，
   Windows 上直接 `Access denied`**（`QFile f(path); ...; QSaveFile out(path);`
   同一作用域就中招）。对照表"点保存没反应"就是这么来的——读句柄收进作用域

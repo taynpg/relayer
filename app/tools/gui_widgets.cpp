@@ -16,6 +16,8 @@
 //   WIDGETS_SAVE text=<按钮文字> file_rows=<n>
 //   WIDGETS_PATH root=<路径框文字> / dir=<路径框文字>
 //   WIDGETS_ICON <名字> painted=0|1
+//   WIDGETS_TRACKER phase=start|mid text=<进度列> avg=<平均速度列>
+//   WIDGETS_INPUTDLG width=<对话框宽> edit=<输入框宽>
 //   WIDGETS_OK
 // 退出码：0 成功 / 1 断言失败 / 2 环境不可用（建不出窗口）。
 
@@ -24,16 +26,21 @@
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLineEdit>
 #include <QMimeData>
 #include <QPushButton>
 #include <QStandardPaths>
+#include <QThread>
 #include <cstdio>
 
 #include "Base/InfoDrop.h"
+#include "Base/InputDialog.h"
 #include "Base/MenuIcons.h"
+#include "model/ProgressTracker.h"
 #include "ui/Control/ComparisonControl.h"
 #include "ui/Control/ExplorerControl.h"
 #include "ui/Control/OwnTableWidget.h"
@@ -260,6 +267,64 @@ int main(int argc, char** argv)
             std::fflush(stdout);
             check(painted, it.name);
         }
+    }
+
+    // 6) 进度文本：当前速度与平均速度是两件事。
+    //
+    // "速度跳得厉害"的根因在采集端（cli::Client 已改成 1 秒窗口，见
+    // SpeedMeter 的注释），这里守的是显示端：底层不给值时不编数字，而
+    // 平均速度过了可信时长就必须有数、且与喂进去的字节/时间对得上。
+    {
+        relayer::app::ProgressTracker tracker;
+        tracker.reset();
+        const quint64 total = 10u * 1024 * 1024;
+
+        const QString atStart = tracker.update(0, total, 0.0);
+        std::printf("WIDGETS_TRACKER phase=start text=%s avg=%s\n", atStart.toUtf8().constData(),
+                    tracker.averageText().toUtf8().constData());
+        std::fflush(stdout);
+        check(atStart.endsWith(QStringLiteral("· -")), "样本不足时当前速度应当是占位而不是数字");
+        check(tracker.averageText() == QStringLiteral("-"), "刚开一秒内不该给出平均速度");
+
+        QThread::msleep(600);   // 平均值的可信时长是 500ms（kMinSpanForAverage）
+        const QString atMid = tracker.update(5u * 1024 * 1024, total, 1.5 * 1024 * 1024);
+        const QString avgMid = tracker.averageText();
+        std::printf("WIDGETS_TRACKER phase=mid text=%s avg=%s\n", atMid.toUtf8().constData(), avgMid.toUtf8().constData());
+        std::fflush(stdout);
+        check(atMid.endsWith(QStringLiteral("1.5MiB/s")), "当前速度应当原样透出底层给的窗口速率");
+        check(avgMid.endsWith(QStringLiteral("MiB/s")), "过了一秒应当有平均速度");
+        check(avgMid != QStringLiteral("1.5MiB/s"), "平均速度不能等于当前速度（两者的时间基线不同）");
+    }
+
+    // 7) 重命名输入框的宽度。
+    //
+    // getText 的宽度跟着标签走，"新名字"三字只得到 300px 上下，长文件名看不全。
+    // 这里只验尺寸（不弹模态），所以走的是 askText 里同一个 widenTextInput。
+    {
+        const auto measure = [](bool widen) {
+            QInputDialog dlg;
+            dlg.setInputMode(QInputDialog::TextInput);
+            dlg.setWindowTitle(QStringLiteral("重命名"));
+            dlg.setLabelText(QStringLiteral("新名字"));
+            dlg.setTextValue(QStringLiteral("a-rather-long-file-name-that-needs-the-room.mp4"));
+            if (widen) {
+                relayer::app::widenTextInput(dlg);
+            }
+            dlg.show();
+            QApplication::processEvents();
+            auto* edit = dlg.findChild<QLineEdit*>();
+            const QPair<int, int> size(dlg.width(), edit != nullptr ? edit->width() : 0);
+            std::printf("WIDGETS_INPUTDLG widen=%d width=%d edit=%d hint=%d\n", widen ? 1 : 0, size.first, size.second,
+                        dlg.sizeHint().width());
+            std::fflush(stdout);
+            return size;
+        };
+
+        const auto before = measure(false);
+        const auto after = measure(true);
+        check(after.first > before.first, "重命名对话框应当比默认宽度更宽");
+        check(after.first >= 560, "重命名对话框应当被撑宽");
+        check(after.second >= 540, "重命名的输入框本身也应当够宽");
     }
 
     if (failures != 0) {

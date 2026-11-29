@@ -234,7 +234,8 @@ signals:
     // 与 fileReceived 对称：busy 不翻转、id 不变，GUI 只需要记日志。
     void receiveFailed(const QString& message);
 
-    // 传输进度。bytesPerSecond 是瞬时速率，可能为 0（尚未有两次采样）。
+    // 传输进度。bytesPerSecond 是最近 1 秒窗口内的速率（cli::Client 算好
+    // 的），0 表示样本还不够一次窗口——界面显示占位而不要显示假速度。
     void progressChanged(quint64 bytesDone, quint64 bytesTotal, double bytesPerSecond);
 
     // 批量发送中某一项的进度与结论。与上面两个信号分开，因为并发时

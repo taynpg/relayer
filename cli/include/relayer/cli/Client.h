@@ -133,6 +133,9 @@ struct FileOpRequest {
 
 // 进度回调。bytesPerSecond 由 Client 自己算——传原始计数让每个调用方
 // 各算一遍速度，必然出现三个略有出入的实现。
+//
+// 它是**最近 1 秒窗口**上的速率，不是"两次回调之间的增量除以间隔"
+// （回调 100ms 一拍，那个窗口太短，块级抖动会被放大成几倍的跳动）。
 struct ProgressReport {
     std::uint64_t bytesDone = 0;
     std::uint64_t bytesTotal = 0;

@@ -5,6 +5,7 @@
 #include <asio/steady_timer.hpp>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <utility>
@@ -109,6 +110,72 @@ std::string dataIdFor(const std::string& controlId)
     }
     return candidate;
 }
+
+// 速率计：最近一秒窗口内的平均速率（字节/秒）。
+//
+// ## 为什么不是 Δ字节 / Δt
+//
+// 进度回调是 100ms 一拍（TransferLink::Config::progressInterval），所以
+// 上一版那种"两次回调之间的增量除以两次回调之间的时间"其实是在 **0.1 秒**
+// 的窗口上测速：一个 256 KiB 的块晚到一拍、或者 TCP 攒了一批才交给上层，
+// 单次结果就能差两三倍。界面 100ms 刷一次，用户看到的就是速度在
+// 2 MiB/s 和 20 MiB/s 之间来回闪（2026-11-29 报的"跳动太大"）。
+//
+// ## 为什么是"窗口两端"而不是"瞬时值的滑动平均"
+//
+// 平滑一串已经失真的读数，得到的还是失真；直接拿窗口两端的总字节数与
+// 总时间相除，才是"这 1 秒里实际过去了多少数据"。1 秒的选择：块级抖动
+// 被摊平，而 1 秒的滞后经过 100ms 一次的界面刷新后基本看不出来。
+//
+// 样本上限由窗口/间隔决定（约 11 个），不需要额外设限。
+class SpeedMeter
+{
+public:
+    static constexpr auto kWindow = std::chrono::milliseconds(1000);
+
+    // 丢掉全部样本：下一次 update 会以当时的计数为起点重新计时。
+    // 重新挂上链路（重连续传）时调一次——否则窗口会跨过那段沉默，
+    // 恢复后的第一秒显示的是"断线期间的平均"，也就是接近 0。
+    void clear()
+    {
+        samples_.clear();
+    }
+
+    // 喂一次计数，返回窗口内的速率；样本不够（第一拍）时返回 0，
+    // 调用方据此显示 "-"——显示一个凭一拍算出来的速度比显示占位更糟。
+    double update(std::uint64_t bytes, std::chrono::steady_clock::time_point now)
+    {
+        // 计数倒退 = 换了一路/换了一个文件（接收侧的计数会回到 0），
+        // 旧样本与新计数没有可比性。
+        if (samples_.empty() || bytes < samples_.back().bytes) {
+            samples_.clear();
+            samples_.push_back({now, bytes});
+            return 0.0;
+        }
+
+        samples_.push_back({now, bytes});
+
+        // 只留"窗口起点"及其之后的样本：front 是最后一个不晚于
+        // now - kWindow 的样本，于是跨度总是 ≥ 1 秒（样本攒够之后）。
+        const auto boundary = now - kWindow;
+        while (samples_.size() > 1 && samples_[1].at <= boundary) {
+            samples_.pop_front();
+        }
+
+        const auto span = std::chrono::duration<double>(samples_.back().at - samples_.front().at).count();
+        if (span <= 0.0) {
+            return 0.0;
+        }
+        return static_cast<double>(samples_.back().bytes - samples_.front().bytes) / span;
+    }
+
+private:
+    struct Sample {
+        std::chrono::steady_clock::time_point at;
+        std::uint64_t bytes = 0;
+    };
+    std::deque<Sample> samples_;
+};
 
 }   // namespace
 
@@ -223,7 +290,7 @@ struct Client::Impl {
 
         // 速率基线也按路单独算——共用一个基线会让两路的瞬时速率互相污染。
         std::uint64_t lastBytes = 0;
-        std::chrono::steady_clock::time_point lastAt = std::chrono::steady_clock::now();
+        SpeedMeter meter;
         double speed = 0.0;
     };
     std::map<std::uint64_t, SendJob> sends;              // key = 稳定编号
@@ -287,9 +354,9 @@ struct Client::Impl {
     std::string peerPathSource;
     std::string peerPathRemoteName;
 
-    // 进度速率的基线。
+    // 进度速率的基线（接收方向；发送方向每路一个，在 SendJob 里）。
     std::uint64_t lastBytes = 0;
-    std::chrono::steady_clock::time_point lastReportAt = std::chrono::steady_clock::now();
+    SpeedMeter rxMeter;
     double lastSpeed = 0.0;
 
     TransferStats lastStats;
@@ -1058,6 +1125,9 @@ struct Client::Impl {
         }
         job.linkJobId = linkId;
         linkToSend[linkId] = id;
+        // 速率窗口从这一刻重新开始：重连续传时窗口不能跨过断线那段沉默，
+        // 否则恢复后的第一秒显示的是"断线期间的平均"（接近 0）。
+        job.meter.clear();
         return true;
     }
 
@@ -2510,12 +2580,10 @@ struct Client::Impl {
         if (const auto link = linkToSend.find(job.id); link != linkToSend.end()) {
             if (const auto it = sends.find(link->second); it != sends.end()) {
                 auto& e = it->second;
-                const auto dt = std::chrono::duration<double>(now - e.lastAt).count();
-                if (dt > 0.0 && job.bytesDone >= e.lastBytes) {
-                    e.speed = static_cast<double>(job.bytesDone - e.lastBytes) / dt;
-                }
+                // 速率由 SpeedMeter 在 1 秒窗口上算（见它的注释）：100ms
+                // 的裸增量会把块级抖动放大成界面上乱跳的数字。
+                e.speed = e.meter.update(job.bytesDone, now);
                 e.lastBytes = job.bytesDone;
-                e.lastAt = now;
                 lastBytes = job.bytesDone;   // 空闲看门狗也用这个
                 if (e.progress) {
                     ProgressReport r;
@@ -2532,12 +2600,8 @@ struct Client::Impl {
         if (!onProgress) {
             return;
         }
-        const auto dt = std::chrono::duration<double>(now - lastReportAt).count();
-        if (dt > 0.0 && job.bytesDone >= lastBytes) {
-            lastSpeed = static_cast<double>(job.bytesDone - lastBytes) / dt;
-        }
+        lastSpeed = rxMeter.update(job.bytesDone, now);
         lastBytes = job.bytesDone;
-        lastReportAt = now;
 
         ProgressReport r;
         r.bytesDone = job.bytesDone;
