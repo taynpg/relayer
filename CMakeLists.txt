@@ -40,8 +40,21 @@ option(RELAYER_WERROR       "Treat warnings as errors"              OFF)
 # ---------------------------------------------------------------------------
 # 子模块
 # ---------------------------------------------------------------------------
+# exe 的图标与版本信息（cmake/exe_info.rc.in）。RC 是 Windows 专有的语言，
+# 显式启用而不是指望默认值：非 Windows 平台上不启用它，三个子模块里的
+# relayer_embed_exe_info() 会自己跳过。
+if(WIN32)
+    enable_language(RC)
+endif()
+
+# 图标资源的唯一位置。GUI 的 .qrc 从这里取（路径与 qresource 里的
+# "Resource/Gui.ico" 绑定，不能随便挪），服务端与 CLI 的 exe 图标也从
+# 这里取——同一张图不在仓库里存两份。
+set(RELAYER_ICON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/app/Resource)
+
 include(cmake/Warnings.cmake)
 include(cmake/Dependencies.cmake)
+include(cmake/ExeInfo.cmake)
 
 add_subdirectory(common)
 add_subdirectory(filestore)

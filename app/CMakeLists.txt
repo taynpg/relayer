@@ -79,6 +79,11 @@ target_link_libraries(relayer PRIVATE
 # 版本号单一来源是根 CMakeLists.txt 的 project(VERSION)，这里只注入字符串
 target_compile_definitions(relayer PRIVATE RELAYER_VERSION="${PROJECT_VERSION}")
 
+# exe 自己的图标与版本信息。窗口图标（setWindowIcon）走 qrc，只管标题栏与
+# 任务栏里正在运行的窗口；资源管理器里那个文件图标只认 PE 资源，跟 qrc
+# 无关——两处都要有，否则双击看到的仍是通用空白图标。
+relayer_embed_exe_info(relayer ${RELAYER_ICON_DIR}/Gui.ico "relayer GUI client")
+
 relayer_set_warnings(relayer)
 
 # 冒烟测试：一个无窗口的可执行文件，用 CoreService 真连一次中继、真列一次

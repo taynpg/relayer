@@ -30,6 +30,9 @@
   **不出现在在线列表**——服务端按 `~d` **后缀**判定（见坑区"命名约定"）。
 - **远端浏览面板的路径框可编辑**（2026-11-29 用户问"为什么访问按钮不能点"
   之后改的）：贴一条对端绝对路径点「访问」直接跳，下拉存最近去过的目录。
+- **`relayerd` 零参数（双击）默认 `0.0.0.0:9527` + 关闭认证**（`server/main.cpp`
+  的 `localDefault`）。例外只开在 `argc == 1`，带任何参数仍要求口令。
+  启动日志会打一行警告，不静默。
 - **连接面板只放"每次连接要用的"**：本机标识挪进「设定」（唯一写入口），
   面板上「本机标识地址」只读显示中继分配的 id。右键菜单没有「浏览此对端
   的目录」——**设为通信对象就自动浏览**。别把这两样加回去。
@@ -50,6 +53,15 @@
   （append / consume 压缩 / clear / 析构）少一个就"只涨不落"。
 - **`cli/src/RemoteFs`** 是对端请求里"纯文件系统"那一半；`serve*` 留在
   `Client::Impl`（要读连接状态，搬走只会多一层回调）。
+
+## exe 资源（图标 / 版本信息）
+
+- 模板 `cmake/exe_info.rc.in` + `cmake/ExeInfo.cmake` 的
+  `relayer_embed_exe_info(target ico 描述)`；版本号取 `project(VERSION)`。
+- **窗口图标（qrc + `setWindowIcon`）与文件图标（PE 资源）是两套**：
+  只做前者，资源管理器里就是通用空白图标。
+- 图标统一从 `app/Resource/` 取（`RELAYER_ICON_DIR`）：Gui→relayer、
+  Server→relayerd、Client→relayer-cli。
 
 ## 打包（`Script/PackBuild.py`）
 
@@ -120,6 +132,11 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 - **`set_source_files_properties(... COMPILE_OPTIONS ...)` 不生效**：要加 `-O2`
   只能用 `target_compile_options(... PRIVATE "$<$<CONFIG:Debug>:-O2>")`，且改完
   必须 `cmk config` 重新生成，否则 `compile_commands.json` 里根本没有它。
+- **RC 文件里的路径必须正斜杠**：`D://Git//...` 里的 `\G` 是转义，windres
+  会去 `D:Git...` 找文件。用 `file(TO_CMAKE_PATH)` 转换；模板正文只写 ASCII。
+- **验证 PE 图标别指望 .NET**（`Add-Type` 在沙箱里被拦）：用 python 遍历
+  `.rsrc`（`RT_ICON=3` / `RT_GROUP_ICON=14` / `RT_VERSION=16`），再拿源码
+  ico 里每帧的 PNG 字节去 exe 里做子串命中。
 - **NSIS 脚本必须存成 UTF-8 BOM**：无 BOM 直接 `Bad text encoding: xxx.nsi:2`
   （NSIS 3 按 ACP 读脚本，中文全炸）。
 - **`makensis` 的参数全以 `/D` 开头，别从 Git Bash / MSYS2 shell 直接调**：

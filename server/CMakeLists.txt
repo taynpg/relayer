@@ -19,3 +19,6 @@ target_include_directories(relayerd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(relayerd PRIVATE relayer_core relayer_asio relayer_platform)
 
 relayer_set_warnings(relayerd)
+
+# exe 图标与版本信息。双击启动时任务栏/标题栏认的就是这个图标。
+relayer_embed_exe_info(relayerd ${RELAYER_ICON_DIR}/Server.ico "relayer relay server")

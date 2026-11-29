@@ -88,6 +88,24 @@ clang64，跑格式检查、`-WERROR` 构建、全部 `ctest`，然后用
 
 ---
 
+## 跑起来
+
+Windows 上 `relayerd.exe` **双击即可**：默认监听 `0.0.0.0:9527` 并关闭认证
+（启动日志会额外打一条警告）。要口令、要换端口就走命令行：
+
+```bash
+relayerd --password <口令>              # 需要认证
+relayerd --listen 0.0.0.0 --port 9527 --allow-no-auth   # 与双击等价
+```
+
+然后双击 `relayer.exe` 填上中继地址（或被中继分配地址的对端标识），
+或者用不依赖 Qt 的 `relayer-cli.exe send/recv/ls`（见 `--help`）。
+
+注意 `--allow-no-auth` 是**真的开放**：任何能连上那个端口的人都能借它传文件。
+只在内网/本机这样起。
+
+---
+
 ## 构建
 
 | 项 | 要求 |

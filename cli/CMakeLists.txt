@@ -36,3 +36,6 @@ add_executable(relayer-cli
 target_link_libraries(relayer-cli PRIVATE relayer_client)
 
 relayer_set_warnings(relayer-cli)
+
+# exe 图标与版本信息（命令行窗口的图标就看它）。
+relayer_embed_exe_info(relayer-cli ${RELAYER_ICON_DIR}/Client.ico "relayer command line client")

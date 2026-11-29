@@ -43,13 +43,36 @@ void printUsage()
                 "                         测试专用：丢弃第 n 个转发的传输数据帧（从 1 起）\n"
                 "  -h, --help             显示本帮助\n"
                 "\n"
-                "安全说明：不传 --password 时默认**拒绝启动**，而不是悄悄变成开放\n"
-                "服务端。一个忘记配口令就上线的中继等于任何人都能借它传文件。\n");
+                "双击启动（不带任何参数）等价于：\n"
+                "  relayerd --listen 0.0.0.0 --port 9527 --allow-no-auth\n"
+                "启动日志里会额外打一条警告。要口令就从命令行带 --password 起。\n"
+                "\n"
+                "安全说明：命令行不传 --password 时默认**拒绝启动**，而不是悄悄变成\n"
+                "开放服务端。一个忘记配口令就上线的中继等于任何人都能借它传文件。\n"
+                "例外只有上面那条\"零个参数\"：它只可能来自资源管理器里双击，人就\n"
+                "在跟前，且日志会明写\"认证=关闭\"。\n");
+}
+
+// 双击启动时，控制台窗口是用户唯一能读到错误的地方：出错后立刻退出，
+// 窗口一闪就没了，等于什么都没说。只在 argc == 1 时等一次回车。
+//
+// 带参数的调用（脚本、e2e）一律不问，否则一条失败命令会永远挂在那里。
+// stdin 被重定向或关闭时 getchar() 直接返回 EOF，也卡不住。
+void pauseBeforeExit(int argc)
+{
+    if (argc != 1) {
+        return;
+    }
+    std::printf("\n按回车键退出……\n");
+    std::fflush(stdout);
+    std::getchar();
 }
 
 struct ParseResult {
     bool ok = false;
     bool showHelp = false;
+    // 零个参数启动（双击）。只为日志与"出错别闪退"服务，不影响其它规则。
+    bool localDefault = false;
     relayer::server::ServerConfig config;
 };
 
@@ -160,6 +183,18 @@ ParseResult parseArgs(int argc, char** argv)
         }
     }
 
+    // 零个参数 = 资源管理器里双击。按"本机默认"处理：监听 0.0.0.0:9527
+    // （后面两项本来就是 config / 上面的默认值）并且关闭认证。
+    //
+    // 与下面"没给口令就拒绝启动"的分工：那条规则要挡的是**脚本或服务里
+    // 忘了配口令**，而那种情形一定带着别的参数（--port、--listen……）。
+    // 裸跑到零个参数只可能来自双击，人是当场在看的；启动日志也会明写
+    // "认证=关闭"并额外打一条警告，不至于悄悄变成公网开放中继。
+    if (argc == 1) {
+        r.config.allowNoAuth = true;
+        r.localDefault = true;
+    }
+
     // 口令与 allow-no-auth 必须恰好给一个。
     //
     // 都不给时**拒绝启动**（而不是默认关闭认证）：一个忘记配口令的中继
@@ -193,7 +228,7 @@ int main(int argc, char** argv)
     const auto parsed = parseArgs(argc, argv);
     if (!parsed.ok) {
         printUsage();
-        return (argc == 1) ? kExitOk : kExitUsage;
+        return kExitUsage;
     }
     if (parsed.showHelp) {
         printUsage();
@@ -206,6 +241,8 @@ int main(int argc, char** argv)
         relayer::server::Server srv(ctx, parsed.config);
         if (const auto st = srv.start(); !st.ok()) {
             std::fprintf(stderr, "启动失败: %s\n", st.message.c_str());
+            std::fflush(stderr);
+            pauseBeforeExit(argc);
             return kExitStartup;
         }
 
@@ -213,6 +250,16 @@ int main(int argc, char** argv)
                     static_cast<unsigned>(srv.port()), parsed.config.serverId.c_str(),
                     parsed.config.allowNoAuth ? "关闭" : "开启");
         std::fflush(stdout);
+
+        // 关闭认证是启动参数带来的，不是"默认就没人管"。双击的人尤其要看
+        // 见这一行：他既没写过口令，也不一定知道监听的是所有网卡。
+        if (parsed.localDefault) {
+            std::printf("警告: 无参数启动（双击），已按本机默认关闭认证——任何能连上 %s:%u 的人都能接入。\n"
+                        "      要口令请用命令行启动: relayerd --password <pw>\n"
+                        "      关闭: 在本窗口按 Ctrl+C，或直接关窗口。\n",
+                        parsed.config.listenAddress.c_str(), static_cast<unsigned>(srv.port()));
+            std::fflush(stdout);
+        }
 
         // 丢帧是测试注入的故障，必须自曝。一个悄悄丢帧的中继比一个直接
         // 崩溃的中继难查得多——排障的人会先怀疑网络。
@@ -240,6 +287,8 @@ int main(int argc, char** argv)
         return kExitOk;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "异常: %s\n", e.what());
+        std::fflush(stderr);
+        pauseBeforeExit(argc);
         return kExitStartup;
     }
 }
