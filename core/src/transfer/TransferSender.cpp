@@ -74,8 +74,21 @@ TransferSender::TransferSender(filestore::IFileStore& store, WorkerPool& pool, C
 
 TransferSender::~TransferSender()
 {
-    // 必须等在跑的任务退出：任务体里捕获了 this，越过本对象生命周期就是
-    // use-after-free。
+    // 第一步：关上回调闸门（见 TransferPipeline.h 的 LifetimeGate）。
+    //
+    // 顺序不能反。析构只等得住"在跑的任务"，等不住"已经 post 出去、还没执行
+    // 的回调"——那些闭包躺在 io 队列里，不属于任何线程。先把闸门关上，
+    // 之后执行的闭包只会看到"已关"然后返回，一次也不碰 this。
+    //
+    // 如果此刻正有一个回调持着这把锁在跑 onChunkReady，这里会等它跑完
+    // （它持锁期间我们进不来），所以不存在"边析构边改成员"的交叠。
+    {
+        const std::lock_guard<std::mutex> gateLock(gate_->mu);
+        gate_->open = false;
+    }
+
+    // 再等任务体退出：任务体里直接捕获了 this（读写 readError_、mu_），
+    // 越过本对象生命周期就是 use-after-free。
     //
     // 只等"已经开始"的（runningTasks_ 在任务体入口才加），不等还排在池子
     // 队列里的——那些由 WorkerPool 的 stop() 丢弃，符合"取消时不该再写盘"
@@ -389,7 +402,14 @@ std::uint32_t TransferSender::pump(const PostFn& post)
                     }
                 }
                 if (post) {
-                    post([this, idx] { onChunkReadyInternalFailure(idx); });
+                    // 闸门按值捕进闭包：闭包因此不依赖本对象的寿命，晚到只是
+                    // 看到"已关"然后什么也不做。
+                    auto gate = gate_;
+                    post([this, gate, idx] {
+                        if (LifetimeGuard g(gate); g.open()) {
+                            onChunkReadyInternalFailure(idx);
+                        }
+                    });
                 }
             };
 
@@ -460,7 +480,14 @@ std::uint32_t TransferSender::pump(const PostFn& post)
             }
 
             if (post) {
-                post([this, c = std::move(chunk)]() mutable { onChunkReady(std::move(c)); });
+                // 同上：闭包必须自带闸门。这条是主路径，读盘完成就把块交给
+                // 上层；对象已经析构时这块数据直接丢掉（上层已经不关心）。
+                auto gate = gate_;
+                post([this, gate, c = std::move(chunk)]() mutable {
+                    if (LifetimeGuard g(gate); g.open()) {
+                        onChunkReady(std::move(c));
+                    }
+                });
             }
         });
 
@@ -470,6 +497,7 @@ std::uint32_t TransferSender::pump(const PostFn& post)
                 std::lock_guard<std::mutex> lk(doneMu_);
                 runningTasks_.fetch_sub(1, std::memory_order_acq_rel);
             }
+            doneCv_.notify_all();
 
             // 刚才登记的那一项要撤掉。任务没被接受就绝不会跑，所以此刻
             // 不可能有它的完成回调在路上——撤除是安全的。

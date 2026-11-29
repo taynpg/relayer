@@ -301,7 +301,18 @@ private:
     std::uint32_t inFlight_ = 0;
 
     // 析构时必须等它归零：写盘任务体捕获了 this。
+    //
+    // 归零用 doneMu_ + doneCv_ 等，不自旋——自旋在慢盘上会转满一个核，
+    // 而它跑在 io 线程上，网络盘掉线时会把整条事件循环挂住。
+    mutable std::mutex doneMu_;
+    std::condition_variable doneCv_;
     std::atomic<std::uint32_t> runningTasks_{0};
+
+    // 投递出去、还没执行的写盘回调的"对象还在吗"闸门（见 TransferPipeline.h）。
+    //
+    // 与 runningTasks_ 覆盖的不是同一段：任务把回调 post 出去之后就把自己
+    // 算完了，析构返回时队列里可能还躺着一个捕获 this 的闭包。
+    std::shared_ptr<LifetimeGate> gate_ = std::make_shared<LifetimeGate>();
 
     // 残片的写流，整个传输期间复用。
     //

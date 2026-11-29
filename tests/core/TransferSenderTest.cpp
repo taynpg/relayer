@@ -687,3 +687,60 @@ TEST_CASE("source vanishing after open is reported", "[transfer][sender]")
     // 出错之后不该再提交新任务：那只会把同一个错误重复几十遍。
     REQUIRE(sender.pump(inlinePost()) == 0);
 }
+
+// ===========================================================================
+// 生命周期：投递出去的回调比对象活得久
+// ===========================================================================
+
+TEST_CASE("析构后迟到的读盘回调不会碰已释放的对象", "[transfer][sender][lifetime]")
+{
+    // 现场的走法：读盘线程把完成回调 post 回 io，任务到此结束——而析构只等
+    // "在跑的任务"，所以它返回时队列里还躺着捕获 this 的闭包。等 io 线程
+    // 把闭包捞出来执行，对象已经没了：`reading_.erase` 撞上一个被复用的堆块
+    // （Debug 下大约五次一次段错误，Release 更难撞到）。
+    //
+    // 这里用"记账式 PostFn"把闭包收起来、等 sender 析构之后再执行，把这个
+    // 时间窗口变成确定的顺序，不再靠运气。
+    filestore::MemFileStore store;
+    store.putFile("/late.bin", makeContent(4 * kChunk));
+
+    WorkerPool pool(2, 8);
+    std::mutex mu;
+    std::vector<std::function<void()>> queued;
+
+    {
+        TransferSender sender(store, pool);
+        REQUIRE(sender.open("/late.bin", kChunk).ok());
+        REQUIRE(sender.pump([&mu, &queued](std::function<void()> fn) {
+            const std::lock_guard<std::mutex> lk(mu);
+            queued.push_back(std::move(fn));
+        }) > 0);
+
+        // 必须等读盘真的把回调投出来，否则这条用例测的是"队列本来就是空的"。
+        REQUIRE(waitUntil([&mu, &queued] {
+            const std::lock_guard<std::mutex> lk(mu);
+            return !queued.empty();
+        }));
+
+        // 故意不执行：这就是现场——析构时它们还排在 io 队列里。
+    }
+
+    std::vector<std::function<void()>> late;
+    {
+        const std::lock_guard<std::mutex> lk(mu);
+        late.swap(queued);
+    }
+    REQUIRE_FALSE(late.empty());
+
+    // 尽量让"释放后被复用"真的发生：按 TransferSender 的大小再申请一块，
+    // 用 0xAB 填满。旧实现会拿这块内存当 reading_ 去 erase，几乎必定段错误
+    // （现场那次 begin/end 分属两次分配，就是这个形状）；修好之后连碰都不碰。
+    // 没有 ASan 可用时，这是唯一能让这个窗口稳定现形的办法。
+    std::vector<char> reuse(sizeof(TransferSender), static_cast<char>(0xAB));
+    std::memset(reuse.data(), 0xAB, reuse.size());
+
+    for (auto& fn : late) {
+        fn();   // 修之前：这里读的是已释放的对象
+    }
+    SUCCEED("迟到的回调被安全丢弃");
+}

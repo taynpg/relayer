@@ -91,15 +91,22 @@ TransferReceiver::~TransferReceiver()
     // 生命周期就是 use-after-free。而且这里更严重——写盘任务还在往文件
     // 里写，对象没了之后连"写到哪了"都没人知道。
     //
-    // 只等已开始的。排队中的由 WorkerPool::stop() 丢弃，符合"取消时不该
-    // 再写盘"的语义。
-    for (;;) {
-        const auto n = runningTasks_.load(std::memory_order_acquire);
-        if (n == 0) {
-            break;
-        }
-        std::this_thread::yield();
+    // 第一步先关回调闸门：写盘任务把回调 post 出去之后就算结束，析构等
+    // 不到它（见 TransferPipeline.h 的 LifetimeGate）。晚到的回调看到
+    // "已关"直接返回，不会去碰一个已经析构的对象。
+    {
+        const std::lock_guard<std::mutex> gateLock(gate_->mu);
+        gate_->open = false;
     }
+
+    // 再等已开始的任务。排队中的由 WorkerPool::stop() 丢弃，符合"取消时
+    // 不该再写盘"的语义。
+    //
+    // 用条件变量而不是自旋：早先是 `for(;;) { if (n==0) break; yield(); }`，
+    // 在慢盘上会转满一个核；而它跑在 io 线程上，网络盘掉线时还会把整条
+    // 事件循环挂在那里。
+    std::unique_lock<std::mutex> lock(doneMu_);
+    doneCv_.wait(lock, [this] { return runningTasks_.load(std::memory_order_acquire) == 0; });
 }
 
 Status TransferReceiver::open(const TransferDesc& desc, std::string_view targetPath, std::uint32_t& resumeFrom)
@@ -371,11 +378,17 @@ Status TransferReceiver::acceptChunk(std::uint32_t chunkIndex, const void* data,
     const auto accepted = pool_.submit([this, c = std::move(chunk), post]() mutable {
         struct RunningGuard {
             std::atomic<std::uint32_t>& n;
+            std::mutex& mu;
+            std::condition_variable& cv;
             ~RunningGuard()
             {
-                n.fetch_sub(1, std::memory_order_acq_rel);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    n.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                cv.notify_all();
             }
-        } guard{runningTasks_};
+        } guard{runningTasks_, doneMu_, doneCv_};
 
         const auto idx = c.chunkIndex;
 
@@ -389,7 +402,15 @@ Status TransferReceiver::acceptChunk(std::uint32_t chunkIndex, const void* data,
             if (post) {
                 // 传的是这一次的具体错误，不是 writeError_ ——后者可能是
                 // 更早一次失败留下来的旧值，用来描述"这一块怎么了"会误导。
-                post([this, idx, e = std::move(st)]() mutable { onChunkWriteFailed(idx, std::move(e)); });
+                //
+                // 闸门按值捕进闭包（见 TransferPipeline.h 的 LifetimeGate）：
+                // 写盘任务把回调 post 出去之后就算结束，析构等不到它。
+                auto gate = gate_;
+                post([this, gate, idx, e = std::move(st)]() mutable {
+                    if (LifetimeGuard g(gate); g.open()) {
+                        onChunkWriteFailed(idx, std::move(e));
+                    }
+                });
             }
         };
 
@@ -487,13 +508,26 @@ Status TransferReceiver::acceptChunk(std::uint32_t chunkIndex, const void* data,
         }
 
         if (post) {
-            post([this, cc = std::move(c)]() mutable { onChunkWritten(std::move(cc)); });
+            auto gate = gate_;
+            post([this, gate, cc = std::move(c)]() mutable {
+                if (LifetimeGuard g(gate); g.open()) {
+                    onChunkWritten(std::move(cc));
+                }
+            });
         }
     });
 
     if (!accepted) {
         // 队列满：任务不会执行，计数与位图都要还回去。
-        runningTasks_.fetch_sub(1, std::memory_order_acq_rel);
+        //
+        // 与任务体里的 RunningGuard 同一条规矩：减计数在 doneMu_ 里做、
+        // 减完 notify。少这个 notify，析构那边就可能"判到非零 → 去睡"
+        // 与"这边减到 0"错开，然后一直睡下去。
+        {
+            const std::lock_guard<std::mutex> doneLock(doneMu_);
+            runningTasks_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        doneCv_.notify_all();
 
         std::lock_guard<std::mutex> lock(mu_);
         received_[chunkIndex] = false;

@@ -342,6 +342,13 @@ private:
     std::condition_variable doneCv_;
     std::atomic<std::uint32_t> runningTasks_{0};
 
+    // 投递出去、还没执行的完成回调的"对象还在吗"闸门（见 TransferPipeline.h）。
+    //
+    // 与上面那组计数解决的不是同一件事：runningTasks_ 只覆盖**任务体**，
+    // 而任务把回调 post 出去之后就把自己算完了。析构返回时队列里可能还躺着
+    // 一个捕获 this 的闭包，它执行时对象已经没了——实测就是这么崩的。
+    std::shared_ptr<LifetimeGate> gate_ = std::make_shared<LifetimeGate>();
+
     bool opened_ = false;
 };
 
