@@ -1,11 +1,14 @@
 #include "relayer/core/net/ControlLink.h"
 
+#include <algorithm>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "relayer/core/protocol/Pairing.h"
@@ -15,6 +18,7 @@
 using namespace relayer::core;
 using namespace relayer::core::net;
 using namespace relayer::protocol;
+using relayer::test::pump;
 using relayer::test::pumpUntil;
 
 // 这些用例跑真实 socket：要验证的正是"多个请求同时在飞、应答乱序返回时
@@ -307,4 +311,183 @@ TEST_CASE("非请求帧不能走 ask", "[controllink]")
     // 数据帧 / 认证帧都不是"请求-应答"语义，传进来就是调用方用错了类型。
     REQUIRE_FALSE(link->ask(FrameType::kChunkRequestData, "x", {}, [](const ControlLink::Answer&) {}));
     REQUIRE_FALSE(link->ask(FrameType::kAuthChallenge, "x", {}, [](const ControlLink::Answer&) {}));
+}
+
+// ===========================================================================
+// 延后应答（kDeferred）
+// ===========================================================================
+//
+// 这两条锁住的是"慢活不能挡住控制连接"这个机制。它对应的真实故障是：
+// 目录取回要在对端打包一个 80 MiB 的目录（实测 40 秒以上），打包跑在
+// io 线程上时心跳停摆，中继 20s + 10s 判本端失联并断开——打包做完发现
+// 连接已经没了，请求方等到 120s 超时才报"对端可能已离线"。
+
+TEST_CASE("慢请求延后应答，期间控制连接照常可用", "[controllink][integration][deferred]")
+{
+    asio::io_context ctx;
+    asio::ip::tcp::acceptor acc(ctx);
+    const auto port = listen(acc);
+
+    auto stub = std::make_shared<ServerStub>();
+    acc.async_accept([&](const asio::error_code& ec, asio::ip::tcp::socket sock) {
+        if (ec) {
+            return;
+        }
+        stub->session = session::Session::accept(ctx, std::move(sock), serverConfig(), stubHandler(stub));
+    });
+
+    // handler 在 io 线程上填它，用例线程取用，所以要带锁——真实代码里
+    // reply 就是从 io 线程交给工作线程的那张凭据。
+    struct Deferred {
+        std::mutex mu;
+        std::shared_ptr<ControlLink::Reply> reply;
+        bool captured = false;
+    };
+    auto dfr = std::make_shared<Deferred>();
+
+    ControlLink::Handler h;
+    h.onPeerRequest = [dfr](const Frame&, Frame&, ControlLink::Reply reply) {
+        {
+            const std::lock_guard<std::mutex> lk(dfr->mu);
+            dfr->reply = std::make_shared<ControlLink::Reply>(std::move(reply));
+            dfr->captured = true;
+        }
+        return ControlLink::Disposition::kDeferred;
+    };
+
+    auto link = ControlLink::connect(ctx, linkConfig(port), h);
+    REQUIRE(pumpUntil(
+        ctx, [&] { return link->ready() && stub->session && stub->session->authenticated(); }, std::chrono::seconds(5)));
+
+    auto countOf = [&stub](FrameType t) {
+        return std::count_if(stub->received.begin(), stub->received.end(), [t](const Frame& f) { return f.type == t; });
+    };
+    auto firstOf = [&stub](FrameType t) -> const Frame* {
+        for (const auto& f : stub->received) {
+            if (f.type == t) {
+                return &f;
+            }
+        }
+        return nullptr;
+    };
+
+    // 对端发来一个"慢"请求。这里用 kAskSha256 代表打包/解压/删树那一类。
+    Frame req;
+    req.type = FrameType::kAskSha256;
+    req.from = "relayd";
+    req.to = "client-1";
+    req.index = 777;
+    req.body = {'p'};
+    REQUIRE(stub->session->send(req).ok());
+
+    REQUIRE(pumpUntil(
+        ctx,
+        [&] {
+            const std::lock_guard<std::mutex> lk(dfr->mu);
+            return dfr->captured;
+        },
+        std::chrono::seconds(5)));
+
+    // 第一件事：kDeferred 就是"现在不回"。当场回一个"正在处理"的假应答
+    // 会让对端以为这就是结果。
+    pump(ctx, std::chrono::milliseconds(50));
+    REQUIRE(countOf(FrameType::kAnswerSha256) == 0);
+
+    // 第二件事：这条慢请求悬着的时候，控制连接**必须**照常能跑别的请求。
+    // 打包那 40 秒里如果连列举都发不出去，用户看到的就是整个界面僵住。
+    bool listOk = false;
+    REQUIRE(link->ask(FrameType::kAskFileList, "relayd", {'L'}, [&](const ControlLink::Answer& a) { listOk = a.ok; }));
+    REQUIRE(pumpUntil(ctx, [&] { return countOf(FrameType::kAskFileList) == 1; }, std::chrono::seconds(5)));
+    stub->answer(*firstOf(FrameType::kAskFileList), {'o'});
+    REQUIRE(pumpUntil(ctx, [&] { return listOk; }, std::chrono::seconds(5)));
+
+    // 第三件事：工作线程干完活，从**另一个线程**回帧。回帧要能被正确
+    // 填上 to/index，重复回要被忽略——对端收到两条应答会按"应答与请求
+    // 不匹配"把连接上的请求收掉，比不回更糟。
+    std::shared_ptr<ControlLink::Reply> reply;
+    {
+        const std::lock_guard<std::mutex> lk(dfr->mu);
+        reply = dfr->reply;
+    }
+    REQUIRE(reply != nullptr);
+    REQUIRE_FALSE(reply->answered());
+
+    std::thread worker([reply] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Frame ans;
+        ans.type = FrameType::kAnswerSha256;
+        ans.body = {'D', 'E', 'A', 'D'};
+        reply->send(ans);
+        ans.body = {'B', 'E', 'E', 'F'};   // 第二次必须无效
+        reply->send(ans);
+    });
+
+    const bool arrived = pumpUntil(ctx, [&] { return countOf(FrameType::kAnswerSha256) == 1; }, std::chrono::seconds(5));
+    worker.join();
+    REQUIRE(arrived);
+    REQUIRE(reply->answered());
+
+    const Frame* answer = firstOf(FrameType::kAnswerSha256);
+    REQUIRE(answer != nullptr);
+    REQUIRE(answer->to == "relayd");   // 回给请求方，不是回给自己
+    REQUIRE(answer->index == 777);     // 回显请求号：配对的唯一依据
+    REQUIRE(bodyText(answer->body) == "DEAD");
+
+    pump(ctx, std::chrono::milliseconds(50));
+    REQUIRE(countOf(FrameType::kAnswerSha256) == 1);
+}
+
+TEST_CASE("延后应答未发出时连接被关闭，迟到的应答被丢弃", "[controllink][integration][deferred]")
+{
+    // 打包做到一半用户点了断开，或者中继把连接掐了——这时 Reply 还可能
+    // 在工作线程手里。它必须能安全地"发不出去"，而不是踩到已经析构的
+    // Session（那是一条 UAF，只在慢活 + 断连同时发生时才露面）。
+    asio::io_context ctx;
+    asio::ip::tcp::acceptor acc(ctx);
+    const auto port = listen(acc);
+
+    auto stub = std::make_shared<ServerStub>();
+    acc.async_accept([&](const asio::error_code& ec, asio::ip::tcp::socket sock) {
+        if (ec) {
+            return;
+        }
+        stub->session = session::Session::accept(ctx, std::move(sock), serverConfig(), stubHandler(stub));
+    });
+
+    std::shared_ptr<ControlLink::Reply> reply;
+    bool captured = false;
+
+    ControlLink::Handler h;
+    h.onPeerRequest = [&](const Frame&, Frame&, ControlLink::Reply r) {
+        reply = std::make_shared<ControlLink::Reply>(std::move(r));
+        captured = true;
+        return ControlLink::Disposition::kDeferred;
+    };
+
+    auto link = ControlLink::connect(ctx, linkConfig(port), h);
+    REQUIRE(pumpUntil(
+        ctx, [&] { return link->ready() && stub->session && stub->session->authenticated(); }, std::chrono::seconds(5)));
+
+    Frame req;
+    req.type = FrameType::kAskSha256;
+    req.from = "relayd";
+    req.to = "client-1";
+    req.index = 42;
+    REQUIRE(stub->session->send(req).ok());
+    REQUIRE(pumpUntil(ctx, [&] { return captured; }, std::chrono::seconds(5)));
+    REQUIRE(reply != nullptr);
+
+    link->close();
+    pump(ctx, std::chrono::milliseconds(100));
+
+    Frame ans;
+    ans.type = FrameType::kAnswerSha256;
+    ans.body = {'x'};
+    reply->send(ans);   // 不应崩溃、不应发出
+    pump(ctx, std::chrono::milliseconds(100));
+
+    const bool anyAnswer = std::any_of(stub->received.begin(), stub->received.end(),
+                                       [](const Frame& f) { return f.type == FrameType::kAnswerSha256; });
+    REQUIRE_FALSE(anyAnswer);
+    REQUIRE(reply->answered());   // 已经"用掉"，但没送到
 }

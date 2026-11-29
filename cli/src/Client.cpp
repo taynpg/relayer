@@ -9,6 +9,7 @@
 #include <map>
 #include <utility>
 
+#include "RemoteFs.h"
 #include "relayer/common/crypto/Sha256.h"
 #include "relayer/core/net/ControlLink.h"
 #include "relayer/core/net/TransferLink.h"
@@ -68,8 +69,20 @@ constexpr int kNegotiateMaxAttempts = 40;
 constexpr int kNegotiateMaxAttemptsAfterReconnect = 150;
 
 // 慢请求的应答时限：目录取回与解压的应答在**对端压缩/解压完成之后**才发
-// （PROTOCOL.md §11.10.2 / §11.12），几十秒是正常值。
-constexpr auto kSlowAskTimeout = std::chrono::seconds(120);
+// （PROTOCOL.md §11.10.2 / §11.12）。
+//
+// 这个数必须与打包上限对得上，否则"合法的慢"会被自己的超时掐死：
+//
+//   RemoteFs::kMaxPackBytes = 256 MiB
+//   打包吞吐实测 ≈ 1.3 MiB/s（80 MiB 内容不可压的目录，xz 只用得上这一个量级；
+//   系统 `tar | xz -1` 在同样数据上是 2.5 MiB/s，可见瓶颈是 LZ 搜索而不是
+//   我们的 I/O 路径）
+//   → 最坏 256 / 1.3 ≈ 200 秒，再给慢盘留一倍余量 → 600 秒。
+//
+// 120 秒的老值只够 156 MiB：超过就把"正在打包"报成"对端可能已离线"，
+// 方向完全指错。真嫌慢该去改打包吞吐（换 zstd / 多线程 xz），而不是把
+// 超时调回去。
+constexpr auto kSlowAskTimeout = std::chrono::seconds(600);
 
 std::string fileNameOf(const std::string& path)
 {
@@ -111,13 +124,6 @@ struct Client::Impl {
         // 刻意不用"空密钥加密"，那样"忘填口令"会变成静默的弱加密。
     }
 
-    // ---- 常量 ----
-
-    // 目录取回的打包上限（PROTOCOL.md §11.10.3）。压缩是同步做的，这两个
-    // 数字决定了"最坏卡多久"，所以写死而不做成配置。
-    static constexpr std::size_t kMaxPackFiles = 20000;
-    static constexpr std::uint64_t kMaxPackBytes = 256ULL * 1024 * 1024;
-
     // ---- 基本 ----
 
     asio::io_context& ctx;
@@ -129,8 +135,11 @@ struct Client::Impl {
 
     // 回调存活的凭据。Impl 由 unique_ptr 持有，回调里没法用 weak_ptr 指到
     // 它，而 asio 的异步回调可能在 Client 析构之后才轮到（定时器、连接关闭
-    // 通知）。凡是捕获 `this` 的异步回调都先看一眼它：use_count() == 1
-    // 表示只剩回调自己还持有，Impl 已经不在了。
+    // 通知）。所以每个捕获 `this` 的异步回调都同时持有一个 weak_ptr，进回调
+    // 先判 expired()==false 再用 `this`。
+    //
+    // 早先这里的判据是"shared_ptr::use_count() == 1"，那种写法只要别处多拷
+    // 一份引用就会误判成"还活着"。现在统一用 weak_ptr + expired()。
     std::shared_ptr<char> alive;
 
     // 正在析构。析构期间不能再往上层报结论——那时上层对象可能已经没了。
@@ -286,6 +295,15 @@ struct Client::Impl {
 
     // 载荷加密（PROTOCOL.md §6）。空 = 不加密。由口令派生一次，两条连接共用。
     std::shared_ptr<const protocol::PayloadCipher> cipher;
+
+    // 应答对端请求时的本机文件系统操作（打包、摘要、删树、路径还原）。
+    //
+    // 抽出去的理由见 RemoteFs.h：那一半代码不认识任何连接状态，留在 Impl
+    // 里只会让"读连接状态"和"遍历目录树"互相穿插。
+    //
+    // 声明位置有讲究：它持有 store 与 targetPath 的引用，所以必须排在
+    // 这两个成员之后（否则构造时引用还没初始化）。
+    RemoteFs fs{store, targetPath};
 
     // ---------------------------------------------------------------------
     // 收尾
@@ -465,11 +483,11 @@ struct Client::Impl {
             }
             onControlClosed(std::move(why));
         };
-        h.onPeerRequest = [this, token](const Frame& req, Frame& answer) {
+        h.onPeerRequest = [this, token](const Frame& req, Frame& answer, ControlLink::Reply reply) {
             if (token.expired()) {
-                return false;
+                return ControlLink::Disposition::kUnknown;
             }
-            return serveRequest(req, answer);
+            return serveRequest(req, answer, std::move(reply));
         };
 
         // 旧对象先关掉再换：重连时 `control` 里那条连接已经死了（或者正在
@@ -1334,39 +1352,39 @@ struct Client::Impl {
 
     // 返回 true = 认了这条请求，answer 里装的是应答（`to` 与 `index` 由
     // ControlLink 填）。返回 false = 不认识，对方会等满它自己的超时。
-    bool serveRequest(const Frame& req, Frame& answer)
+    // 返回 kAnswered = answer 里装的是应答（`to` 与 `index` 由 ControlLink
+    // 填）；kDeferred = 慢活，已经交给工作线程，完成后用 reply 应答；
+    // kUnknown = 不认识，对方会等满它自己的超时。
+    ControlLink::Disposition serveRequest(const Frame& req, Frame& answer, ControlLink::Reply reply)
     {
         switch (req.type) {
         case FrameType::kAskFileList:
             serveFileList(req, answer);
-            return true;
+            return ControlLink::Disposition::kAnswered;
 
         case FrameType::kAskPathMeta:
             servePathMeta(req, answer);
-            return true;
+            return ControlLink::Disposition::kAnswered;
 
         case FrameType::kAskDataChannel:
             serveDataChannel(req, answer);
-            return true;
+            return ControlLink::Disposition::kAnswered;
 
         case FrameType::kAskFilePull:
-            servePullRequest(req, answer, false);
-            return true;
+            return servePullRequest(req, answer, reply, false);
 
         case FrameType::kAskArchivePull:
-            servePullRequest(req, answer, true);
-            return true;
+            return servePullRequest(req, answer, reply, true);
 
         case FrameType::kAskSha256:
         case FrameType::kAskRename:
         case FrameType::kAskCreateDir:
         case FrameType::kAskDelete:
         case FrameType::kAskUnarchive:
-            serveFileOp(req, answer);
-            return true;
+            return serveFileOp(req, answer, reply);
 
         default:
-            return false;
+            return ControlLink::Disposition::kUnknown;
         }
     }
 
@@ -1492,7 +1510,7 @@ struct Client::Impl {
             // 同一条规则（DESIGN §3.8）。不这么做，"落到我的接收目录"这种
             // 最常见的发送，检查会去 stat 对方的进程工作目录，结论恒为
             // "不存在"——检查等于白做，用户以为对方没有那份文件。
-            const auto p = absoluteForPeer(raw);
+            const auto p = fs.absoluteForPeer(raw);
             core::session::RemoteMeta m;
             const auto st = store.stat(p);
             if (st.exists) {
@@ -1521,7 +1539,7 @@ struct Client::Impl {
     //     会失败（磁盘满、权限、文件在压缩中被删）。先回 0 再失败，请求方
     //     只能看到"对方答应了但没来东西"，直到空闲超时——所有失败里最难查的
     //     一种。
-    void servePullRequest(const Frame& req, Frame& answer, bool archive)
+    ControlLink::Disposition servePullRequest(const Frame& req, Frame& answer, ControlLink::Reply reply, bool archive)
     {
         using core::session::FilePullStatus;
 
@@ -1529,147 +1547,188 @@ struct Client::Impl {
 
         std::string path;
         std::string err;
-        auto status = FilePullStatus::kRejected;
-        std::string sendPath;
-        std::string sendName;
-        std::string packPath;   // 打包产生的临时文件，传完要删
-
-        if (!core::session::decodeAskFileList(req.body, path, err)) {
-            status = FilePullStatus::kRejected;
-        } else if (path.empty()) {
-            // 空路径没有意义（根不是文件），明确拒绝。
-            status = FilePullStatus::kRejected;
-        } else {
-            path = core::session::normalizePathText(path);
-            const auto st = store.stat(path);
-            if (archive) {
-                if (!st.exists || !st.isDir) {
-                    status = FilePullStatus::kNotFound;   // 文件请走 §11.9
-                } else {
-                    std::string packErr;
-                    packPath = packDirectory(path, packErr);
-                    if (packPath.empty()) {
-                        status = FilePullStatus::kRejected;
-                    } else {
-                        status = FilePullStatus::kAccepted;
-                        sendPath = packPath;
-                        // 包名用目录最后一段，让对方一眼知道落到本地的是什么
-                        // （§11.10.3）。绝对路径上分隔符可能是 `/` 也可能是
-                        // `\`，两个都要认——否则 C:\foo 会被当成整串名字，
-                        // 包名变成 `C:\foo.tar.xz`（非法文件名）。
-                        const auto slash = path.find_last_of("/\\");
-                        const std::string dirName = (slash == std::string::npos) ? path : path.substr(slash + 1);
-                        sendName = dirName + ".tar.xz";
-                    }
-                }
-            } else {
-                if (!st.exists || st.isDir) {
-                    status = FilePullStatus::kNotFound;
-                } else {
-                    status = FilePullStatus::kAccepted;
-                    sendPath = path;
-                    sendName = fileNameOf(path);
-                }
-            }
+        if (!core::session::decodeAskFileList(req.body, path, err) || path.empty()) {
+            answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kRejected);
+            return ControlLink::Disposition::kAnswered;
         }
+
+        path = core::session::normalizePathText(path);
+        const auto st = store.stat(path);
 
         // 需要对方的数据连接 id 才能发。拿不到就明确拒绝——回"接受"然后
         // 静默发不出去，请求方会一直等到空闲超时。
-        if (status == FilePullStatus::kAccepted) {
-            const auto it = peerDataIds.find(req.from);
-            if (it == peerDataIds.end() || it->second.empty() || dataState != DataState::kReady) {
-                status = FilePullStatus::kRejected;
-                if (!packPath.empty()) {
-                    std::error_code ec;
-                    std::filesystem::remove(packPath, ec);
-                    packPath.clear();
-                }
-            }
-        }
+        const auto it = peerDataIds.find(req.from);
+        const bool canSend = it != peerDataIds.end() && !it->second.empty() && dataState == DataState::kReady;
 
-        answer.body = core::session::encodeAnswerFilePull(status);
-        if (status != FilePullStatus::kAccepted) {
-            return;
-        }
-
-        // ControlLink 在本函数返回后**同步**把应答放进写队列，所以这里排的
-        // 任务一定排在应答之后——上面的顺序依赖这一点。
-        const std::string peerDataId = peerDataIds.at(req.from);
-        const std::string peerId = req.from;   // 重连后重新协商要用
-        std::weak_ptr<char> token = alive;
-        asio::post(ctx, [this, token, sendPath, sendName, peerId, peerDataId, packPath] {
-            if (token.expired() || finished) {
-                return;
+        if (!archive) {
+            // 单个文件：判定全是内存动作，同步回。
+            if (!st.exists || st.isDir) {
+                answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kNotFound);
+                return ControlLink::Disposition::kAnswered;
             }
-            startSend(sendPath, sendName, peerId, peerDataId, [packPath](const Outcome&) {
-                // 传完（成功、失败、取消）都删：留着的临时包只会越积越多，
-                // 而它已经没用了。
-                if (packPath.empty()) {
+            if (!canSend) {
+                answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kRejected);
+                return ControlLink::Disposition::kAnswered;
+            }
+            answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kAccepted);
+
+            // ControlLink 在本函数返回后**同步**把应答放进写队列，所以这里排的
+            // 任务一定排在应答之后——下面的顺序依赖这一点。
+            const std::string peerDataId = it->second;
+            const std::string peerId = req.from;   // 重连后重新协商要用
+            const std::string sendName = fileNameOf(path);
+            std::weak_ptr<char> token = alive;
+            asio::post(ctx, [this, token, path, sendName, peerId, peerDataId] {
+                if (token.expired() || finished) {
                     return;
                 }
-                std::error_code ec;
-                std::filesystem::remove(packPath, ec);
+                startSend(path, sendName, peerId, peerDataId, {});
             });
-        });
+            return ControlLink::Disposition::kAnswered;
+        }
+
+        // 目录：要打包成 tar.xz 再发。这一步是 O(大小) 的，必须离开 io 线程
+        // （见 runHeavy 的说明）。
+        if (!st.exists || !st.isDir) {
+            answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kNotFound);
+            return ControlLink::Disposition::kAnswered;
+        }
+        if (!canSend) {
+            answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kRejected);
+            return ControlLink::Disposition::kAnswered;
+        }
+
+        // 包名用目录最后一段，让对方一眼知道落到本地的是什么（§11.10.3）。
+        // 绝对路径上分隔符可能是 `/` 也可能是 `\`，两个都要认——否则 C:\foo
+        // 会被当成整串名字，包名变成 `C:\foo.tar.xz`（非法文件名）。
+        const auto slash = path.find_last_of("/\\");
+        const std::string dirName = (slash == std::string::npos) ? path : path.substr(slash + 1);
+        const std::string sendName = dirName + ".tar.xz";
+        const std::string peerDataId = it->second;
+        const std::string peerId = req.from;
+        std::weak_ptr<char> token = alive;
+
+        const bool queued = runHeavy(
+            // 工作线程：只碰 store（无状态）和 path 的副本。
+            [this, path] {
+                std::string packErr;
+                return fs.packDirectory(path, packErr);
+            },
+            // io 线程：先回应答，再启传输。
+            [this, token, reply, sendName, peerId, peerDataId](std::string packPath) mutable {
+                Frame ans;
+                ans.type = FrameType::kAnswerFilePull;
+                if (packPath.empty()) {
+                    // 打包失败（目录太大 / 磁盘满 / 文件在压缩中被删）。回
+                    // 拒绝比回"接受"然后什么都不来强得多：后者请求方只能
+                    // 等到空闲超时，是最难查的一种失败。
+                    ans.body = core::session::encodeAnswerFilePull(FilePullStatus::kRejected);
+                    reply.send(std::move(ans));
+                    return;
+                }
+
+                ans.body = core::session::encodeAnswerFilePull(FilePullStatus::kAccepted);
+                reply.send(std::move(ans));
+
+                // 应答必须先到对端，否则它在自己的 TransferPeer 建起来之前
+                // 收到数据帧会全部丢掉（那些帧看起来是"没有会话的传输"）。
+                // reply.send 与本任务都投到同一个 io_context，FIFO 保证顺序。
+                asio::post(ctx, [this, token, packPath, sendName, peerId, peerDataId] {
+                    if (token.expired() || finished) {
+                        std::error_code ec;
+                        std::filesystem::remove(packPath, ec);
+                        return;
+                    }
+                    startSend(packPath, sendName, peerId, peerDataId, [packPath](const Outcome&) {
+                        // 传完（成功、失败、取消）都删：留着的临时包只会越积
+                        // 越多，而它已经没用了。
+                        std::error_code ec;
+                        std::filesystem::remove(packPath, ec);
+                    });
+                });
+            });
+
+        if (!queued) {
+            // 本地线程池队列满。没有上游可以暂停（这是对端的请求），只能
+            // 明确拒绝，让它换个时间再要。
+            answer.body = core::session::encodeAnswerFilePull(FilePullStatus::kRejected);
+            return ControlLink::Disposition::kAnswered;
+        }
+        return ControlLink::Disposition::kDeferred;
     }
 
     // ---------------------------------------------------------------------
     // 远端文件操作（PROTOCOL.md §11.12）
     // ---------------------------------------------------------------------
 
-    void serveFileOp(const Frame& req, Frame& answer)
+    ControlLink::Disposition serveFileOp(const Frame& req, Frame& answer, ControlLink::Reply reply)
     {
         switch (req.type) {
         case FrameType::kAskSha256:
-            serveSha256(req, answer);
-            return;
+            // 整文件读一遍：慢，交工作线程。
+            return serveSha256(req, answer, std::move(reply));
         case FrameType::kAskRename:
             serveRename(req, answer);
-            return;
+            return ControlLink::Disposition::kAnswered;
         case FrameType::kAskCreateDir:
             serveCreateDir(req, answer);
-            return;
+            return ControlLink::Disposition::kAnswered;
         case FrameType::kAskDelete:
-            serveDelete(req, answer);
-            return;
+            // 递归删一棵树：可能几万个文件，慢，交工作线程。
+            return serveDelete(req, answer, std::move(reply));
         case FrameType::kAskUnarchive:
-            serveUnarchive(req, answer);
-            return;
+            // 解压：O(包大小)，交工作线程。
+            return serveUnarchive(req, answer, std::move(reply));
         default:
-            return;
+            return ControlLink::Disposition::kUnknown;
         }
     }
 
-    void serveSha256(const Frame& req, Frame& answer)
+    ControlLink::Disposition serveSha256(const Frame& req, Frame& answer, ControlLink::Reply reply)
     {
         using core::session::FileOpStatus;
-        FileOpStatus status = FileOpStatus::kOk;
-        std::vector<char> digest;
         std::string path;
         std::string err;
 
+        answer.type = FrameType::kAnswerSha256;
+
+        auto answerNow = [&answer](FileOpStatus status, std::vector<char> digest) {
+            answer.body.clear();
+            (void)core::session::encodeAnswerSha256(status, digest, answer.body);
+            return ControlLink::Disposition::kAnswered;
+        };
+
         if (!core::session::decodeAskPath(req.body, path, err)) {
-            status = FileOpStatus::kRejected;
-        } else {
-            path = absoluteForPeer(std::move(path));
-            const auto st = store.stat(path);
-            if (!st.exists) {
-                status = FileOpStatus::kNotFound;
-            } else if (st.isDir) {
-                // 目录没有"内容的 SHA-256"。回 kRejected 而不是算一个空摘要
-                // ——后者会让界面显示一串看起来正常的哈希。
-                status = FileOpStatus::kRejected;
-            } else {
-                digest = sha256Of(path, err);
-                if (digest.empty()) {
-                    status = FileOpStatus::kDenied;
-                }
-            }
+            return answerNow(FileOpStatus::kRejected, {});
         }
 
-        answer.type = FrameType::kAnswerSha256;
-        answer.body.clear();
-        (void)core::session::encodeAnswerSha256(status, digest, answer.body);
+        path = fs.absoluteForPeer(std::move(path));
+        const auto st = store.stat(path);
+        if (!st.exists) {
+            return answerNow(FileOpStatus::kNotFound, {});
+        }
+        if (st.isDir) {
+            // 目录没有"内容的 SHA-256"。回 kRejected 而不是算一个空摘要
+            // ——后者会让界面显示一串看起来正常的哈希。
+            return answerNow(FileOpStatus::kRejected, {});
+        }
+
+        // 整文件读一遍算哈希，10GB 的文件在 io 线程上要十几秒，足够把心跳
+        // 拖死（中继 20s + 10s 就判失联）。
+        const bool queued = runHeavy(
+            [this, path] {
+                std::string readErr;
+                return fs.sha256Of(path, readErr);
+            },
+            [reply](std::vector<char> digest) {
+                Frame a;
+                a.type = FrameType::kAnswerSha256;
+                const auto status = digest.empty() ? core::session::FileOpStatus::kDenied : core::session::FileOpStatus::kOk;
+                (void)core::session::encodeAnswerSha256(status, digest, a.body);
+                reply.send(std::move(a));
+            });
+
+        return queued ? ControlLink::Disposition::kDeferred : answerNow(FileOpStatus::kDenied, {});
     }
 
     void serveRename(const Frame& req, Frame& answer)
@@ -1683,8 +1742,8 @@ struct Client::Impl {
         if (!core::session::decodeAskRename(req.body, from, to, err)) {
             status = FileOpStatus::kRejected;
         } else {
-            from = absoluteForPeer(std::move(from));
-            to = absoluteForPeer(std::move(to));
+            from = fs.absoluteForPeer(std::move(from));
+            to = fs.absoluteForPeer(std::move(to));
             const auto src = store.stat(from);
             if (!src.exists) {
                 status = FileOpStatus::kNotFound;
@@ -1712,7 +1771,7 @@ struct Client::Impl {
         if (!core::session::decodeAskPath(req.body, path, err)) {
             status = FileOpStatus::kRejected;
         } else {
-            path = absoluteForPeer(std::move(path));
+            path = fs.absoluteForPeer(std::move(path));
             const auto st = store.stat(path);
             if (st.exists) {
                 // 已经存在（目录或同名文件）：报 kExists 而不是"mkdirs 成功"。
@@ -1728,217 +1787,106 @@ struct Client::Impl {
         (void)core::session::encodeAnswerFileOp(status, answer.body);
     }
 
-    void serveDelete(const Frame& req, Frame& answer)
+    ControlLink::Disposition serveDelete(const Frame& req, Frame& answer, ControlLink::Reply reply)
     {
         using core::session::FileOpStatus;
-        FileOpStatus status = FileOpStatus::kOk;
         std::vector<std::string> paths;
-        std::vector<std::string> failed;
         std::string err;
 
+        answer.type = FrameType::kAnswerDelete;
+
+        auto answerNow = [&answer](FileOpStatus status, std::vector<std::string> failed) {
+            answer.body.clear();
+            (void)core::session::encodeAnswerDelete(status, failed, answer.body);
+            return ControlLink::Disposition::kAnswered;
+        };
+
         if (!core::session::decodeAskDelete(req.body, paths, err)) {
-            status = FileOpStatus::kRejected;
-        } else {
-            for (const auto& raw : paths) {
-                const auto p = absoluteForPeer(raw);
-                std::string why;
-                if (!removeRecursive(p, why)) {
-                    failed.push_back(p);
-                }
-            }
-            status = failed.empty() ? FileOpStatus::kOk : FileOpStatus::kDenied;
+            return answerNow(FileOpStatus::kRejected, {});
         }
 
-        answer.type = FrameType::kAnswerDelete;
-        answer.body.clear();
-        (void)core::session::encodeAnswerDelete(status, failed, answer.body);
+        // 绝对路径先在这里算好（在 io 线程上）。下面交给工作线程的只有
+        // 已经定好的绝对路径，工作线程不再碰 targetPath——它在会话中途
+        // 可以被 setReceiveDirOnSession 改掉，读它等于读一个正在被人写的
+        // 字符串。
+        std::vector<std::string> absPaths;
+        absPaths.reserve(paths.size());
+        for (const auto& raw : paths) {
+            absPaths.push_back(fs.absoluteForPeer(raw));
+        }
+
+        // 递归删树可能是几万个文件，慢盘上要几十秒。
+        const bool queued = runHeavy(
+            [this, absPaths] {
+                std::vector<std::string> failed;
+                for (const auto& p : absPaths) {
+                    std::string why;
+                    if (!fs.removeRecursive(p, why)) {
+                        failed.push_back(p);
+                    }
+                }
+                return failed;
+            },
+            [reply](std::vector<std::string> failed) {
+                Frame a;
+                a.type = FrameType::kAnswerDelete;
+                const auto status = failed.empty() ? core::session::FileOpStatus::kOk : core::session::FileOpStatus::kDenied;
+                (void)core::session::encodeAnswerDelete(status, failed, a.body);
+                reply.send(std::move(a));
+            });
+
+        return queued ? ControlLink::Disposition::kDeferred : answerNow(FileOpStatus::kDenied, absPaths);
     }
 
-    void serveUnarchive(const Frame& req, Frame& answer)
+    ControlLink::Disposition serveUnarchive(const Frame& req, Frame& answer, ControlLink::Reply reply)
     {
         using core::session::FileOpStatus;
-        FileOpStatus status = FileOpStatus::kOk;
-        std::string dir;
         std::string path;
         std::string err;
 
+        answer.type = FrameType::kAnswerUnarchive;
+
+        auto answerNow = [&answer](FileOpStatus status, std::string dir) {
+            answer.body.clear();
+            (void)core::session::encodeAnswerUnarchive(status, dir, answer.body);
+            return ControlLink::Disposition::kAnswered;
+        };
+
         if (!core::session::decodeAskPath(req.body, path, err)) {
-            status = FileOpStatus::kRejected;
-        } else {
-            path = absoluteForPeer(std::move(path));
-            const auto st = store.stat(path);
-            if (!st.exists || st.isDir) {
-                status = FileOpStatus::kNotFound;
-            } else {
+            return answerNow(FileOpStatus::kRejected, {});
+        }
+
+        path = fs.absoluteForPeer(std::move(path));
+        const auto st = store.stat(path);
+        if (!st.exists || st.isDir) {
+            return answerNow(FileOpStatus::kNotFound, {});
+        }
+
+        // 解压是 O(包大小) 的：一个 1GB 的包在 io 线程上要十几秒，足够让
+        // 中继判失联。unpackArchive 是静态函数，不碰 this。
+        const bool queued = runHeavy(
+            [path] {
                 // 与本地右键「解压缩」同一语义：解到 `<父目录>/<包名去后缀>/`，
                 // 成功后删包。intoSubdir=true：本操作解的是对端自己的包，
                 // 形状可能是"有顶层目录"也可能是"没有"，多套一层比散在父目录
                 // 安全（散开会把内容混进用户自己的文件里）。
-                dir = Client::unpackArchive(path, true);
+                std::string dir = Client::unpackArchive(path, true);
                 if (dir.empty()) {
-                    status = FileOpStatus::kFailed;
-                } else {
-                    // 统一成 `/` 分隔：std::filesystem 在 Windows 上拼出来是
-                    // 反斜杠，界面直接显示会与其它远端路径不一致。
-                    dir = core::session::normalizePathText(dir);
+                    return dir;
                 }
-            }
-        }
+                // 统一成 `/` 分隔：std::filesystem 在 Windows 上拼出来是
+                // 反斜杠，界面直接显示会与其它远端路径不一致。
+                return std::string(core::session::normalizePathText(dir));
+            },
+            [reply](std::string dir) {
+                Frame a;
+                a.type = FrameType::kAnswerUnarchive;
+                const auto status = dir.empty() ? core::session::FileOpStatus::kFailed : core::session::FileOpStatus::kOk;
+                (void)core::session::encodeAnswerUnarchive(status, dir, a.body);
+                reply.send(std::move(a));
+            });
 
-        answer.type = FrameType::kAnswerUnarchive;
-        answer.body.clear();
-        (void)core::session::encodeAnswerUnarchive(status, dir, answer.body);
-    }
-
-    // 把对端发来的路径还原成本机可用的绝对路径。
-    //
-    // 两件事：规范化（反斜杠 / 重复分隔符 / 点段），以及"相对路径按接收
-    // 目录解析"。后者与发送落点是同一条规则（DESIGN.md §3.8）——对方说
-    // "落到你的接收目录"，实际是 `<接收目录>/name`，不是本进程的工作目录。
-    std::string absoluteForPeer(std::string p) const
-    {
-        p = core::session::normalizePathText(p);
-        if (!p.empty() && !core::session::isAbsolutePathText(p) && !targetPath.empty()) {
-            p = core::session::joinPathText(targetPath, p);
-        }
-        return p;
-    }
-
-    // 流式计算 SHA-256。用 IFileStore 的读流而不是 std::ifstream：路径编码
-    // （Windows 宽字符）与"打开失败给 Status"都已在实现里处理过。
-    std::vector<char> sha256Of(const std::string& path, std::string& err) const
-    {
-        Status st;
-        auto stream = store.openRead(path, st);
-        if (!stream) {
-            err = st.message;
-            return {};
-        }
-        crypto::Sha256 hash;
-        std::vector<char> buf(1U << 20);
-        while (true) {
-            const auto n = stream->read(buf.data(), buf.size(), st);
-            if (!st.ok()) {
-                err = st.message;
-                return {};
-            }
-            if (n == 0) {
-                break;   // 正常 EOF
-            }
-            hash.update(buf.data(), n);
-        }
-        const auto digest = hash.digest();
-        return std::vector<char>(digest.begin(), digest.end());
-    }
-
-    // 递归删除。IFileStore::remove 是单层的（只删空目录或单文件），而
-    // "删一个目录"要连内容一起走。不用 std::filesystem::remove_all：它在
-    // 遇到占用时会中途停下，且不告诉调用方**哪一项**没删掉——界面要的
-    // 正是这份清单（v1 的失败清单语义）。
-    bool removeRecursive(const std::string& path, std::string& err)
-    {
-        const auto st = store.stat(path);
-        if (!st.exists) {
-            err = "路径不存在";
-            return false;
-        }
-        if (!st.isDir) {
-            const auto r = store.remove(path);
-            if (!r.ok()) {
-                err = r.message;
-                return false;
-            }
-            return true;
-        }
-        std::vector<filestore::DirEntry> entries;
-        if (const auto r = store.list(path, false, entries); !r.ok()) {
-            err = r.message;
-            return false;
-        }
-        for (const auto& e : entries) {
-            if (!removeRecursive(store.join(path, e.name), err)) {
-                return false;
-            }
-        }
-        const auto r = store.remove(path);   // 现在空了，能删掉
-        if (!r.ok()) {
-            err = r.message;
-            return false;
-        }
-        return true;
-    }
-
-    // 递归收集要打包的条目。DirEntry.name 只有文件名，所以这里自己拼相对
-    // 路径——store.list 的 recursive 模式不返回层级信息。
-    //
-    // 返回 false 表示超限（文件数或字节数），由调用方转成"拒绝"。
-    bool collectItems(const std::string& absDir, const std::string& relPrefix, std::vector<filestore::ArchiveItem>& items,
-                      std::uint64_t& bytes) const
-    {
-        std::vector<filestore::DirEntry> entries;
-        if (!store.list(absDir, false, entries).ok()) {
-            return true;   // 某一层读不了就跳过它，不因此让整次打包失败
-        }
-        for (const auto& e : entries) {
-            if (e.isDir) {
-                // 空目录也要进包：只收文件会让"解出来少了几个空目录"，
-                // 而空目录有时是有意义的（占位、目录结构约定）。
-                const std::string rel = relPrefix.empty() ? e.name : relPrefix + "/" + e.name;
-                filestore::ArchiveItem dirItem;
-                dirItem.sourcePath = absDir + "/" + e.name;
-                dirItem.entryName = rel + "/";
-                items.push_back(std::move(dirItem));
-
-                if (!collectItems(absDir + "/" + e.name, rel, items, bytes)) {
-                    return false;
-                }
-                continue;
-            }
-            bytes += e.size;
-            if (items.size() >= kMaxPackFiles || bytes > kMaxPackBytes) {
-                return false;
-            }
-            filestore::ArchiveItem item;
-            item.sourcePath = absDir + "/" + e.name;
-            item.entryName = relPrefix.empty() ? e.name : relPrefix + "/" + e.name;
-            items.push_back(std::move(item));
-        }
-        return true;
-    }
-
-    // 把目录打包到系统临时目录，返回包路径（失败返回空串）。
-    //
-    // **不能放进接收目录**：那会让对端在列举里看到这个临时包，也污染用户目录。
-    std::string packDirectory(const std::string& absDir, std::string& err)
-    {
-        std::vector<filestore::ArchiveItem> items;
-        std::uint64_t bytes = 0;
-        if (!collectItems(absDir, std::string(), items, bytes)) {
-            err = "目录过大（超过 " + std::to_string(kMaxPackFiles) + " 个文件或 256 MiB），请分批取回";
-            return std::string();
-        }
-        if (items.empty()) {
-            err = "目录是空的";
-            return std::string();
-        }
-
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const auto path = std::filesystem::temp_directory_path() / ("relayer-pack-" + std::to_string(stamp) + ".tar.xz");
-
-        filestore::TarXzArchiver archiver(store);
-        filestore::ArchiveOptions options;
-        // 级别 1：传输场景里网络是瓶颈，压缩比多省的那点字节不值"多等 30 秒"
-        // （PROTOCOL.md §11.10.3）。
-        options.compressionLevel = 1;
-        std::vector<std::string> skipped;
-        const auto st = archiver.create(path.string(), items, options, skipped);
-        if (!st.ok()) {
-            std::error_code ec;
-            std::filesystem::remove(path, ec);   // 半成品不能留下
-            err = "打包失败：" + st.message;
-            return std::string();
-        }
-        return path.string();
+        return queued ? ControlLink::Disposition::kDeferred : answerNow(FileOpStatus::kFailed, {});
     }
 
     // ---------------------------------------------------------------------
@@ -2627,6 +2575,55 @@ struct Client::Impl {
         }
         requestPeerList();
     }
+
+    // ---- 本地重活的执行器 ----
+
+    // 把一段 O(文件大小) 的活丢给工作线程，完成后在 io 线程上执行 done。
+    //
+    // 为什么需要它：打包目录、解压、算整文件哈希、递归删树都不该在 io 线程
+    // 上做。实测打包 80 MiB 内容不可压的目录要 60 秒（xz 在这种数据上只有
+    // 1.3 MiB/s），而心跳是 20s 空闲 + 10s 等 ping——中继那边会先判本端
+    // 失联并掐连接，请求方等到 120 秒的慢请求超时才失败，报的是"对端可能
+    // 已离线"，与真实原因（本端在闷头压缩）完全对不上。
+    //
+    // 三个调用点各写一遍"提交 → 判是否接受 → 投回 io 线程 → 判 token"太
+    // 啰嗦，漏判一处就是崩溃，所以收在这里。
+    //
+    // 契约：
+    //   - job 在**工作线程**上跑，只能碰 const 的成员（store 是无状态的
+    //     且方法全 const，可以；config 构造后不再改，也可以）；
+    //   - done 在 io 线程上跑，token 已经判过，可以放心碰 Impl；
+    //   - 返回 false = 池子队列满，job 没跑，done 也不会被调用。调用方应当
+    //     直接回一个"拒绝"——这里没有上游可以暂停，反向背压不成立。
+    template <typename Job, typename Done> bool runHeavy(Job job, Done done)
+    {
+        auto tokenOf = std::weak_ptr<char>(alive);
+        const auto accepted = localPool.submit([this, tokenOf, job = std::move(job), done = std::move(done)]() mutable {
+            auto result = job();
+            // 结果回 io 线程。Impl 已经没了就丢掉——没有任何人能接收它。
+            if (tokenOf.expired()) {
+                return;
+            }
+            asio::post(ctx, [tokenOf, done = std::move(done), result = std::move(result)]() mutable {
+                if (tokenOf.expired()) {
+                    return;
+                }
+                done(std::move(result));
+            });
+        });
+        return accepted;
+    }
+
+    // 本地重活专用线程池（打包 / 解压 / 整文件哈希 / 递归删除）。
+    //
+    // 为什么不复用传输用的池：那个池归 TransferLink 所有，而且是有界队列 +
+    // 背压语义（满了要暂停收数据）。本地重活挤进去会让"打包占满队列"变成
+    // "收不了数据"。两个池各管一件事，代价是两三个空闲线程。
+    //
+    // **必须声明在成员列表的最后**：C++ 按声明逆序析构，排最后 = 最先析构，
+    // 于是"等待正在跑的任务"发生在其他成员还都活着的时候。写在前面的话，
+    // 一个还在打包的工作线程会踩到已经销毁的 store。
+    core::transfer::WorkerPool localPool{2, 8};
 };
 
 // ---------------------------------------------------------------------------

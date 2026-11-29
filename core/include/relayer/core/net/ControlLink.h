@@ -84,6 +84,58 @@ public:
     };
     using AnswerFn = std::function<void(const Answer&)>;
 
+    // 对端请求的应答时机。
+    //
+    // 大多数请求（在线表、列目录、查元信息）是纯内存动作，当场就能填好
+    // answer。但有几类是 O(文件大小) 的：打包整个目录、解压、算整文件
+    // 哈希、递归删除。这些**必须**交给工作线程——它们跑在 io 线程上会把
+    // 心跳、收帧、超时判定一起卡住。
+    //
+    // 这不是理论风险：打包一个 80 MiB 的目录（内容不可压）实测 40 秒以上，
+    // 而中继的心跳是 20s 空闲 + 10s 等 ping，于是中继先判本端失联并断开，
+    // 请求方等到 120s 的慢请求超时才失败，报的是"对端可能已离线"——完全
+    // 指错了方向。
+    enum class Disposition {
+        kAnswered,   // answer 已填好，本类立刻发出
+        kDeferred,   // 稍后用 reply.send(...) 应答；answer 被忽略
+        kUnknown,    // 不认识这类请求，不回任何应答（对端等它自己的超时）
+    };
+
+    // 延后应答的句柄。可拷贝、可跨线程持有。
+    //
+    // 只生效一次：send() 之后再 send() 是空操作——重复回帧会让对端按
+    // "应答类型与请求不匹配"收掉，比不回更糟。
+    //
+    // 析构时还没 send 就什么也不发（等价于放弃）。对端会等满它自己的超时，
+    // 这是协议允许的（§9 靠超时自己发现），比回一个假成功诚实。
+    class Reply
+    {
+    public:
+        Reply() = default;
+
+        // 填一帧应答并发送。可以从**任意线程**调用：内部投回 io 线程再写。
+        // 连接已经关闭时静默丢弃。
+        void send(protocol::Frame answer) const;
+
+        [[nodiscard]] bool answered() const noexcept;
+
+    private:
+        friend class ControlLink;
+
+        struct State {
+            std::weak_ptr<ControlLink> link;
+            std::string peerId;
+            std::int64_t requestIndex = 0;   // 与帧头的 index 同型（i64），不做转换
+            std::atomic<bool> done{false};
+        };
+
+        explicit Reply(std::shared_ptr<State> state) : state_(std::move(state))
+        {
+        }
+
+        std::shared_ptr<State> state_;
+    };
+
     struct Handler {
         // 连接可用（认证完成）。
         //
@@ -95,14 +147,19 @@ public:
         // 连接结束（用户关闭、认证失败、中继断开、心跳超时）。保证只一次。
         std::function<void(Status why)> onClosed;
 
-        // 对端发来的请求。填 answer 的 type 与 body 即可——`to` 与 `index`
-        // 由 ControlLink 负责（回显请求号是配对的唯一依据，不能让业务漏填）。
+        // 对端发来的请求。kAnswered 时填 answer 的 type 与 body 即可——
+        // `to` 与 `index` 由 ControlLink 负责（回显请求号是配对的唯一依据，
+        // 不能让业务漏填）。
         //
-        // 返回 false = 不认识这条请求。此时**不回任何应答**：对端会等满它
-        // 自己的超时，但它至少能确定"这台对端不认识"，而不是收到一个假的
+        // 返回 kUnknown = 不认识这条请求。此时**不回任何应答**：对端会等满
+        // 它自己的超时，但它至少能确定"这台对端不认识"，而不是收到一个假的
         // 成功。任何模式下都必须应答的帧（列举、取文件）由上层决定要不要
         // 注册，不由本类替它决定。
-        std::function<bool(const protocol::Frame& req, protocol::Frame& answer)> onPeerRequest;
+        //
+        // 返回 kDeferred = 这条请求要慢活。把 reply 交给工作线程，活干完再
+        // reply.send(...)。注意 reply 是唯一凭据：既不该丢，也不该拷到
+        // 多个线程各发一次。
+        std::function<Disposition(const protocol::Frame& req, protocol::Frame& answer, Reply reply)> onPeerRequest;
 
         // 既不是请求也不是应答的帧（例如服务端的 kNotifyClientList）。
         std::function<void(const protocol::Frame& f)> onNotice;
@@ -170,6 +227,10 @@ private:
     void onSessionClosed(Status why);
     void deliver(std::uint64_t id, bool ok, Status status, std::vector<char> body);
     void failAll(const Status& why);
+
+    // 把一帧应答发出去（kAnswered 的同步路径与 Reply 的延后路径共用）。
+    // index/to 在这里统一填：回显请求号是配对的唯一依据。
+    void sendAnswer(const std::string& to, std::int64_t index, protocol::Frame answer);
 
     asio::io_context& ctx_;
     Config config_;

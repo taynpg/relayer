@@ -1,5 +1,6 @@
 #include "relayer/core/net/ControlLink.h"
 
+#include <asio/post.hpp>
 #include <utility>
 
 #include "relayer/core/protocol/Pairing.h"
@@ -118,25 +119,58 @@ void ControlLink::onSessionFrame(const Frame& f)
 
     if (protocol::isAskType(f.type)) {
         Frame answer;
-        bool handled = false;
+        auto disposition = Disposition::kUnknown;
         if (handler_.onPeerRequest) {
-            handled = handler_.onPeerRequest(f, answer);
+            auto state = std::make_shared<Reply::State>();
+            state->link = weak_from_this();
+            state->peerId = f.from;
+            state->requestIndex = f.index;
+            disposition = handler_.onPeerRequest(f, answer, Reply(std::move(state)));
         }
-        if (!handled) {
-            // 不认识的请求：静默丢弃（见头文件）。
-            return;
+        if (disposition == Disposition::kAnswered) {
+            sendAnswer(f.from, f.index, std::move(answer));
         }
-        // `to` 与 `index` 由本类填：回显请求号是配对的唯一依据，
-        // 交给业务就意味着迟早有一处漏填。
-        answer.to = f.from;
-        answer.index = f.index;
-        (void)session_->send(answer);
+        // kDeferred：等 reply.send()。kUnknown：不回，对端等它自己的超时。
         return;
     }
 
     if (handler_.onNotice) {
         handler_.onNotice(f);
     }
+}
+
+void ControlLink::sendAnswer(const std::string& to, std::int64_t index, Frame answer)
+{
+    if (closing_ || session_ == nullptr) {
+        return;   // 连接已经没了：应答无处可去，对端会等它自己的超时
+    }
+    // `to` 与 `index` 在这里统一填：回显请求号是配对的唯一依据，交给业务
+    // 就意味着迟早有一处漏填。
+    answer.to = to;
+    answer.index = index;
+    // 发不出去不改写任何结论：这是"顺路回一句"，不是本端的业务动作。
+    (void)session_->send(answer);
+}
+
+void ControlLink::Reply::send(Frame answer) const
+{
+    if (!state_ || state_->done.exchange(true)) {
+        return;   // 已经回过了；重复回帧会让对端按"应答类型不匹配"收掉
+    }
+
+    auto link = state_->link.lock();
+    if (!link) {
+        return;   // 连接对象已经销毁
+    }
+
+    // 投回 io 线程：调用方通常在工作线程上（打包/解压/哈希刚跑完）。
+    asio::post(link->ctx_, [link, peer = state_->peerId, index = state_->requestIndex,
+                            frame = std::move(answer)]() mutable { link->sendAnswer(peer, index, std::move(frame)); });
+}
+
+bool ControlLink::Reply::answered() const noexcept
+{
+    return !state_ || state_->done.load();
 }
 
 void ControlLink::onSessionClosed(Status why)

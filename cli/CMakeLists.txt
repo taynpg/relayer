@@ -15,6 +15,7 @@
 
 add_library(relayer_client STATIC
     src/Client.cpp
+    src/RemoteFs.cpp
 )
 
 target_include_directories(relayer_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
