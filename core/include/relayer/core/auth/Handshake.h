@@ -55,16 +55,36 @@ namespace params {
 // 域分隔串（PROTOCOL.md §7.3）。作用是把本次 HMAC 与"任何其他用到同一
 // 密钥的 HMAC"区分开：没有它，若将来某环节也用 key 做 MAC，攻击者可能
 // 把两个场景的输出互换。
+//
+// 这里的 v2 是**认证方案**的版本，不跟帧头的协议版本走：后面的 3 指的是
+// "认证构造"改造过一次，而不是协议版本 3。改迭代次数不需要动它（迭代数
+// 只影响密钥派生，不参与 proof 的 HMAC）。
 inline constexpr std::string_view kAuthTag = "relayer/auth/v2";   // 15 字节（不含 NUL）
 
 inline constexpr std::size_t kSaltSize = 16;
 inline constexpr std::size_t kNonceSize = 32;
 inline constexpr std::size_t kProofSize = 32;   // = SHA-256 摘要长度
 
-// PBKDF2 迭代次数。这个值同时决定服务端握手延迟和老客户端的兼容性，
-// 所以钉在协议文档里，而不是做成可配置项：服务端私自调高会让所有客户端
-// 算出不同的 key，握手的失败现象与"口令错"完全一样。
-inline constexpr std::uint32_t kDefaultIterations = 20000;
+// PBKDF2 迭代次数。
+//
+// **这个值不在线上传输**：两端各自硬编码，靠帧头版本号保证"两边是同一代
+// 协议"。所以改它必须同时把 frame::kVersion 往上提一位——否则老客户端算出
+// 的 key 与新服务端不同，失败现象与"口令错"完全一样，而这是最难排查的
+// 一类问题（口令明明是对的）。
+//
+// 数值的来历（2026-11-29 实测，本机 clang64）：两万次 7ms，六十万次 242ms。
+// 60 万是 OWASP 对 PBKDF2-HMAC-SHA256 的现行建议值，相对两万次把离线爆破
+// 的成本提高 30 倍。
+//
+// 这 30 倍之所以几乎不花时间，是因为同一天把 PBKDF2 的内循环也修了：原来
+// 每轮都重新拼 ipad/opad、多压两个 block，实测慢一倍——旧实现的两万次
+// （240ms）比新实现的六十万次（242ms）还慢。换句话说，提升强度用的是原来
+// 浪费掉的 CPU，而不是用户的等待时间。
+//
+// 注意 Debug 下 -O0 会让它慢约 8 倍（每次握手 2 秒，整个测试套件要多跑
+// 几十秒）。common/CMakeLists.txt 里因此把这一层的 Debug 优化级别单独提到
+// -O2，见那里的注释。
+inline constexpr std::uint32_t kDefaultIterations = 600000;
 
 // 载荷布局（PROTOCOL.md §7.1）：
 //   kAuthChallenge = salt[16] || nonceS[32]           = 48

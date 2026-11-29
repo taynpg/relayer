@@ -31,6 +31,31 @@ public:
     static Digest hash(const void* data, std::size_t len);
     static std::string hex(const Digest& digest);
 
+    // HMAC 的**预计算调度**（PBKDF2 专用，不对外承诺稳定性）。
+    //
+    // 普通 hmacSha256 每次调用都要把 key 补齐成 64 字节、异或出 ipad/opad、
+    // 再把这两个 block 各压一次。对一个 32 字节的 key，这些工作每次都一样。
+    // PBKDF2 用同一把 key 迭代几十万次，等于每轮白做两次压缩。
+    //
+    // 这个类把"吸收过 ipad / opad 的状态"算一次存下来，之后每次 mac() 只压
+    // 数据块：每轮从 4 次压缩降到 2 次。输出与 hmacSha256 逐字节相同——
+    // CryptoTest 里多个迭代数的测试向量覆盖了这一条（向量是独立算出来的，
+    // 不是拿本实现自证）。
+    class HmacSchedule
+    {
+    public:
+        HmacSchedule(const void* key, std::size_t keyLen);
+
+        // 等价于 hmacSha256(key, keyLen, data, dataLen)。
+        [[nodiscard]] Digest mac(const void* data, std::size_t dataLen) const;
+
+    private:
+        // 存原始状态而不是存两个 Sha256：Sha256 在自己的定义里还是不完全
+        // 类型，不能作为自己的非静态数据成员。
+        std::array<std::uint32_t, 8> innerState_{};
+        std::array<std::uint32_t, 8> outerState_{};
+    };
+
 private:
     void transform(const std::uint8_t block[kBlockSize]);
 
@@ -71,8 +96,9 @@ using HmacKey = Sha256::Digest;   // 派生出来的密钥固定 32 字节
 // 从口令派生 32 字节密钥。
 //
 // iterations 是安全与延迟的权衡：本项目的默认值见 auth 层的 kDefaultIterations
-// （20000）。这个数字在 2010 年代够用，放在今天偏低，但它同时也决定了
-// 老客户端能否连上新服务端——改它等于改协议，所以定在协议文档里而不是这里。
+// （当前 60 万）。这个值同时也是"老客户端能否连上新服务端"的决定因素——
+// 它不在线上传输，两端各自硬编码，所以改它等于改协议：必须同时提升帧头的
+// 协议版本，否则失败现象与"口令错"完全一样。
 //
 // 不提供"从外部注入迭代次数"的重载：那会让攻击者可以要求服务端用
 // 1 次迭代来握手，等于绕过强度设计。迭代次数由协议版本钉死。

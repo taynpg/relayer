@@ -33,6 +33,18 @@ target_link_libraries(relayer_common PUBLIC relayer_miniz_impl)
 
 relayer_set_warnings(relayer_common)
 
+# common 在 Debug 下仍然开 -O2。
+#
+# 理由只有一个：PBKDF2 是纯粹的计算密集循环，-O0 比 -O2 慢约 8 倍。迭代数
+# 提到 60 万之后，一次握手在 -O0 下要 4 秒，而 ctest 里的 AuthTest 有几十个
+# 用例、e2e 有二十几个场景，每个都要握手——整套测试会从几分钟变成十几分钟。
+#
+# 为什么不整体提高 Debug 的优化级别：那会让"用 -O0 照出竞态"这个前提失效，
+# 而 Debug 存在的意义正是抓 Release 靠时序躲过的问题（见 MEMORY.md）。
+# 这一层只有纯原语（Status / crypto / deflate / 定时器精度），没有业务逻辑，
+# 也不需要单步调试；业务代码仍然一律 -O0。
+target_compile_options(relayer_common PRIVATE "$<$<CONFIG:Debug>:-O2>")
+
 if(WIN32)
     # timeBeginPeriod：把系统定时器分辨率从 15.6ms 提到 1ms。传输引擎的推进
     # 完全按 tick 走，默认分辨率会把每次 tick 向上取整到 15.6ms，吞吐因此

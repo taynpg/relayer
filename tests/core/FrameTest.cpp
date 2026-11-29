@@ -587,10 +587,14 @@ TEST_CASE("版本不符时返回协议错误", "[protocol][unpack][error]")
     src.body = toBytes("x");
     Bytes wire = packFrame(src);
 
-    // 把 version 从 2 改成 3，并重算 headerCrc，
+    // 把 version 改成"当前版本 + 1"，并重算 headerCrc，
     // 模拟"对端确实是按协议打的包，只是用了别的版本号"。
-    wire[4] = static_cast<char>(3);
-    wire[5] = static_cast<char>(0);
+    //
+    // 这里必须从 kVersion 推导而不是写死数字：写死 3 的时候，升到 v3 之后
+    // 这条用例就变成"版本正确"，反而测不到任何东西（而且它仍然是绿的）。
+    const std::uint16_t wrongVersion = static_cast<std::uint16_t>(relayer::protocol::frame::kVersion + 1);
+    wire[4] = static_cast<char>(wrongVersion & 0xFF);
+    wire[5] = static_cast<char>((wrongVersion >> 8) & 0xFF);
     const std::uint32_t newCrc = crc32(wire.data(), 32);
     for (std::size_t i = 0; i < 4; ++i) {
         wire[32 + i] = static_cast<char>((newCrc >> (8 * i)) & 0xFF);

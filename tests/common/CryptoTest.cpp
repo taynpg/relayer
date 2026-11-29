@@ -165,7 +165,7 @@ TEST_CASE("PBKDF2-HMAC-SHA256 与公开参考值一致", "[crypto][pbkdf2][vecto
         REQUIRE(toHex(got) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
     }
 
-    SECTION("iterations=20000（协议默认值）")
+    SECTION("iterations=20000（协议 v2 的默认值，作为历史向量保留）")
     {
         const Bytes salt = fromHex("73616c74");
         const auto got = pbkdf2HmacSha256("password", salt.data(), salt.size(), 20000);

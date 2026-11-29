@@ -22,7 +22,10 @@ constexpr std::string_view kPayloadSalt = "relayer/payload/v1";
 
 // 与握手一致（auth::kDefaultIterations）。分开写而不是共用一个常量：
 // 这两处将来可能各自调整，共用一个会让"改握手强度"意外地改掉加密强度。
-constexpr std::uint32_t kPayloadIterations = 20000;
+//
+// 但要记住它们**同时**受帧头版本号约束：两者都不在线上传输，两端靠
+// frame::kVersion 保证用的是同一组参数。改这里也得升版本。
+constexpr std::uint32_t kPayloadIterations = 600000;
 
 void appendU16(std::vector<char>& out, std::uint16_t v)
 {

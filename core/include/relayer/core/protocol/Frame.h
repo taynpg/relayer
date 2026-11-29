@@ -263,11 +263,16 @@ enum FrameFlags : std::uint16_t {
 namespace frame {
 // 'R','F','M','1' 按小端读成 u32
 constexpr std::uint32_t kMagic = 0x314D4652;
-constexpr std::uint16_t kVersion = 2;
+
+// 协议版本。`version != kVersion` 一律 kProtocolError 并断开（PROTOCOL.md §5.3）。
+//
+// 3：PBKDF2 迭代数从两万提到六十万。这个值不在线上传，两端各自硬编码，
+//    所以必须靠版本号把"新旧混用"挡在握手之前——否则表现成"口令错"。
+constexpr std::uint16_t kVersion = 3;
 
 constexpr std::size_t kFixedHeaderSize = 36;
 
-// 单帧上限。32MB 的依据：分块传输的块大小是 4MB，留 8 倍余量给
+// 单帧上限。32MB 的依据：分块传输的块大小协议上限是 4 MiB，留 8 倍余量给
 // "一个帧里塞多个块 + 加密膨胀 + 包头"的极端情况；同时它小于常见的
 // 16 位有符号 int 上限，避免把长度转 int 时溢出。
 constexpr std::uint32_t kMaxFrameSize = 32u * 1024 * 1024;

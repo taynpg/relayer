@@ -83,7 +83,11 @@ TEST_CASE("auth constants match PROTOCOL.md", "[auth][protocol]")
 
     SECTION("迭代次数")
     {
-        REQUIRE(params::kDefaultIterations == 20000);
+        // 与 PROTOCOL.md §7.1 的 600000 一致。这个值不在线上传输，所以改它
+        // 必须同时升 frame::kVersion（v2→v3 就是这么来的）：只改这里会让
+        // 新旧混用表现成"口令错"。
+        REQUIRE(params::kDefaultIterations == 600000);
+        REQUIRE(relayer::protocol::frame::kVersion == 3);
     }
 }
 
