@@ -606,7 +606,15 @@ struct Client::Impl {
                         finish(false, negotiationFailed(), Status::Fail(ErrorCode::kTimeout, "data channel negotiation failed"));
                         return;
                     }
-                    startSend(peerPathSource, peerPathRemoteName, toPeerId, peerDataId);
+                    // 进度必须走 per-job 回调。`reportProgress` 一旦认出这是
+                    // 某一路发送，就只调它的回调然后 return——全局 onProgress
+                    // 是接收侧的通道。这里不接，CLI 的 `send` 就完全没有进度行
+                    // （400 MiB 传完一行都没有，2026-11-29 实测）。
+                    startSend(peerPathSource, peerPathRemoteName, toPeerId, peerDataId, {}, [this](const ProgressReport& r) {
+                        if (onProgress) {
+                            onProgress(r);
+                        }
+                    });
                 });
             });
             return;
@@ -2239,6 +2247,28 @@ struct Client::Impl {
                 }
                 suspended = true;   // 空闲看门狗就此停手（见 checkIdle）
                 return;
+            }
+
+            // 成功时补报一条 100%。
+            //
+            // 进度是 100ms 一次的快照，而"完成"是收尾握手这个**事件**：两者
+            // 之间最后一条快照可能停在 9x%，而任务窗口收到结论之后就不再画
+            // 进度了（tracker 也已经被丢掉），于是那一行永远停在 9x%——
+            // 用户看到的是"文件明明传完了，进度停在 94%"。
+            //
+            // 接收侧一直有这个补报（见 onReceivedFile），发送侧漏了。
+            // bytesTotal 取对端声明的总长而不是 lastBytes：进度百分比只是
+            // 一个比值，但界面上还要显示"x / y"，分母必须是真实大小。
+            if (r.outcome == transfer::TransferOutcome::kCompleted) {
+                if (const auto it = linkToSend.find(job.id); it != linkToSend.end()) {
+                    if (const auto jt = sends.find(it->second); jt != sends.end() && jt->second.progress) {
+                        ProgressReport rep;
+                        rep.bytesTotal = job.bytesTotal != 0 ? job.bytesTotal : jt->second.lastBytes;
+                        rep.bytesDone = rep.bytesTotal;
+                        rep.bytesPerSecond = jt->second.speed;
+                        jt->second.progress(rep);
+                    }
+                }
             }
 
             std::function<void(const Outcome&)> done;

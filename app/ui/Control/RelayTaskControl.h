@@ -122,6 +122,12 @@ public:
     void rebuildTable();
     void setStatus(int row, Status st);
     void refreshRowCells(int row);
+
+    // 把这一行的进度定成 100%（保留已有的速度段）。成功结论回来时调用：
+    // 进度是"每 100ms 一次的快照"，完成是"收尾握手这个事件"，两者之间最后
+    // 一个快照必然不满 100%——不补这一下，界面就会停在 9x% 而日志里写着
+    // "发送完成"（用户 2026-11-29 报的就是这个）。
+    void markProgressDone(int row);
     void updateButtons();
     void updateSummary();
 

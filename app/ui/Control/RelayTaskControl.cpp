@@ -422,6 +422,9 @@ void RelayTaskControl::onSendTaskFinished(qint64 taskId, bool ok, const QString&
     }
 
     if (ok) {
+        // 先补满进度再改状态：`setStatus` 只刷状态列，进度列停在最后那个
+        // 快照上——那就是"传完了但显示 94%"的由来。
+        markProgressDone(row);
         setStatus(row, kDone);
     } else {
         setStatus(row, kFailed);
@@ -702,6 +705,28 @@ void RelayTaskControl::refreshRowCells(int row)
     if (auto* it = table_->item(viewRow, kColStatus)) {
         it->setText(style.text);
         it->setForeground(style.color);
+    }
+}
+
+void RelayTaskControl::markProgressDone(int row)
+{
+    if (row < 0 || row >= rows_.size()) {
+        return;
+    }
+    const QString text = progressText_.value(row);
+    // 保留速度段（" · 42.3 MiB/s"），只把百分比换掉：速度是这一次传输的
+    // 真实结果，删掉可惜。没有速度段（从没收到过进度，比如一个小文件在
+    // 第一个 100ms 里就传完了）就给"完成"两个字，比空白强。
+    const QString sep = QStringLiteral(" · ");
+    const qsizetype at = text.indexOf(sep);
+    progressText_[row] = at > 0 ? QStringLiteral("100.0%") + text.mid(at) : QStringLiteral("100.0% · 完成");
+
+    const int viewRow = viewRowOf(row);
+    if (viewRow < 0) {
+        return;   // 不在当前页：模型已改，切页时 fillRow 会带上
+    }
+    if (auto* it = table_->item(viewRow, kColProgress)) {
+        it->setText(progressText_.value(row));
     }
 }
 

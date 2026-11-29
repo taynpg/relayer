@@ -537,8 +537,13 @@ void MainWindow::onProgress(quint64 bytesDone, quint64 bytesTotal, double bytesP
     idleProgressLogged_ = false;
 
     // 节流到每秒一条：进度本来 100ms 一次，全量写日志会淹没结论行。
+    //
+    // 但**到满的那一条不节流**：它是"这次传输走完了"的唯一进度证据，
+    // 被节流掉就只剩一条 9x% 的尾巴——事后翻日志会以为没传完，而这正是
+    // 界面上"停在 94%"的同一件事（进度是快照，完成是事件）。
     const auto now = std::chrono::steady_clock::now();
-    if (now - lastProgressLog_ < std::chrono::seconds(1)) {
+    const bool lastOne = bytesDone >= bytesTotal;
+    if (!lastOne && now - lastProgressLog_ < std::chrono::seconds(1)) {
         return;
     }
     lastProgressLog_ = now;
