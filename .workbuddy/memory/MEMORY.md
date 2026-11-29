@@ -19,6 +19,10 @@
 - **默认分块 256 KiB（不是 4 MiB 上限）**。块大小只决定"控制帧最坏等多久"，
   吞吐由在飞字节数决定（`windowBytes=4 MiB` 换算成块数）。改块大小必须
   同时确认每块固定开销已被消掉，否则会吞吐腰斩。
+- **默认不做整文件内容校验**（2026-11-29 用户明确要求）：发送前不整读源文件
+  算摘要，`TransferPeer::Config::verifyDigest` 默认 false。需要校验用【粗校验】
+  （大小 + 首尾各 64 KiB）或 `op --op sha256`，**不要把摘要塞回关键路径**。
+  代价：伪造残片能被续上（DESIGN §6 记了账）。
 - **id 必须是稳定身份，客户端自己声明**（`DESIGN.md` §3.2，已实现 `2e343aa`；
   `--id` 是**声明**不是断言）。理由：对照表按 id 固定投递，id 漂移会发错人
   （用户真实遇到过）。服务端只校验占用，撞名**拒绝连接并提示**——不自动
@@ -226,24 +230,34 @@ v1 历史。开工前先确认在这两个目录中的哪一个，搞错会误�
   版本是 mt19937 加固定种子。用 `BCryptGenRandom` / `getrandom` / `arc4random_buf`。
 - **"确定性"测试别用含真随机的路径**：客户端每次握手都会生成新 nonce，
   拿两次完整握手比结果必然失败。要测确定性就把随机输入也固定下来。
-- **asio 的 include 根目录是 `third_party/`**，不是 `third_party/asio/`：
-  vendored asio 内部用 `#include "asio/detail/..."` 互引。另外上游没有
-  `asio.hpp` 这个总头文件，别写 `<asio.hpp>`。
-- **asio 目标必须标 `SYSTEM`**：header-only 会在我们的编译单元展开，
-  上游代码不过本项目的 `-Werror -Wsign-conversion`。
-- **asio 的 `run_one()` 在"没有就绪任务但有挂起异步操作"时会阻塞**，
-  不是返回 0。测试里用 `run_for(时限)`，否则会永久挂死。
-- **Windows 上连被拒端口前有 SYN 重传**，测试等待时间要 5 秒以上。
-- **链接报 `ld returned 1` 却没有任何诊断 = 目标 exe 正被占用**。测试留下的
-  `relayerd.exe` 没退出时就这样，`taskkill //F //IM relayerd.exe` 后重编即可。
-  别去怀疑编译选项。
+- **asio 三件事**：include 根目录是 `third_party/`（不是 `third_party/asio/`，且
+  上游没有 `asio.hpp` 总头文件）；目标必须标 `SYSTEM`（上游代码不过本项目的
+  `-Werror`）；`run_one()` 在"没有就绪任务但有挂起异步操作"时会**阻塞**而不是
+  返回 0，测试里用 `run_for(时限)`。
+- **Windows 上连被拒端口前有 SYN 重传**，测试等待要 5 秒以上。
+- **链接报 `ld returned 1` 却没有任何诊断 = 目标 exe 正被占用**（测试留下的
+  `relayerd.exe`/用户正开着 GUI）。`taskkill //F //IM relayerd.exe` 后重编即可，
+  别去怀疑编译选项。同理 `cmk build -t Release` 失败先看 `build-rel/bin/relayer.exe`
+  是不是开着。
+- **注入记忆有上限**：本文件超长会被截断，写之前先想"这条还成立吗"，
+  宁可合并也不要堆。
 - **测试脚手架的反压会伪装成产品故障**：`subprocess.PIPE` 有容量上限（Windows
   几 KB），只等其中一个进程时另一个没人读，写满就阻塞在 `write` 上、事件循环
   停摆，症状是"传输卡在 94%"。e2e 的 `Process` 已改成输出直连文件。
   写这类测试时：**先确认自己在读所有子进程的输出**。
 - **`--idle-timeout` 只该在传输开始后计时**。`TransferPeer::started()` 是
-  "现在沉默是否正常"的权威判据（发送方=收到 AnswerSend，接收方=open 成功），
-  不要在调用层按角色分别判——漏一边就会出现"接收端在发送端算摘要时把自己掐了"。
+  "现在沉默是否正常"的权威判据（发送方=收到 AnswerSend，接收方=open 成功）。
+  2026-11-29 已落地：`TransferLink::JobInfo::started` → `cli::Client::checkIdle`。
+  **别再拿 `bytesTotal > 0` 顶替**——它在 `open()` 成功那一刻就有值，于是
+  "等对端应答 / 对端扫残片"这段准备期会被当成对端沉默。
+- **发送前整读源文件算摘要 = 慢源上的分钟级空转**（2026-11-29 去掉）。实测
+  SMB 5.4 MiB/s 的 NAS 上 1 GiB 要 200 秒，而那个 Merkle 根只在收尾才比对、
+  `desc.sha256Hex` 根本没人读。现在默认 `verifyDigest=false`：直接发描述帧，
+  空根 → 接收端跳过建树与比对。**别以"将来可能要用"为理由把它接回关键路径**；
+  要校验走【粗校验】（quickFingerprint：大小 + 首尾各 64 KiB）或 `--verify-digest`。
+- **`Client::finish()` 是 `sends.clear()`**：会话级结论只发一次，子操作的 done
+  回调**不会被调用**。凡是在上层按任务等结论的地方（批量发送），必须在会话
+  结束时自己收尾，否则那一行会永久"传输中 / 0.0%"。
 - **两个构建目录可能被留在 `RELAYER_BUILD_GUI=OFF`**（Release 验证后忘了改回），
   症状是 build/bin 里没有 relayer.exe。重新 configure 带 GUI 即可。
 - **v1 的 GUI 也有假选项**（ReplaceArea 的 useCase/useRegex 传进 lambda 但
