@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """relayer 一键构建 + 打包脚本（Windows / MSYS2 clang64）。
 
-对标 v1 的 `D:/Git/relayFile/Script/PackBuild.py`，这一版只保留一条工具链：
-本机与 CI 都是 **MSYS2 clang64**（clang + libc++），没有 VS / MinGW 分支
+只支持一条工具链：本机与 CI 都是 **MSYS2 clang64**（clang + libc++），
+没有 VS / MinGW 分支
 （本项目的 C++ 环境固定在 `C:\\msys64\\clang64`，见 CONTRIBUTING.md）。
 
 用法：
@@ -202,7 +202,7 @@ def run(cmd: list, what: str, cwd: Path | None = None, env: dict | None = None,
 
 
 def toolchain_env(tc: Toolchain) -> dict:
-    """工具链 bin 前置进 PATH；彩色策略见 relayFile 的同名函数。"""
+    """工具链 bin 前置进 PATH。"""
     env = dict(os.environ)
     if COLOR:
         env["CLICOLOR_FORCE"] = "1"
@@ -368,7 +368,7 @@ def find_exes(build_dir: Path) -> dict[str, Path]:
 def collect_runtime_deps(tc: Toolchain, exes: list[Path]) -> None:
     """收集 clang64 的非系统 DLL。
 
-    优先用 msys2Pack（本机工具，输出与 v1 的打包结果一致）；PATH 里没有就
+    优先用 msys2Pack（本机工具，产物与它一致）；PATH 里没有就
     退回 Script/msys2_deps.py —— 两者语义相同（ntldd -R + 只复制工具链目录
     下的 DLL），CI 走的是后者，本地走前者，出的包应当一样。
     """

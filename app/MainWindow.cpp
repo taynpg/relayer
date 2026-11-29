@@ -81,7 +81,7 @@ MainWindow::MainWindow(QWidget* parent) : QWidget(parent), ui_(new Ui::MainWindo
     restoreWindowGeometry();
 }
 
-// v1 relayFile::initAfter 的规则，一处不落：
+// 窗口几何的三条规则，一处不落：
 //   1. 有几何数据且 restoreGeometry 成功 → 用它（它自己会恢复最大化状态）；
 //   2. 恢复出来的矩形与本机任一屏幕都不相交（外接屏已经拔掉）→ 居中到主屏；
 //   3. 没有几何数据（首次启动 / 旧配置）→ 主屏 70%，并限制在 90% 以内再居中。
@@ -126,7 +126,7 @@ MainWindow::~MainWindow()
 
 void MainWindow::buildLayout()
 {
-    // 镜像 v1 relayFile.cpp initLayout：上（连接面板 + 选项卡）/ 下（文件浏览）。
+    // 布局：上（连接面板 + 选项卡）/ 下（文件浏览）。
     // 垂直 splitter 让下半部的浏览区可拖大——大目录浏览时这是高频操作。
     comparison_ = new ComparisonControl(this);
 

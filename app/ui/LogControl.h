@@ -10,10 +10,9 @@ class LogControl;
 }
 QT_END_NAMESPACE
 
-// 日志面板。v1 的 LogControl 去掉 Logger 依赖的版本：
-//   - v1 通过 Logger 单例的五个信号喂日志，并同时写 log/relayFileGUI.log；
-//   - v2 的 app 没有日志门面，两个入口就够：appendLog()（程序内显式调用）
-//     与 Qt 消息处理（qWarning 及以上经 installMessageHandler 转进来）。
+// 日志面板。没有日志门面，两个入口就够：
+//   - appendLog()：程序内显式调用；
+//   - Qt 消息处理：qWarning 及以上经 installMessageHandler 转进来。
 //
 // 落盘：每条进界面的日志同时追加到
 //   <AppDataLocation>/logs/gui-YYYY-MM-DD.log

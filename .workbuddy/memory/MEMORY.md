@@ -1,8 +1,9 @@
 # relayer —— 项目长期记忆
 
-跨网络的点对点文件传输工具。v2 完全重写自 `D:/Code/relayFile`（v1）。
-仓库：`git@github.com:taynpg/relayer.git`，主分支 `main`。
-**v2 在本机是 `D:/Git/relayer`**（`D:/Code/relayer` 已不存在）。
+跨网络的点对点文件传输工具：中继 `relayerd` + Qt 客户端 `relayer` + 命令行
+客户端 `relayer-cli`。
+仓库：`git@github.com:taynpg/relayer.git`，主分支 `main`，本机工作目录
+`D:/Git/relayer`。
 
 ## 关键决策（用户明确要求过，别再翻案）
 
@@ -85,7 +86,7 @@ python Script/PackBuild.py --release --pack --yes  # 无人值守（CI 走这条
   `C:\msys64\ucrt64` 已不存在。工具链与 `clang-format` 都在 `C:\msys64\clang64\bin\`。
 - 代码风格 `.clang-format`（LLVM 底 + 130 列 + 4 空格 + 指针靠左）。**改风格
   必须全量重排一次**，否则后续提交混入无关 diff。提交前必跑 `clang-format -i`。
-- 行尾 `.gitattributes` 是 `eol=lf`；整篇重写文件时容易写成 CRLF，提交前归一化。
+- 行尾 `.gitattributes` 是 `eol=lf`；整篇替换文件内容时容易写成 CRLF，提交前归一化。
 - 产物在 `build/bin` 与 `build/lib`。
 
 ## 构建与验证（统一用 `cmk`，别再手写 cmake）
@@ -110,6 +111,9 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 - `docs/DESIGN.md` 是架构、硬约束、否决清单、决策记录。改代码前先读 §2 与 §4；
   推翻某决策要在 §6 补一条。**文档只有这两份**，别再重建计划/交接文档。
 - 写文档别吹没实现的东西。
+- **文档只描述当前实现**，不写版本演进、也不与旧实现对比（2026-11-29 用户明确
+  要求：工具是独立的 relayer）。`"relayer/auth/v2"` / `"relayer/payload/v1"`
+  是线格式常量，写死且被 `protocol_doc` 比对，不算版本痕迹。
 
 ## 当前进度
 
@@ -213,7 +217,7 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 - **测试脚手架的反压会伪装成产品故障**：`subprocess.PIPE` 容量有限，没人读就会
   阻塞子进程，症状是"卡在 94%"。e2e 的 `Process` 已改成输出直连文件。
 - **Windows 上连被拒端口前有 SYN 重传**，等待要 5 秒以上。
-- **重写/新增 e2e 场景时注意 `_wait_progress` 只看最后一条进度**：收尾补报 100%
+- **新增/改写 e2e 场景时注意 `_wait_progress` 只看最后一条进度**：收尾补报 100%
   之后，等待某个中间区间的调用方要能容忍"最后一条已满"。
 
 **杂项**
@@ -231,5 +235,6 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 - **注释里的算术也要验算**（`"relayer/auth/v2"` 曾写成 24 字节，实际 15）。
 - `git push` 在沙箱内解析不了 github.com，要 `dangerouslyDisableSandbox`。
 - 大目录 `rm -rf` 会被安全策略拦下，改用重新 configure 或只删具体文件。
-- **v1 的 GUI 里有假选项**（ReplaceArea 的 useCase/useRegex 传了不用、Setting
-  的压缩阈值照抄默认）。迁移 v1 逻辑前先读消费方代码。
+- **界面上的开关必须有人读**：ReplaceArea 的 useCase/useRegex 传了不用、
+  Setting 的压缩阈值照抄默认。加/抄一个面板之前先看消费方代码——假开关是
+  这类功能最坏的失败方式（用户以为生效了）。

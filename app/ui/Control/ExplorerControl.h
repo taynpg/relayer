@@ -19,11 +19,10 @@ QT_END_NAMESPACE
 
 class QComboBox;
 
-// 文件浏览面板——**一套 UI，两种数据源**（v1 ExplorerControl 的形状）。
+// 文件浏览面板——**一套 UI，两种数据源**。
 //
-// v1 用 `askType_` + `BaseAskDF::Create(AskType)` 区分本地/远端，UI 与交互
-// 完全共用（连跨面板拖拽都是同一套代码，见 v1 ExplorerControl.cpp 的 peerDf）。
-// v2 沿用这个结构，只把"数据源"换成同步/异步两条路：
+// 两个方向共用表格、排序、筛选、导航与拖拽的全部代码，差异收敛在 `Source`
+// 枚举上。两条路的区别只是"什么时候拿到条目"：
 //
 //   - Local ：直接读盘（QDir），同步返回；
 //   - Remote：发 kAskFileList（PROTOCOL.md §11.8），结果经
@@ -47,8 +46,8 @@ class QComboBox;
 //      目录），也可以靠双击、「上一级」、「根」逐层走。粘贴时带
 //      `peer:` 前缀的旧写法仍然接受（见 onEnter）。
 //
-// 与 v1 的另一处差异：不用 WorkerThread/BaseAskDF/WaitDialog。本地列举同步
-// 完成（本地盘足够快）；远端本身就是异步的，等信号即可，不需要等待窗口。
+// 不引工作线程与等待窗口：本地列举同步完成（本地盘足够快）；远端本身就是
+// 异步的，等信号即可。
 class ExplorerControl : public QDialog
 {
     Q_OBJECT

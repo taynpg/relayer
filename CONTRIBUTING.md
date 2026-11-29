@@ -192,9 +192,11 @@ core/          通信库，零 Qt。协议、加密、认证、传输、发现
 filestore/     文件子系统，零 Qt。IFileStore 及实现、归档格式
 app/           Qt GUI，唯一允许用 Qt 的模块
 server/        无界面服务端（relayerd）
-cli/           命令行客户端
+cli/           命令行客户端（relayer-cli）
 tests/         单元测试 + 架构检查
 tools/         开发脚本（架构检查等）
+Script/        构建打包（PackBuild.py / msys2_deps.py / relayer.nsi）
+cmake/         CMake 模块（依赖、告警、exe 资源模板）
 docs/          设计文档
 third_party/   三方库源码
 ```

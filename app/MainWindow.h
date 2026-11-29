@@ -23,9 +23,9 @@ namespace relayer::app {
 class RelayTaskControl;
 }
 
-// 主窗口：v1 的 relayFile（Gui/relayFile.{h,cpp}）在 v2 的对应物。
+// 主窗口。
 //
-// 布局镜像 v1 的 initLayout：上半 = 连接面板 + 选项卡，下半留给文件浏览
+// 布局：上半 = 连接面板 + 选项卡，下半留给文件浏览
 // （ExplorerControl 属 E3 全量部分，尚未迁移；splitter 先只放上区）。
 //
 // E3a（最小闭环）承载的接线：
@@ -81,7 +81,7 @@ private:
     void wireSignals();
     void startAutoReceive();
 
-    // 恢复上次的窗口几何（v1 relayFile::initAfter 的同一套规则）：
+    // 恢复上次的窗口几何：
     // 优先用 saveGeometry 的原始字节；没有或恢复失败时按主屏 70% 居中，
     // 并限制在可用区域的 90% 以内。两种情况都会做"至少有一部分在屏上"
     // 的检查——上次保存位置的那块显示器可能已经拔掉了。
