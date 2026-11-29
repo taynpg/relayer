@@ -641,7 +641,9 @@ void ComparisonControl::onTableContextMenu(const QPoint& pos)
     transAction->setEnabled(!selected.isEmpty());
     QAction* downloadAction = menu.addAction(MenuIcons::download(), QStringLiteral("下载到本地目录"));
     downloadAction->setEnabled(!selected.isEmpty());
-    QAction* checkAction = menu.addAction(QStringLiteral("检查远端（存在 / 大小 / 内容）"));
+    // 图标与浏览面板的「粗校验」同一个：它们问的是同一件事——"对面那份
+    // 还在不在、跟这份一样不一样"，只是这里一次问一整行（存在 + 大小 + 内容）。
+    QAction* checkAction = menu.addAction(MenuIcons::check(), QStringLiteral("检查远端（存在 / 大小 / 内容）"));
     checkAction->setEnabled(!selected.isEmpty());
     QAction* newRowAction = menu.addAction(MenuIcons::newRow(), QStringLiteral("新行"));
     QAction* deleteAction = menu.addAction(MenuIcons::del(), QStringLiteral("删除选中行"));

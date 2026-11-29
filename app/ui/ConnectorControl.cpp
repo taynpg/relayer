@@ -10,6 +10,7 @@
 #include <QSettings>
 #include <functional>
 
+#include "Base/MenuIcons.h"
 #include "Setting.h"
 #include "SettingsKeys.h"
 #include "ui_ConnectorControl.h"
@@ -349,10 +350,11 @@ void ConnectorControl::onTableContextMenu(const QPoint& pos)
     // 没连上时不做这次自动浏览——那时浏览必然失败，弹窗只会打断设置动作，
     // 改成在日志里留一行。
     const struct {
+        QIcon icon;
         QString label;
         std::function<void()> run;
     } actions[] = {
-        {QStringLiteral("设为通信对象"),
+        {MenuIcons::communicate(), QStringLiteral("设为通信对象"),
          [this, id, address]() {
              setCurrentPeer(id, address);
              if (connected_) {
@@ -361,11 +363,12 @@ void ConnectorControl::onTableContextMenu(const QPoint& pos)
                  emit logMessage(QStringLiteral("[连接] 已设为通信对象 %1（尚未连接，无法浏览其目录）\n").arg(id));
              }
          }},
-        {QStringLiteral("发送文件到此对端"), [this, id, address]() { emit sendToPeerRequested(id, address); }},
+        {MenuIcons::upload(), QStringLiteral("发送文件到此对端"),
+         [this, id, address]() { emit sendToPeerRequested(id, address); }},
     };
 
     for (const auto& a : actions) {
-        connect(menu.addAction(a.label), &QAction::triggered, this, a.run);
+        connect(menu.addAction(a.icon, a.label), &QAction::triggered, this, a.run);
     }
     menu.exec(ui_->tableClients->viewport()->mapToGlobal(pos));
 }

@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <memory>
 
+#include "Base/MenuIcons.h"
 #include "model/PathText.h"
 #include "relayer/cli/Client.h"
 #include "relayer/common/crypto/Sha256.h"
@@ -885,7 +886,12 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
     // visible 决定"这一次要不要出现"；两个执行体里为空的表示该端不支持，
     // 同样不显示。两端给同一段逻辑时写两份字面量，不要复用同一个
     // std::function（会被 move 走，第二次只剩空壳）。
-    const auto add = [&](bool visible, const QString& label, std::function<void()> localFn, std::function<void()> remoteFn) {
+    //
+    // 图标一律走 MenuIcons（自绘 16×16，不依赖 Qt SVG）。菜单项**每一项**
+    // 都带图标：v1 就是全套图标，缺一行会显得那一项像临时加的。图标放在
+    // label 之前传，调用点一眼能对上菜单项。
+    const auto add = [&](bool visible, const QIcon& icon, const QString& label, std::function<void()> localFn,
+                         std::function<void()> remoteFn) {
         if (!visible) {
             return;
         }
@@ -893,7 +899,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
         if (!body) {
             return;
         }
-        connect(menu.addAction(label), &QAction::triggered, this, std::move(body));
+        connect(menu.addAction(icon, label), &QAction::triggered, this, std::move(body));
     };
     const auto addSeparator = [&menu]() {
         if (!menu.isEmpty()) {
@@ -907,7 +913,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
     // 就是我的"配对），多行会立刻被拒。这与 v1 的"逐项排队"是同一个限制，
     // 只是 v1 在任务窗口里排队，v2 让她去对照表的"下载到本地目录"那边排。
     if (remote) {
-        add(singleEntry && !isPathLikeName(absPath),
+        add(singleEntry && !isPathLikeName(absPath), MenuIcons::download(),
             isDir ? QStringLiteral("传输（对端打包为 tar.xz 后下载）") : QStringLiteral("传输（下载到接收目录）"), nullptr,
             [this, absPath, isDir]() {
                 emit remotePullRequested(peerId_, absPath, isDir);
@@ -916,7 +922,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
             });
     } else {
         add(
-            !sel.isEmpty(), QStringLiteral("传输（发送到当前通信对象）"),
+            !sel.isEmpty(), MenuIcons::upload(), QStringLiteral("传输（发送到当前通信对象）"),
             [this]() { emit localTransferRequested(selectedLocalPaths()); }, nullptr);
     }
 
@@ -924,7 +930,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
 
     // ---- 文件系统变更 --------------------------------------------------
     add(
-        !rootListing, QStringLiteral("新建文件夹…"), [this]() { onNewDir(); },
+        !rootListing, MenuIcons::newFolder(), QStringLiteral("新建文件夹…"), [this]() { onNewDir(); },
         [this]() {
             bool ok = false;
             const QString dirName =
@@ -941,7 +947,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
         });
 
     add(
-        singleEntry, QStringLiteral("重命名…"), [this, sel]() { onRename(sel.at(0)); },
+        singleEntry, MenuIcons::rename(), QStringLiteral("重命名…"), [this, sel]() { onRename(sel.at(0)); },
         [this, absPath, name]() {
             bool ok = false;
             const QString newName =
@@ -955,7 +961,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
         });
 
     add(
-        !sel.isEmpty(), QStringLiteral("删除"), [this, sel]() { onDelete(sel); },
+        !sel.isEmpty(), MenuIcons::del(), QStringLiteral("删除"), [this, sel]() { onDelete(sel); },
         [this, sel, remotePathOf]() {
             QStringList paths;
             paths.reserve(sel.size());
@@ -980,7 +986,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
     // SHA256：本地读盘算，远端请对端算。两边都自动进剪贴板——用户下一步
     // 多半就是粘贴到别处比对。
     add(
-        isFile, QStringLiteral("SHA256"),
+        isFile, MenuIcons::sha256(), QStringLiteral("SHA256"),
         [this, absPath]() {
             // 后台算（v1 在 WorkerThread 里算，无大小上限）。结果放共享变量
             // 里带回：job 的返回值只表达成败，结论本身是那个十六进制串。
@@ -1010,11 +1016,11 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
     // 方向无关——两端都是"本地目录/name vs 远端目录/name"，所以从哪一侧
     // 发起得到的都是同一个结论，执行体也就可以完全相同。
     add(
-        isFile, QStringLiteral("粗校验（与另一侧同名文件比内容）"), [this, name]() { emit compareRequested(name, false); },
-        [this, name]() { emit compareRequested(name, false); });
+        isFile, MenuIcons::check(), QStringLiteral("粗校验（与另一侧同名文件比内容）"),
+        [this, name]() { emit compareRequested(name, false); }, [this, name]() { emit compareRequested(name, false); });
     add(
-        isFile, QStringLiteral("时间戳校验（比修改时间）"), [this, name]() { emit compareRequested(name, true); },
-        [this, name]() { emit compareRequested(name, true); });
+        isFile, MenuIcons::timeCheck(), QStringLiteral("时间戳校验（比修改时间）"),
+        [this, name]() { emit compareRequested(name, true); }, [this, name]() { emit compareRequested(name, true); });
 
     addSeparator();
 
@@ -1024,7 +1030,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
     // 但没有真实用途——要拿对方的东西就打包取回，见 §11.10）。远端传
     // nullptr 即自动隐藏。
     add(
-        !sel.isEmpty(), QStringLiteral("压缩为 tar.xz…"),
+        !sel.isEmpty(), MenuIcons::compress(), QStringLiteral("压缩为 tar.xz…"),
         [this]() {
             const QStringList paths = selectedLocalPaths();
             if (paths.isEmpty()) {
@@ -1069,7 +1075,7 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
         nullptr);
 
     add(
-        isArchive, QStringLiteral("解压缩"),
+        isArchive, MenuIcons::extract(), QStringLiteral("解压缩"),
         [this, absPath]() {
             const std::string archive = absPath.toStdString();
             auto dir = std::make_shared<std::string>();
@@ -1104,19 +1110,19 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
 
     // ---- 只读动作 ------------------------------------------------------
     add(
-        single, QStringLiteral("复制全路径"), [absPath]() { QApplication::clipboard()->setText(absPath); },
+        single, MenuIcons::copyPath(), QStringLiteral("复制全路径"), [absPath]() { QApplication::clipboard()->setText(absPath); },
         [absPath]() { QApplication::clipboard()->setText(absPath); });
 
     // 数据直接取自 entries_，不重新 stat——显示的必须是"表格里那一条"，
     // 而不是"现在磁盘上那一条"（两者可能不同，用户会困惑）。
     add(
-        single, QStringLiteral("详细信息"), [this, sel]() { showMetaInfo(sel.at(0)); },
+        single, MenuIcons::detail(), QStringLiteral("详细信息"), [this, sel]() { showMetaInfo(sel.at(0)); },
         [this, sel]() { showMetaInfo(sel.at(0)); });
 
     // 「在资源管理器中打开」只对本地有意义：远端没有本机路径可打开。
     // 这正是"统一菜单里少数几个按端隐藏"的例子——远端传 nullptr。
     add(
-        single, QStringLiteral("在资源管理器中打开"),
+        single, MenuIcons::explorer(), QStringLiteral("在资源管理器中打开"),
         [this, isDir, absPath]() {
             // 目录：打开它本身；文件：打开它所在目录（与 v1 一致——双击
             // 文件不该启动一个程序，那是"打开文件"不是"在资源管理器里看"）。
@@ -1124,7 +1130,9 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
         },
         nullptr);
 
-    add(true, QStringLiteral("刷新"), [this]() { enterPath(currentPath_); }, [this]() { enterPath(currentPath_); });
+    add(
+        true, MenuIcons::refresh(), QStringLiteral("刷新"), [this]() { enterPath(currentPath_); },
+        [this]() { enterPath(currentPath_); });
 
     menu.exec(table_->viewport()->mapToGlobal(pos));
 }

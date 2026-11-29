@@ -609,6 +609,36 @@ inline QIcon fillColumn()
     return QIcon(pm);
 }
 
+// 刷新：环形箭头（缺口在右侧，箭头接在缺口下端）
+//
+// v1 没有这一项（它的刷新是个按钮）。这里补上是为了"菜单里每行都有图标"
+// ——一行没图标的菜单看起来像漏了什么。
+//
+// 尺寸经过实测：半径 6、线宽 1.6、箭头 3.6。再粗或再小，箭头都会和弧线末端
+// 糊成一个疙瘩（16px 下只剩 11 像素的圆，容不下更多东西）。
+inline QIcon refresh()
+{
+    auto pm = makePixmap();
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    auto c = cTransfer();
+    constexpr qreal kDeg = 3.14159265358979323846 / 180.0;
+    const QPointF center(8, 8);
+    const qreal r = 6.0;
+    // 50° 起逆时针 280°：缺口落在右侧（330°→50°，80° 宽）。
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(c, 1.6, Qt::SolidLine, Qt::FlatCap));
+    p.drawArc(QRectF(center.x() - r, center.y() - r, 2 * r, 2 * r), 50 * 16, 280 * 16);
+    // 箭头在缺口上端（50°），沿顺时针切线指出——也就是"沿着弧的走向继续转"。
+    const qreal rad = 50 * kDeg;
+    const QPointF tip(center.x() + r * std::cos(rad), center.y() - r * std::sin(rad));
+    p.setPen(Qt::NoPen);
+    p.setBrush(c);
+    drawArrowHead(p, tip, QPointF(std::sin(rad), std::cos(rad)), 3.6, c);
+    p.end();
+    return QIcon(pm);
+}
+
 // 与该客户端通信：两端节点 + 双向链路
 inline QIcon communicate()
 {

@@ -1,11 +1,12 @@
 // 对照表的拖拽落行 + 配置保存：一条能自动跑的窗口级用例。
 //
-// 覆盖的三件事都真实出过：
+// 覆盖的几件事都真实出过：
 //   1. 远端浏览面板拖出来的载荷被整片拒收（用户报"远端拖不进对照表"）；
 //   2. 拖进来的行只写进了表格、没进 rows_ 模型——界面看得见，点「保存」之后
 //      整批消失（表格直写绕过了唯一写入口 appendRow）；
 //   3. 远端浏览面板的路径框把对端 id 和路径挤在一起（`Java:/`），换对端之后
-//      两处是两份可能矛盾的事实。
+//      两处是两份可能矛盾的事实；
+//   4. 自绘菜单图标画空了（全透明）：菜单里看着像那一行没图标。
 //
 // 拖拽用真实的 QDropEvent 打到 viewport 上：QAbstractItemView::viewportEvent
 // 会把它转发给 dropEvent，走的正是鼠标拖放那条路，不是直接调私有函数。
@@ -14,6 +15,7 @@
 //   WIDGETS_DROP kind=remote|local row=<n> peer=<id> rel=<path> local=<path> rows=<n>
 //   WIDGETS_SAVE text=<按钮文字> file_rows=<n>
 //   WIDGETS_PATH root=<路径框文字> / dir=<路径框文字>
+//   WIDGETS_ICON <名字> painted=0|1
 //   WIDGETS_OK
 // 退出码：0 成功 / 1 断言失败 / 2 环境不可用（建不出窗口）。
 
@@ -21,6 +23,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -30,6 +33,7 @@
 #include <cstdio>
 
 #include "Base/InfoDrop.h"
+#include "Base/MenuIcons.h"
 #include "ui/Control/ComparisonControl.h"
 #include "ui/Control/ExplorerControl.h"
 #include "ui/Control/OwnTableWidget.h"
@@ -222,6 +226,40 @@ int main(int argc, char** argv)
         std::printf("WIDGETS_PATH dir=%s\n", cb->currentText().toUtf8().constData());
         std::fflush(stdout);
         check(cb->currentText() == QStringLiteral("D:/视频"), "远端路径框只应放路径本身");
+    }
+
+    // 5) 菜单图标：每一项都必须真的画出东西来。
+    //
+    // 自绘图标最典型的坏法是"画到画布外"或"忘了 setBrush"，结果是一张全透明
+    // 的空图标——菜单里看起来像这一行没有图标，而代码完全正常（QIcon 非空、
+    // 尺寸也对）。只能靠数像素发现。
+    {
+        const struct {
+            const char* name;
+            QIcon icon;
+        } icons[] = {
+            {"transfer", MenuIcons::transfer()},       {"download", MenuIcons::download()}, {"upload", MenuIcons::upload()},
+            {"newFolder", MenuIcons::newFolder()},     {"rename", MenuIcons::rename()},     {"del", MenuIcons::del()},
+            {"sha256", MenuIcons::sha256()},           {"check", MenuIcons::check()},       {"timeCheck", MenuIcons::timeCheck()},
+            {"compress", MenuIcons::compress()},       {"extract", MenuIcons::extract()},   {"copyPath", MenuIcons::copyPath()},
+            {"detail", MenuIcons::detail()},           {"explorer", MenuIcons::explorer()}, {"refresh", MenuIcons::refresh()},
+            {"communicate", MenuIcons::communicate()},
+        };
+        for (const auto& it : icons) {
+            const QImage img = it.icon.pixmap(QSize(16, 16), 2.0).toImage();
+            bool painted = false;
+            for (int y = 0; y < img.height() && !painted; ++y) {
+                for (int x = 0; x < img.width(); ++x) {
+                    if (img.pixelColor(x, y).alpha() > 8) {
+                        painted = true;
+                        break;
+                    }
+                }
+            }
+            std::printf("WIDGETS_ICON %s painted=%d\n", it.name, painted ? 1 : 0);
+            std::fflush(stdout);
+            check(painted, it.name);
+        }
     }
 
     if (failures != 0) {
