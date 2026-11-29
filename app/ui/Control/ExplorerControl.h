@@ -169,6 +169,9 @@ private:
     // 列举 dir 下的条目到 entries；失败返回 false 并发 notice。
     bool listDir(const QString& dir, QVector<FileEntry>& entries) const;
     void enterPath(const QString& path);
+    // 把下拉重建成"家目录 + 本机盘符"（本地模式的根列表）。构造时和点
+    // 「家目录」时都调——启动就看得见盘符，换盘不用先回家。
+    void fillLocalRoots();
     void onEnter();
     void onHome();
     void onUp();

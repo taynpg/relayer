@@ -16,9 +16,13 @@ inline constexpr const char* kWindowGeometry = "window/geometry";
 
 // 连接面板
 inline constexpr const char* kConnectorNoAuth = "connector/noAuth";
+// 无认证默认**勾上**：首次使用绝大多数人连的是本机 relayerd（--allow-no-auth），
+// 默认停在"要填口令"只会让人以为连不上。仍可从界面取消勾选。
+inline constexpr bool kConnectorNoAuthDefault = true;
 inline constexpr const char* kConnectorRecent = "connector/recent";
 inline constexpr const char* kConnectorLast = "connector/last";
-// 本机标识（声明给中继的名字）。空 = 让中继分配。
+// 本机标识（声明给中继的名字）。空 = 让中继分配。GUI 的写入口只有
+// 「设定」对话框（Setting），连接面板只显示中继实际分配的 id。
 inline constexpr const char* kConnectorMyId = "connector/myId";
 
 // 接收

@@ -12,7 +12,11 @@ class ConnectorControl;
 }
 QT_END_NAMESPACE
 
-// 连接面板：服务器地址、在线对端表、本机标识。
+// 连接面板：服务器地址、在线对端表、本机标识地址（只读）。
+//
+// 「本机标识」（要声明给中继的名字）在「设定」对话框里，本面板只显示中继
+// 实际分配给自己的 id。理由：面板上每多一个可编辑框就多一次"改完忘了点
+// 连接"的困惑，而标识是**跨会话**稳定的配置，跟每次连接的动作不同类。
 //
 // 与 v1 的语义差异（这是 v2 结构性决定，不是偷懒）：
 //   - v1 有一条常驻控制连接，"连接/断开"管着它的生死；v2 的 Client 是
@@ -73,8 +77,11 @@ signals:
     // 右键"发送文件到此对端"。MainWindow 负责弹文件选择框并调 CoreService。
     void sendToPeerRequested(const QString& peerId, const QString& peerName);
 
-    // 右键"浏览此对端的目录"（PROTOCOL.md §11.8）。窗口由 MainWindow 建，
-    // 因为浏览要走 CoreService 的常驻会话。
+    // 右键「设为通信对象」之后自动浏览该对端（PROTOCOL.md §11.8）。窗口由
+    // MainWindow 建，因为浏览要走 CoreService 的常驻会话。
+    //
+    // 菜单里没有独立的「浏览此对端的目录」：选中对象就顺手把远端面板切过去，
+    // 少一次右键；未连接时不发（见 onTableContextMenu）。
     void browsePeerRequested(const QString& peerId, const QString& peerName);
 
     // 用户点了"连接"，参数校验通过。MainWindow 记住这组参数，供发送与

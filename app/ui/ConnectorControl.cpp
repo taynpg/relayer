@@ -16,7 +16,9 @@
 
 using relayer::app::PeerRow;
 using relayer::app::settings::kConnectorLast;
+using relayer::app::settings::kConnectorMyId;
 using relayer::app::settings::kConnectorNoAuth;
+using relayer::app::settings::kConnectorNoAuthDefault;
 using relayer::app::settings::kConnectorRecent;
 
 namespace {
@@ -89,8 +91,11 @@ void ConnectorControl::updateConnectionButtons()
     ui_->btnDisconnect->setEnabled(connected_);
 
     if (connected_) {
-        ui_->btnConnect->setToolTip(
-            QStringLiteral("已连接（id=%1）。刷新对端列表请用「刷新」；要换中继地址请先「断开」").arg(ui_->lineEdit->text()));
+        // 已连接时【连接】禁用，tooltip 里报出中继给的实际 id：本面板上
+        // 的"本机标识地址"只读显示同一个值，用户据此判断"我是不是叫这个名"。
+        const QString id = ui_->lineEdit->text();
+        ui_->btnConnect->setToolTip(QStringLiteral("已连接（id=%1）。刷新对端列表请用「刷新」；要换中继地址请先「断开」")
+                                        .arg(id.isEmpty() ? QStringLiteral("分配中") : id));
     } else {
         ui_->btnConnect->setToolTip(QString());
     }
@@ -101,22 +106,21 @@ void ConnectorControl::initAuth()
     // "无认证"的勾选状态记忆下来（本地自测反复连同一个中继，每次重勾
     // 很烦）；口令框绝不持久化。勾选无认证时口令框禁用，表达"这个值
     // 不会被使用"，也防住"勾了无认证却填了口令"的歧义。
+    //
+    // 首次使用默认**勾上**：绝大多数人第一次跑的是本机 relayerd
+    // （--allow-no-auth），默认停在"要填口令"只会让人以为连不上。
     QSettings settings;
-    ui_->ckNoAuth->setChecked(settings.value(relayer::app::settings::kConnectorNoAuth, false).toBool());
+    ui_->ckNoAuth->setChecked(settings.value(kConnectorNoAuth, kConnectorNoAuthDefault).toBool());
     ui_->edPassword->setEnabled(!ui_->ckNoAuth->isChecked());
 
-    // 本机标识：持久化，因为它的全部价值就是"跨重启保持同一个名字"
-    // （对照表按 id 固定投递，见 docs/DESIGN.md §3.2）。空 = 让中继分配。
-    ui_->edMyId->setText(settings.value(relayer::app::settings::kConnectorMyId).toString());
-    connect(ui_->edMyId, &QLineEdit::editingFinished, this, [this]() {
-        QSettings s;
-        s.setValue(relayer::app::settings::kConnectorMyId, ui_->edMyId->text().trimmed());
-    });
+    // 本机标识不在这里设了：它挪进了「设定」对话框（面板上只留只读的
+    // "本机标识地址"= 中继实际分配的 id）。连接时现读 QSettings，
+    // 所以在这里改完设置不用重启、也不用回到本面板再确认一次。
 
     connect(ui_->ckNoAuth, &QCheckBox::toggled, this, [this](bool checked) {
         ui_->edPassword->setEnabled(!checked);
         QSettings s;
-        s.setValue(relayer::app::settings::kConnectorNoAuth, checked);
+        s.setValue(kConnectorNoAuth, checked);
     });
 }
 
@@ -193,12 +197,9 @@ void ConnectorControl::onConnectClicked()
     conn.password = password;
     conn.noAuth = noAuth;
     // 本机标识：留空则由中继分配 client-N。填了就是"我要叫这个"，
-    // 被占用会连接失败（不会自动改名）。
-    conn.requestedId = ui_->edMyId->text().trimmed();
-    {
-        QSettings s;
-        s.setValue(relayer::app::settings::kConnectorMyId, conn.requestedId);
-    }
+    // 被占用会连接失败（不会自动改名）。值来自「设定」对话框，这里只读
+    // 不写——写入口只有一个，免得两处各存一份、改了一个以为生效。
+    conn.requestedId = QSettings().value(kConnectorMyId).toString().trimmed();
 
     // 不在这里开连接。连接动作发给 MainWindow 汇聚：会话活着就复用
     // （在现有连接上刷列表，id 不变）；不在就建立常驻接收会话——认证
@@ -325,13 +326,26 @@ void ConnectorControl::onTableContextMenu(const QPoint& pos)
     QMenu menu(this);
 
     // 动作表：{文字, 回调}。选中即执行，不需要 exec 返回值比较。
+    //
+    // 没有单独的「浏览此对端的目录」：**设为通信对象就顺带浏览**。两个动作
+    // 分开时，用户的真实意图永远是"接着就去看他的目录"，还要再右键一次；
+    // 而"只选对象、不看目录"几乎没有用例（远端面板切过去本身就是只读的）。
+    // 没连上时不做这次自动浏览——那时浏览必然失败，弹窗只会打断设置动作，
+    // 改成在日志里留一行。
     const struct {
         QString label;
         std::function<void()> run;
     } actions[] = {
-        {QStringLiteral("设为通信对象"), [this, id, address]() { setCurrentPeer(id, address); }},
+        {QStringLiteral("设为通信对象"),
+         [this, id, address]() {
+             setCurrentPeer(id, address);
+             if (connected_) {
+                 emit browsePeerRequested(id, address);
+             } else {
+                 emit logMessage(QStringLiteral("[连接] 已设为通信对象 %1（尚未连接，无法浏览其目录）\n").arg(id));
+             }
+         }},
         {QStringLiteral("发送文件到此对端"), [this, id, address]() { emit sendToPeerRequested(id, address); }},
-        {QStringLiteral("浏览此对端的目录"), [this, id, address]() { emit browsePeerRequested(id, address); }},
     };
 
     for (const auto& a : actions) {

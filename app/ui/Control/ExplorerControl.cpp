@@ -152,6 +152,10 @@ ExplorerControl::ExplorerControl(QWidget* parent) : QDialog(parent), ui_(new Ui:
 void ExplorerControl::initControl()
 {
     ui_->cbPath->setEditable(true);
+    // 一开始就把"家目录 + 盘符"填进下拉：绝对路径模型下这是唯一的起点，
+    // 换盘只能靠它。早先只有点过「家目录」才有盘符，等于把换盘入口藏起来
+    // 了——新用户找不到，老用户每次启动都要多点一下。
+    fillLocalRoots();
 
     table_ = new ExpDropTable(this);
     const QStringList headers = {QStringLiteral(""), QStringLiteral("文件名称"), QStringLiteral("最后修改时间"),
@@ -328,7 +332,15 @@ void ExplorerControl::onHome()
         return;
     }
 
+    fillLocalRoots();
+    enterPath(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+}
+
+void ExplorerControl::fillLocalRoots()
+{
     // 家目录 + 本机盘符列表进下拉，覆盖"换盘"的入口（v1 的 AskHomeAndDriver）。
+    // 盘符用的是 QDir::drives() 的原始形式（`C:/`），与远端根列表的显示
+    // 统一成斜杠——否则同一个下拉里一半反斜杠一半斜杠。
     const QString home = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
     ui_->cbPath->clear();
     ui_->cbPath->addItem(home);
@@ -336,7 +348,6 @@ void ExplorerControl::onHome()
         ui_->cbPath->addItem(drive.absoluteFilePath());
     }
     ui_->cbPath->setCurrentText(home);
-    enterPath(home);
 }
 
 void ExplorerControl::onUp()
