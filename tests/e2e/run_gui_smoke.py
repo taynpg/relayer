@@ -128,6 +128,65 @@ def run_reconnect_case(server_exe: Path, smoke: Path, tmp: Path) -> int:
         server_log.close()
 
 
+def run_pull_case(server_exe: Path, smoke: Path, tmp: Path) -> int:
+    """向自己取回一个**不存在**的路径：结论必须是"对端没有这个文件"。
+
+    这是用户报过的一个 bug 的回归用例。事实是"文件不在"，但如果这条结论
+    要经过数据连接（协商 → 数据连接上推文件），那么数据连接只要有点不舒
+    服（对方刚断线、正在重连、版本不一致），用户看到的就是一句关于"数据
+    连接不可用"的错误——从它推不出"文件根本不在"，只能以为工具坏了。
+
+    所以取回前先问一句"还在不在"，这条用例盯的就是那句话的结论。
+    """
+    port = free_port()
+    settings = tmp / "settings-pull"
+    settings.mkdir(exist_ok=True)
+    recv = tmp / "recv-pull"
+    recv.mkdir(exist_ok=True)
+
+    server_log = open(tmp / "server-pull.log", "wb")
+    server = subprocess.Popen(
+        [str(server_exe), "--port", str(port), "--allow-no-auth"],
+        stdout=server_log,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        wait_listen(port)
+        # 路径必须**确实不存在**：用临时目录里的名字，别写死某个盘上的路径。
+        missing = tmp / "definitely-missing.mp4"
+        r = subprocess.run(
+            [str(smoke), "--port", str(port), "--id", "gui-smoke-pull",
+             "--settings-dir", str(settings),
+             "--self-pull", str(missing), "--self-pull-into", str(recv)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        out = (r.stdout or "") + (r.stderr or "")
+        print(out.replace("\r\n", "\n").strip())
+
+        pulls = [ln for ln in out.splitlines() if ln.startswith("SMOKE_PULL ")]
+        if not pulls:
+            print("取回没有结论（请求没发出去，或者根本没回来）", file=sys.stderr)
+            return 1
+        if "ok=0" not in pulls[0]:
+            print(f"缺失的路径不该取回成功：{pulls[0]}", file=sys.stderr)
+            return 1
+        if "对端没有这个文件" not in pulls[0]:
+            print(f"结论没有说清「文件不在」：{pulls[0]}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+        server_log.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="可执行文件目录")
@@ -196,7 +255,13 @@ def main() -> int:
 
         # 第二条：断线重连。用同一份可执行文件、另一个端口跑。
         print("--- 断线重连 ---")
-        return run_reconnect_case(server, smoke, tmp)
+        rc = run_reconnect_case(server, smoke, tmp)
+        if rc != 0:
+            return rc
+
+        # 第三条：取一个不存在的路径，结论必须说"没有这个文件"。
+        print("--- 取回不存在的文件 ---")
+        return run_pull_case(server, smoke, tmp)
     finally:
         proc.terminate()
         try:

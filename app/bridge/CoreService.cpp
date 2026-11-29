@@ -668,39 +668,81 @@ bool CoreService::pullFileFromPeer(const QString& peerId, const QString& relPath
             emit remotePullFinished(false, QStringLiteral("没有可用的常驻会话"));
             return;
         }
-        // 先改落点再发请求：应答可能在 pullOnSession 返回前就到（同一
-        // 个 io 线程上不会，但把顺序写死能省掉一次"为什么落到别处"）。
-        if (!into.empty()) {
-            if (!client_->setReceiveDirOnSession(into)) {
-                emit remotePullFinished(false, QStringLiteral("当前无法指定落点（会话不可用）"));
-                return;
-            }
-            pullTargetDir_ = into;
-        } else {
-            pullTargetDir_.clear();
-        }
-        if (asArchive) {
-            unpackNextArchive_ = true;
-        }
-        const bool started = client_->pullOnSession(peer, path, asArchive, [this](const cli::Outcome& o) {
-            if (!o.ok) {
-                // 没接受就不会有包来，清掉标记——
-                // 否则下一次收到别人的 .tar.xz 会被
-                // 当成这次的包解开。
-                unpackNextArchive_ = false;
-                // 临时落点同理：没取成就得改回去。
-                restoreReceiveDir();
-            }
-            // 从 io 线程 emit 跨线程信号是安全的。
-            emit remotePullFinished(o.ok, toQt(o.summary));
-        });
-        if (!started) {
-            unpackNextArchive_ = false;
-            restoreReceiveDir();
-            emit remotePullFinished(false, QStringLiteral("当前不能取回（正在传输或会话不可用）"));
+
+        // 先问一句"这东西还在不在"，**只为了把话说对**。
+        //
+        // 不预检的话，文件不在时的结论取决于数据连接：那一环出任何问题
+        // （对方刚断线、正在重连、版本不一致），用户看到的就是一句关于
+        // "数据连接"的错误——而真正的事实是"这个文件根本不在"。用户没法
+        // 从前者推出后者，只能以为工具坏了。
+        //
+        // 预检**不是闸门**：查不到（超时、对端版本不支持）就照旧直接取回，
+        // 由取回自己去得出结论。所以这里的超时给得很短，不让"对端离线"
+        // 变成一次额外的等待。
+        const bool asked = client_->askPathMetaOnSession(
+            peer, {path},
+            [this, peer, path, asArchive, into](const cli::Outcome& o) {
+                if (o.ok && o.remoteMetas.size() == 1) {
+                    const auto& meta = o.remoteMetas.front();
+                    if (!meta.exists) {
+                        emit remotePullFinished(false, asArchive ? QStringLiteral("对端没有这个目录（或它不是目录）")
+                                                                 : QStringLiteral("对端没有这个文件（或它是目录）"));
+                        return;
+                    }
+                    if (meta.isDir != asArchive) {
+                        emit remotePullFinished(false, meta.isDir ? QStringLiteral("对端那个路径是目录，要取目录请用「取回目录」")
+                                                                  : QStringLiteral("对端那个路径是文件，不能当目录打包"));
+                        return;
+                    }
+                }
+                startPull(peer, path, asArchive, into);
+            },
+            std::chrono::seconds(2));
+        if (!asked) {
+            startPull(peer, path, asArchive, into);
         }
     });
     return true;
+}
+
+void CoreService::startPull(std::string peer, std::string path, bool asArchive, std::string into)
+{
+    // io 线程。
+    if (!client_) {
+        emit remotePullFinished(false, QStringLiteral("没有可用的常驻会话"));
+        return;
+    }
+    // 先改落点再发请求：应答可能在 pullOnSession 返回前就到（同一
+    // 个 io 线程上不会，但把顺序写死能省掉一次"为什么落到别处"）。
+    if (!into.empty()) {
+        if (!client_->setReceiveDirOnSession(into)) {
+            emit remotePullFinished(false, QStringLiteral("当前无法指定落点（会话不可用）"));
+            return;
+        }
+        pullTargetDir_ = into;
+    } else {
+        pullTargetDir_.clear();
+    }
+    if (asArchive) {
+        unpackNextArchive_ = true;
+    }
+    const bool started = client_->pullOnSession(peer, path, asArchive, [this](const cli::Outcome& o) {
+        if (!o.ok) {
+            // 没接受就不会有包来，清掉标记——
+            // 否则下一次收到别人的 .tar.xz 会被
+            // 当成这次的包解开。
+            unpackNextArchive_ = false;
+            // 临时落点同理：没取成就得改回去。
+            restoreReceiveDir();
+        }
+        // 从 io 线程 emit 跨线程信号是安全的。
+        emit remotePullFinished(o.ok, toQt(o.summary));
+    });
+    if (!started) {
+        unpackNextArchive_ = false;
+        restoreReceiveDir();
+        emit remotePullFinished(false, QStringLiteral("当前不能取回（正在传输或会话不可用）"));
+    }
 }
 
 void CoreService::restoreReceiveDir()

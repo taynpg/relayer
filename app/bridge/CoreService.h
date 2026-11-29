@@ -335,6 +335,10 @@ private:
     // 把临时落点改回 defaultReceiveDir_（io 线程）。
     void restoreReceiveDir();
 
+    // 真正发起取回（io 线程）。与 pullFileFromPeer 分开是因为后者要先做一次
+    // "这东西还在不在"的预检，预检的回程里再调这里。
+    void startPull(std::string peer, std::string path, bool asArchive, std::string into);
+
     asio::io_context ctx_;
 
     // 让 ctx.run() 在没有事件时也不返回，否则 io 线程一空闲就退出，

@@ -165,6 +165,12 @@ struct Client::Impl {
     asio::steady_timer claimWait{ctx};
     bool claimWaitStarted = false;
 
+    // 数据连接的"代次"。每重建一次自增，旧链路的 onReady / onClosed 靠它
+    // 作废——**必须**有这道闸：被换掉的旧对象还排在队列里的回调，会把新
+    // 链路刚设好的状态改回去（状态说就绪、实物是死的）。那种不一致没有
+    // 任何日志痕迹，只表现为"取回永远失败、而且报的是对端的问题"。
+    std::uint64_t dataGen = 0;
+
     // 对端控制连接 id → 对端数据连接 id。协商一次就记住，之后直接复用。
     std::map<std::string, std::string> peerDataIds;
 
@@ -174,6 +180,22 @@ struct Client::Impl {
         bool inFlight = false;
     };
     std::map<std::string, Negotiation> negotiations;
+
+    // 协商失败的**原因**，按对端记着给措辞用。
+    //
+    // 三种情况对用户意味着完全不同的动作，全都写成"对端的数据连接不可用"
+    // 只会让人去查对面，而问题可能就在本机：
+    //   kSelfNotReady  本机数据连接没了/没建好 → 等一下重试，或看本机日志
+    //   kPeerNotReady  对端说"我还没准备好"     → 等它连上
+    //   kNoAnswer      对端一个字都没回         → 它离线了，或标识填错了
+    enum class NegotiateWhy {
+        kNone,
+        kSelfNotReady,
+        kPeerNotReady,
+        kNoAnswer,
+        kProtocol,
+    };
+    std::map<std::string, NegotiateWhy> negotiateWhy;
 
     // 在飞的一路发送。进度与结论都按 job 存：并发时"这条进度是谁的"
     // 必须能区分，只有一组全局数字的界面会把 B 的进度画到 C 那一行。
@@ -603,7 +625,8 @@ struct Client::Impl {
                 }
                 negotiateDataId(toPeerId, [this](bool ok2, std::string peerDataId) {
                     if (!ok2) {
-                        finish(false, negotiationFailed(), Status::Fail(ErrorCode::kTimeout, "data channel negotiation failed"));
+                        finish(false, negotiationFailed(toPeerId),
+                               Status::Fail(ErrorCode::kTimeout, "data channel negotiation failed"));
                         return;
                     }
                     // 进度必须走 per-job 回调。`reportProgress` 一旦认出这是
@@ -751,6 +774,7 @@ struct Client::Impl {
             // 一整类"帧投进虚空、要干等应答超时"的故障。
             peerDataIds.clear();
             negotiations.clear();
+            negotiateWhy.clear();
             dataState = DataState::kIdle;
             // 先排重连再拆数据连接：数据连接一关就会回调 scheduleRecovery，
             // 而那时 suspended 已经置位，它会被挡回去——不这么排，一次断线
@@ -916,6 +940,7 @@ struct Client::Impl {
         // 上一条链路上的缓存全部作废（见 onControlClosed 的注释）。
         peerDataIds.clear();
         negotiations.clear();
+        negotiateWhy.clear();
         claimWaitStarted = false;
         dataState = DataState::kIdle;
 
@@ -1038,15 +1063,41 @@ struct Client::Impl {
 
     // 数据通道协商失败时的措辞。
     //
-    // 单独一个函数是因为它有多处调用，而其中一句提示只在"本端开了载荷
-    // 加密"时才有意义：口令不一致的表现就是"对端对我的请求毫无反应"
-    // （它解不开，只能把连接断掉），本端看到的却是一句笼统的"不接受"。
-    // 不提一句的话，用户会去查网络、查版本，就是不会想到口令。
-    std::string negotiationFailed() const
+    // 单独一个函数是因为它有多处调用，而且原因必须说清：全都写成"对端的
+    // 数据连接不可用"，用户会去查对面——可问题可能在本机（自己的数据连接
+    // 刚断），也可能只是对方还没握手完，甚至只是标识写错了。三种情况的
+    // 处置完全不同。
+    std::string negotiationFailed(const std::string& peerId) const
     {
-        std::string msg = "对端的数据连接不可用（对方可能正在关闭或未升级协议）";
+        NegotiateWhy why = NegotiateWhy::kNoAnswer;
+        if (const auto it = negotiateWhy.find(peerId); it != negotiateWhy.end()) {
+            why = it->second;
+        }
+
+        const std::string who = peerId.empty() ? std::string("对端") : "对端「" + peerId + "」";
+        std::string msg;
+        switch (why) {
+        case NegotiateWhy::kSelfNotReady:
+            msg = "本机数据连接没准备好（可能刚断线或正在重连），稍后重试";
+            break;
+        case NegotiateWhy::kPeerNotReady:
+            msg = who + "的数据连接还没建起来（对方刚连上或正在重连）";
+            break;
+        case NegotiateWhy::kProtocol:
+            msg = who + "对数据连接协商的应答解不开（两端版本可能不一致）";
+            break;
+        case NegotiateWhy::kNoAnswer:
+        case NegotiateWhy::kNone:
+        default:
+            msg = who + "没有回应（可能已离线，或标识不对）";
+            break;
+        }
+        // 这一句只在"本端开了载荷加密"时才有意义：口令不一致的表现就是
+        // "对端对我的请求毫无反应"（它解不开，只能把连接断掉），本端看到的
+        // 却是一句笼统的"没回应"。不提的话，用户会去查网络、查版本，就是
+        // 不会想到口令。
         if (cipher != nullptr) {
-            msg += "；若两端都启用了载荷加密，请确认 --encrypt 口令一致";
+            msg += "；若两端都启用了载荷加密，请确认口令一致";
         }
         return msg;
     }
@@ -1103,8 +1154,28 @@ struct Client::Impl {
             return;
         }
 
+        // 状态说"就绪"，链路自己说没有：`dataState` 与实物分离了。
+        //
+        // 这中间有一个真实的窗口：旧链路要死的时候，它的 `onClosed` 排在
+        // 队列里还没跑，`ready_` 却已经是 false。此时下面的 return 会把
+        // 调用方**永久挂起**（它以为连接正建着呢，其实没人会来叫醒它），
+        // 症状是"点下载再也没反应"，而且日志里一个字都没有。
+        //
+        // 按实物为准退回 kIdle 重建。重建是幂等的，代价远小于永久挂起。
+        if (dataState == DataState::kReady) {
+            // 要不要重建，取决于这次会话有没有"自己把链路捡回来"的意思：
+            // 常驻接收或开了重连才重建，否则如实报失败——一次性操作
+            // （CLI 的 send/ls/op）重连只会让进程多活一会儿。
+            if (!config.reconnect.enabled && !config.keepReceiving) {
+                dataState = DataState::kFailed;
+                cb(false);
+                return;
+            }
+            dataState = DataState::kIdle;
+        }
+
         dataWaiters.push_back(std::move(cb));
-        if (dataState == DataState::kConnecting || dataState == DataState::kReady) {
+        if (dataState == DataState::kConnecting) {
             return;
         }
         // 身份还没定下来：数据连接的 id 是 `<控制连接 id>~d`，此刻建出来的
@@ -1118,6 +1189,7 @@ struct Client::Impl {
 
     void startDataLink()
     {
+        const std::uint64_t gen = ++dataGen;
         dataState = DataState::kConnecting;
         requestedDataId = dataIdFor(assignedId);
         dataId = requestedDataId;
@@ -1148,9 +1220,9 @@ struct Client::Impl {
         TransferLink::Handler h;
         std::weak_ptr<char> token = alive;
 
-        h.onReady = [this, token](std::string id) {
-            if (token.expired()) {
-                return;
+        h.onReady = [this, token, gen](std::string id) {
+            if (token.expired() || gen != dataGen) {
+                return;   // 旧链路的回调：它已经不代表"现在这条"了
             }
             // **空 id 不算就绪**。Session 的第一次认证通知发生在"知道自己
             // 叫什么之前"，此时 id 为空，而 dataId 还停在 startDataLink 预设
@@ -1190,8 +1262,8 @@ struct Client::Impl {
             claimWait.cancel();
             markDataReady();
         };
-        h.onClosed = [this, token](Status why) {
-            if (token.expired()) {
+        h.onClosed = [this, token, gen](Status why) {
+            if (token.expired() || gen != dataGen) {
                 return;
             }
             // 数据连接断了不影响控制连接：列举、浏览、改名都还能用。
@@ -1293,8 +1365,11 @@ struct Client::Impl {
 
     void askDataChannel(const std::string& peerId, int attempt, int maxAttempts)
     {
-        if (finished || control == nullptr || dataState != DataState::kReady) {
-            finishNegotiation(peerId, false, {});
+        // 本机链路是不是真的能用，不能只看 `dataState`：它是个状态变量，
+        // 而 `ready()` 是链路自己的答案。两者不一致时（旧链路正在死），
+        // 照样发问只会白等 10 秒，最后把责任推给对端。
+        if (finished || control == nullptr || dataState != DataState::kReady || !data || !data->ready()) {
+            finishNegotiation(peerId, false, {}, NegotiateWhy::kSelfNotReady);
             return;
         }
 
@@ -1307,19 +1382,21 @@ struct Client::Impl {
                                  return;
                              }
                              if (!a.ok) {
-                                 finishNegotiation(peerId, false, {});
+                                 // 请求本身没有应答：对端离线、标识不对，或者控制连接
+                                 // 自己也断了。这是"对方一个字都没说"，不是"对方拒绝"。
+                                 finishNegotiation(peerId, false, {}, NegotiateWhy::kNoAnswer);
                                  return;
                              }
                              core::session::DataChannelStatus status = core::session::DataChannelStatus::kRejected;
                              std::string peerDataId;
                              std::string err;
                              if (!core::session::decodeAnswerDataChannel(a.body, status, peerDataId, err)) {
-                                 finishNegotiation(peerId, false, {});
+                                 finishNegotiation(peerId, false, {}, NegotiateWhy::kProtocol);
                                  return;
                              }
                              if (status == core::session::DataChannelStatus::kOk && !peerDataId.empty()) {
                                  peerDataIds[peerId] = peerDataId;
-                                 finishNegotiation(peerId, true, peerDataId);
+                                 finishNegotiation(peerId, true, peerDataId, NegotiateWhy::kNone);
                                  return;
                              }
                              if (status == core::session::DataChannelStatus::kNotReady && attempt < maxAttempts) {
@@ -1335,18 +1412,23 @@ struct Client::Impl {
                                  });
                                  return;
                              }
-                             finishNegotiation(peerId, false, {});
+                             finishNegotiation(peerId, false, {}, NegotiateWhy::kPeerNotReady);
                          });
         if (!asked) {
-            finishNegotiation(peerId, false, {});
+            finishNegotiation(peerId, false, {}, NegotiateWhy::kSelfNotReady);
         }
     }
 
-    void finishNegotiation(const std::string& peerId, bool ok, std::string peerDataId)
+    void finishNegotiation(const std::string& peerId, bool ok, std::string peerDataId, NegotiateWhy why)
     {
         const auto it = negotiations.find(peerId);
         if (it == negotiations.end()) {
             return;
+        }
+        if (!ok) {
+            negotiateWhy[peerId] = why;
+        } else {
+            negotiateWhy.erase(peerId);
         }
         auto waiters = std::move(it->second.waiters);
         negotiations.erase(it);
@@ -2496,7 +2578,8 @@ struct Client::Impl {
             }
             negotiateDataId(config.pullFrom, [this, archive](bool ok2, std::string) {
                 if (!ok2) {
-                    finish(false, negotiationFailed(), Status::Fail(ErrorCode::kTimeout, "data channel negotiation failed"));
+                    finish(false, negotiationFailed(config.pullFrom),
+                           Status::Fail(ErrorCode::kTimeout, "data channel negotiation failed"));
                     return;
                 }
                 doPull(archive);
@@ -2820,7 +2903,8 @@ bool Client::browseOnSession(std::string peerId, std::string relPath, std::funct
     return true;
 }
 
-bool Client::askPathMetaOnSession(std::string peerId, std::vector<std::string> absPaths, std::function<void(const Outcome&)> done)
+bool Client::askPathMetaOnSession(std::string peerId, std::vector<std::string> absPaths, std::function<void(const Outcome&)> done,
+                                  std::chrono::seconds timeout)
 {
     if (!impl_->canOperate() || absPaths.empty()) {
         return false;
@@ -2832,42 +2916,44 @@ bool Client::askPathMetaOnSession(std::string peerId, std::vector<std::string> a
 
     std::weak_ptr<char> token = impl_->alive;
     const auto requested = absPaths.size();
-    return impl_->control->ask(FrameType::kAskPathMeta, std::move(peerId), std::move(body),
-                               [token, requested, done = std::move(done)](const ControlLink::Answer& a) {
-                                   if (token.expired()) {
-                                       return;
-                                   }
-                                   Outcome o;
-                                   if (!a.ok) {
-                                       o.ok = false;
-                                       o.summary = "对端没有响应（可能已离线）";
-                                       o.status = a.status;
-                                       done(o);
-                                       return;
-                                   }
-                                   std::vector<core::session::RemoteMeta> metas;
-                                   std::string err;
-                                   if (!core::session::decodeAnswerPathMeta(a.body, metas, err)) {
-                                       o.ok = false;
-                                       o.summary = "路径元信息解码失败：" + err;
-                                       o.status = Status::Fail(ErrorCode::kProtocol, err);
-                                       done(o);
-                                       return;
-                                   }
-                                   // 条数必须与请求一致：按下标对回路径，条数不对就是整体错位，
-                                   // 错位的覆盖提示会让用户点到别的文件上去。
-                                   if (metas.size() != requested) {
-                                       o.ok = false;
-                                       o.summary = "对端返回的条数与请求不一致";
-                                       o.status = Status::Fail(ErrorCode::kProtocol, "path meta count mismatch");
-                                       done(o);
-                                       return;
-                                   }
-                                   o.ok = true;
-                                   o.summary = "路径元信息 " + std::to_string(metas.size()) + " 项";
-                                   o.remoteMetas = std::move(metas);
-                                   done(o);
-                               });
+    return impl_->control->ask(
+        FrameType::kAskPathMeta, std::move(peerId), std::move(body),
+        [token, requested, done = std::move(done)](const ControlLink::Answer& a) {
+            if (token.expired()) {
+                return;
+            }
+            Outcome o;
+            if (!a.ok) {
+                o.ok = false;
+                o.summary = "对端没有响应（可能已离线）";
+                o.status = a.status;
+                done(o);
+                return;
+            }
+            std::vector<core::session::RemoteMeta> metas;
+            std::string err;
+            if (!core::session::decodeAnswerPathMeta(a.body, metas, err)) {
+                o.ok = false;
+                o.summary = "路径元信息解码失败：" + err;
+                o.status = Status::Fail(ErrorCode::kProtocol, err);
+                done(o);
+                return;
+            }
+            // 条数必须与请求一致：按下标对回路径，条数不对就是整体错位，
+            // 错位的覆盖提示会让用户点到别的文件上去。
+            if (metas.size() != requested) {
+                o.ok = false;
+                o.summary = "对端返回的条数与请求不一致";
+                o.status = Status::Fail(ErrorCode::kProtocol, "path meta count mismatch");
+                done(o);
+                return;
+            }
+            o.ok = true;
+            o.summary = "路径元信息 " + std::to_string(metas.size()) + " 项";
+            o.remoteMetas = std::move(metas);
+            done(o);
+        },
+        timeout);
 }
 
 bool Client::fileOpOnSession(FileOpRequest req, std::function<void(const Outcome&)> done)
@@ -2908,7 +2994,7 @@ bool Client::pullOnSession(std::string peerId, std::string relPath, bool archive
             if (!ok2) {
                 Outcome o;
                 o.ok = false;
-                o.summary = p->negotiationFailed();
+                o.summary = p->negotiationFailed(peerId);
                 o.status = Status::Fail(ErrorCode::kTimeout, "data channel negotiation failed");
                 done(o);
                 return;

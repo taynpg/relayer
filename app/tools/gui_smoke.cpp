@@ -19,6 +19,8 @@
 //   SMOKE_SECURITY encrypted=<0|1> compressed=<0|1>
 //   SMOKE_PEERLIST count=<n>          （在线列表真的回来了；它走的是
 //                                      kAskClientList 那条请求/应答）
+//   SMOKE_PULL_REQ ok=<0|1> path=<p>  （--self-pull 专用：取回请求发出去了）
+//   SMOKE_PULL ok=<0|1> summary=<text>（--self-pull 专用：取回的结论）
 //   SMOKE_RECONNECTED
 //   SMOKE_BROWSE ... phase=<1|2>      （--browse-twice 专用）
 //   SMOKE_FAIL <reason>
@@ -48,6 +50,14 @@ int main(int argc, char** argv)
     // 用户实跑时第一步就挂在这里（"传输失败：session is closed"），
     // 而在此之前所有断言都只验到"能列目录"为止。
     QString selfSend;
+    // 非空 = 连上之后向**自己**取回这个路径（对照组"下载到本地目录"走的
+    // 就是这条路：pullFileFromPeer → 常驻会话的取回请求）。路径不存在时
+    // 必须报"对端没有这个文件"，而不是干等 10 秒再报一个笼统的数据连接错误。
+    QString selfPull;
+    QString selfPullInto;
+    // 与 --self-send 合用：发完之后再向自己取回这个路径。用来复现"用了一阵
+    // 之后取回失败"的顺序依赖（发送 → 删除 → 取回）。
+    QString thenPull;
 
     // 传输选项走**真实路径**：写进 QSettings，让 CoreService::makeConfig
     // 自己去读。直接传进 ConnInfo 就测不到"设置 → 配置"这一段了，而
@@ -88,6 +98,12 @@ int main(int argc, char** argv)
             conn.noAuth = false;
         } else if (a == "--self-send" && next(v)) {
             selfSend = v;
+        } else if (a == "--self-pull" && next(v)) {
+            selfPull = v;
+        } else if (a == "--self-pull-into" && next(v)) {
+            selfPullInto = v;
+        } else if (a == "--then-pull" && next(v)) {
+            thenPull = v;
         } else if (a == "--compress") {
             compress = true;
         } else if (a == "--encrypt" && next(v)) {
@@ -165,6 +181,20 @@ int main(int argc, char** argv)
 
         std::printf("SMOKE_ASSIGNED=%s\n", id.toUtf8().constData());
         std::fflush(stdout);
+
+        if (!selfPull.isEmpty()) {
+            // 取回：GUI 的「下载到本地目录」走的就是这条（pullFileFromPeer）。
+            // 延后 300ms 的理由同自投发送——建 Client 是 post 到 io 线程的。
+            QTimer::singleShot(300, &app, [&, id] {
+                const bool asked = core.pullFileFromPeer(id, selfPull, false, selfPullInto);
+                std::printf("SMOKE_PULL_REQ ok=%d path=%s\n", asked ? 1 : 0, selfPull.toUtf8().constData());
+                std::fflush(stdout);
+                if (!asked) {
+                    app.exit(2);
+                }
+            });
+            return;
+        }
 
         if (!selfSend.isEmpty()) {
             // 发文件给自己：走的是 GUI 的路径（sendFileTask → 常驻数据连接），
@@ -265,7 +295,9 @@ int main(int argc, char** argv)
     QObject::connect(&core, &relayer::app::CoreService::fileReceived, &app, [&](const QString& path) {
         std::printf("SMOKE_RECEIVED=%s\n", path.toUtf8().constData());
         std::fflush(stdout);
-        app.exit(0);
+        if (thenPull.isEmpty()) {
+            app.exit(0);
+        }
     });
     QObject::connect(&core, &relayer::app::CoreService::receiveFailed, &app, [&](const QString& msg) {
         std::printf("SMOKE_RECEIVE_FAILED=%s\n", msg.toUtf8().constData());
@@ -285,8 +317,27 @@ int main(int argc, char** argv)
                          std::fflush(stdout);
                          if (!ok) {
                              app.exit(8);
+                             return;
+                         }
+                         if (!thenPull.isEmpty()) {
+                             // 发送走完了，接着向自己取回一个**不存在**的路径。
+                             const QString target = thenPull;
+                             const bool asked = core.pullFileFromPeer(sessionId, target, false, selfPullInto);
+                             std::printf("SMOKE_PULL_REQ ok=%d path=%s\n", asked ? 1 : 0, target.toUtf8().constData());
+                             std::fflush(stdout);
+                             if (!asked) {
+                                 app.exit(2);
+                             }
                          }
                      });
+
+    QObject::connect(&core, &relayer::app::CoreService::remotePullFinished, &app, [&](bool ok, const QString& summary) {
+        std::printf("SMOKE_PULL ok=%d summary=%s\n", ok ? 1 : 0, summary.toUtf8().constData());
+        std::fflush(stdout);
+        // 只看"请求有没有结论"：ok=0 且措辞是"没有这个文件"才是本用例
+        // 要的答案。以 OK 或"数据连接"结尾都算跑偏。
+        app.exit(ok ? 0 : (summary.contains(QStringLiteral("没有这个文件")) ? 0 : 10));
+    });
 
     QObject::connect(&core, &relayer::app::CoreService::reconnecting, &app, [&](int attempt, int delayMs) {
         std::printf("SMOKE_RECONNECTING attempt=%d delay_ms=%d\n", attempt, delayMs);

@@ -1082,7 +1082,11 @@ void MainWindow::onRemotePullFinished(bool ok, const QString& summary)
             log_->appendLog(QStringLiteral("[下载] %1：对方已接受，等待接收…\n").arg(job.name));
             return;
         }
-        log_->appendLog(QStringLiteral("[下载] %1：对端没能给出（%2）\n").arg(job.name, summary));
+        // summary 常常已经是一句以"对端…"开头的话（"对端没有这个文件"）。
+        // 再套一层"对端没能给出（…）"会读成两句互相嵌套的废话。
+        const QString why =
+            summary.startsWith(QStringLiteral("对端")) ? summary : QStringLiteral("对端没能给出（%1）").arg(summary);
+        log_->appendLog(QStringLiteral("[下载] %1：%2\n").arg(job.name, why));
         finishDownloadStep();
         return;
     }

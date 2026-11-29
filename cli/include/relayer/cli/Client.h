@@ -453,7 +453,12 @@ public:
     //
     // 结果按请求顺序落在 Outcome::remoteMetas；对端返回的条数不匹配时
     // 整批判失败（按下标对不上就是错位，错位的覆盖提示会让用户点错文件）。
-    bool askPathMetaOnSession(std::string peerId, std::vector<std::string> absPaths, std::function<void(const Outcome&)> done);
+    //
+    // timeout 为 0 表示用默认的 10 秒。取回前的"这东西还在不在"只用 2 秒：
+    // 它不是判断依据（查不到就照旧取回），快一点才不会把"对端离线"变成
+    // 一次额外的等待。
+    bool askPathMetaOnSession(std::string peerId, std::vector<std::string> absPaths, std::function<void(const Outcome&)> done,
+                              std::chrono::seconds timeout = std::chrono::seconds(0));
 
     // 在**现有常驻会话**上请对端做一次文件操作（PROTOCOL.md §11.12）：
     // 算 SHA-256、改名、删除、新建目录、解压归档。
