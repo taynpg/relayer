@@ -27,6 +27,21 @@ target_include_directories(relayer_asio SYSTEM INTERFACE ${RELAYER_THIRD_PARTY_D
 target_compile_definitions(relayer_asio INTERFACE
     ASIO_STANDALONE          # 不依赖 Boost
     ASIO_NO_DEPRECATED       # 禁用已弃用接口，避免误用
+
+    # 显式声明"本平台有线程支持"，不要交给 asio 自己检测。
+    #
+    # asio 的判据（detail/config.hpp）：`__GNUC__ && !__MINGW32__` / `_MT` /
+    # `_REENTRANT` / `_POSIX_THREADS` 任一成立才算有线程。GCC 13 起 64 位
+    # mingw 目标不再定义 `__MINGW32__`，所以在 ucrt64 GCC 下第一条成立、
+    # 检测通过；而 clang 的 mingw 目标仍然定义 `__MINGW32__`，其余几条也都
+    # 不成立——asio 于是认定"这个平台没有线程"：
+    #   · detail::mutex 退化成 null_mutex（1 字节），service_registry 的
+    #     布局跟着变；只要有一个编译单元走了另一条判断，两边对同一对象的
+    #     偏移认识就不同，第一次 use_service 就会踩到未初始化的链表头；
+    #   · detail::thread 退化成 null_thread，定时器队列一建就抛
+    #     operation_not_supported（Windows 上是 4317），Session 构造即抛。
+    # 症状就是"clang64 下能编过，但一跑测试全线报 thread: ... 或直接崩"。
+    ASIO_HAS_THREADS
 )
 
 add_library(relayer_cereal INTERFACE)

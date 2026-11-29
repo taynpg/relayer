@@ -5,6 +5,24 @@
 # 集成测试（需要起进程/端口）单独放 integration/，标签设为 [integration]，
 # 默认不在 CI 的快速通道里跑。
 
+# 测试目标专用的告警集。
+#
+# 与产品代码的唯一区别：clang 下关掉 -Wc2y-extensions。Catch2 的 TEST_CASE
+# 用 __COUNTER__ 拼唯一名，而 clang 认为 __COUNTER__ 属于 C2y 扩展，在
+# -Wpedantic（-Werror）下直接报错；GCC 没有这个告警类别，所以以前没暴露。
+# 关的范围只限测试目标：产品代码里不该出现 C2y 特性，那边的告警保持全开。
+function(relayer_set_test_warnings target)
+    relayer_set_warnings(${target})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+        # check 过再关，避免旧 clang 不认这个选项时反倒留一堆提示。
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-Wno-c2y-extensions" RELAYER_HAS_NO_C2Y_EXTENSIONS)
+        if(RELAYER_HAS_NO_C2Y_EXTENSIONS)
+            target_compile_options(${target} PRIVATE -Wno-c2y-extensions)
+        endif()
+    endif()
+endfunction()
+
 add_executable(common_test
     common/Sha256Test.cpp
     common/CryptoTest.cpp
@@ -12,7 +30,7 @@ add_executable(common_test
 )
 target_link_libraries(common_test PRIVATE relayer_common Catch2::Catch2WithMain)
 target_include_directories(common_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-relayer_set_warnings(common_test)
+relayer_set_test_warnings(common_test)
 add_test(NAME common COMMAND common_test)
 
 add_executable(filestore_test
@@ -25,7 +43,7 @@ add_executable(filestore_test
 )
 target_link_libraries(filestore_test PRIVATE relayer_filestore Catch2::Catch2WithMain)
 target_include_directories(filestore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-relayer_set_warnings(filestore_test)
+relayer_set_test_warnings(filestore_test)
 add_test(NAME filestore COMMAND filestore_test)
 
 add_executable(core_test
@@ -59,7 +77,7 @@ add_executable(core_test
 # relayer_platform 提供 ws2_32 / mswsock 等 socket 库。
 target_link_libraries(core_test PRIVATE relayer_core relayer_asio relayer_platform Catch2::Catch2WithMain)
 target_include_directories(core_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-relayer_set_warnings(core_test)
+relayer_set_test_warnings(core_test)
 add_test(NAME core COMMAND core_test)
 
 # 集成测试（需要真实 socket、耗时较长）单独登记，可以用 -L integration 选跑。

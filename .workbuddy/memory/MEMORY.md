@@ -39,8 +39,10 @@
 
 ## 工程约定
 
-- C++17 / Qt6 / CMake 3.20+ / Ninja；MSYS2 UCRT64 下 GCC 16.2.0
-- GCC 工具链路径：`C:\msys64\ucrt64\bin\`，`clang-format` 也在那里
+- C++17 / Qt6 / CMake 3.20+ / Ninja。**2026-11-29 起用 MSYS2 clang64**
+  （clang 23.1.3 + libc++）：本机 `C:\msys64\ucrt64` 已不存在，原来的
+  ucrt64 GCC 16.2.0 那套跑不了了
+- 工具链路径：`C:\msys64\clang64\bin\`，`clang-format` 也在那里
 - 代码风格：`.clang-format`（LLVM 底 + 130 列 + 4 空格 + 指针靠左 +
   只给函数/类换行的大括号）。**2026-10-28 换过风格**，旧的是 Allman +
   120 列 + 指针靠右；改风格必须全量重排一次，否则后续提交混入无关 diff
@@ -135,6 +137,36 @@ git 历史里，别再重建。
 
 ## 容易踩的坑
 
+- **验收必须跑 Debug，不能只跑 Release**。Debug（-O0）比 Release 慢 8 倍，
+  "Release 靠时序侥幸躲过"的竞态只有它照得出来——2026-11-29 那批就是这样：
+  Release 全绿，Debug 一对红（丢块卡死 + 重复重传）。
+- **`pump()` 必须先把块登记进 `reading_` 再 `submit`**。反过来的写法（submit 返回
+  后才 push）有个必现的丢块窗口：worker 可能在这个线程执行 push 之前就跑完并把
+  完成回调执行掉，`onChunkReady` 找不到就按"取消后回来的块"丢掉，然后 push 进去
+  → 这一块永远留在 `reading_`，占着读盘名额、数据也回不来。症状是"只到 8-9/10 块
+  然后一直等"，池子却是空的（`pool.pending()==0 && pool.running()==0`）。
+- **窗口的 `kInflight` ≠ "在飞"**。`takeNextBatch` 在提交读盘之前就标上了，真正的
+  在飞要等数据交给上层发帧。`TransferSender::outstandingChunks()` 负责扣掉
+  `reading_`/`ready_` 里的块——不扣的话重传定时器会拿"上一次发送的时间戳"判定
+  正在重读的块又超时，同一块反复入队重发。
+- **别对线程池的时序写精确断言**（`REQUIRE(pump()==0)` 这类）。读盘在线程池上，
+  两次调用之间状态就会变；要断的是不变量（`pendingReads() <= maxReadInFlight`）。
+- **`pumpUntil` 先 `run_for(1ms)` 再判谓词**，所以谓词里由异步回调赋值的指针
+  必须判空（`server != nullptr && server->authenticated()`），否则 Windows 上
+  accept 完成通知没落在那 1ms 内就是段错误。
+- **clang64 下必须显式 `ASIO_HAS_THREADS`**（已在 `relayer_asio` INTERFACE 上）。asio
+  的判据是 `__GNUC__ && !__MINGW32__ / _MT / _REENTRANT / _POSIX_THREADS`，而
+  **GCC 13 起 64 位 mingw 不再定义 `__MINGW32__`**（GCC 下第一条成立），clang 的
+  mingw 目标仍然定义它 → 四条全不成立 → asio 认为平台无线程：`mutex` 退化成
+  `null_mutex`、`thread` 退化成 `null_thread`，症状是"能编过但一跑就崩"
+  （`service_registry` 踩未初始化链表头）或定时器一建就抛
+  `operation_not_supported`（Windows 上 4317，中文系统消息"参考的对象类型不支持
+  尝试的操作"）。**别靠 asio 自己检测**。
+- **clang 有两类 GCC 不报的告警**，`-Werror` 下会直接失败：
+  `-Wunused-lambda-capture`（connect 的 context 已经是 this 时多余捕获）、
+  `-Wunused-private-field`（只赋值不读的成员）。Catch2 的 `TEST_CASE` 用
+  `__COUNTER__`，clang 当 C2y 扩展报 `-Wc2y-extensions`，只在测试目标上关
+  （`relayer_set_test_warnings`）。
 - **命名约定要端到端核对"方向"**：数据连接叫 `<控制连接 id>~d`（**后缀**），
   而过滤函数按 `id.front() == '~'` 判（**前缀**），两条规则永不相交 → 在线列表
   里每个客户端多一条 `<id>~d`，两个客户端看起来像四个在线端（用户就是这么

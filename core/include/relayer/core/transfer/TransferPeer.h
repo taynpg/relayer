@@ -227,8 +227,8 @@ public:
     }
 
 private:
-    TransferPeer(asio::io_context& ctx, std::shared_ptr<session::Session> session, filestore::IFileStore& store, WorkerPool& pool,
-                 Role role, std::int64_t sessionId, Config config, std::function<void(const TransferResult&)> onDone);
+    TransferPeer(asio::io_context& ctx, std::shared_ptr<session::Session> session, filestore::IFileStore& store, Role role,
+                 std::int64_t sessionId, Config config, std::function<void(const TransferResult&)> onDone);
 
     // 发送方
     void startSending();
@@ -264,7 +264,6 @@ private:
     asio::io_context& ctx_;
     std::shared_ptr<session::Session> session_;
     filestore::IFileStore& store_;
-    WorkerPool& pool_;
 
     Role role_;
     std::int64_t sessionId_ = 0;

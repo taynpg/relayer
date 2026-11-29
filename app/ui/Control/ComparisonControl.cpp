@@ -138,7 +138,7 @@ void ComparisonControl::initSignals()
 
     connect(ui_->listWidget, &QListWidget::customContextMenuRequested, this, &ComparisonControl::onListContextMenu);
     connect(ui_->listWidget, &QListWidget::itemChanged, this, &ComparisonControl::onListItemToggled);
-    connect(ui_->listWidget, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+    connect(ui_->listWidget, &QListWidget::itemDoubleClicked, this, [](QListWidgetItem* item) {
         if (item != nullptr) {
             item->setCheckState(item->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
         }

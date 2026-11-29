@@ -967,8 +967,8 @@ void ExplorerControl::onTableContextMenu(const QPoint& pos)
 
     // ---- 只读动作 ------------------------------------------------------
     add(
-        single, QStringLiteral("复制全路径"), [this, absPath]() { QApplication::clipboard()->setText(absPath); },
-        [this, absPath]() { QApplication::clipboard()->setText(absPath); });
+        single, QStringLiteral("复制全路径"), [absPath]() { QApplication::clipboard()->setText(absPath); },
+        [absPath]() { QApplication::clipboard()->setText(absPath); });
 
     // 数据直接取自 entries_，不重新 stat——显示的必须是"表格里那一条"，
     // 而不是"现在磁盘上那一条"（两者可能不同，用户会困惑）。

@@ -159,10 +159,9 @@ struct ScopedTimer {
 // ---------------------------------------------------------------------------
 
 TransferPeer::TransferPeer(asio::io_context& ctx, std::shared_ptr<session::Session> session, filestore::IFileStore& store,
-                           WorkerPool& pool, Role role, std::int64_t sessionId, Config config,
-                           std::function<void(const TransferResult&)> onDone)
-    : ctx_(ctx), session_(std::move(session)), store_(store), pool_(pool), role_(role), sessionId_(sessionId),
-      config_(std::move(config)), onDone_(std::move(onDone))
+                           Role role, std::int64_t sessionId, Config config, std::function<void(const TransferResult&)> onDone)
+    : ctx_(ctx), session_(std::move(session)), store_(store), role_(role), sessionId_(sessionId), config_(std::move(config)),
+      onDone_(std::move(onDone))
 {
 }
 
@@ -176,7 +175,7 @@ std::shared_ptr<TransferPeer> TransferPeer::createSender(asio::io_context& ctx, 
     // make_shared 不能用：构造函数是私有的，拿不到 make_shared 的访问权
     // （它需要公开构造）。这里显式 new 后用 shared_ptr 接管，效果一致。
     std::shared_ptr<TransferPeer> peer(
-        new TransferPeer(ctx, std::move(session), store, pool, Role::kSender, sessionId, std::move(config), std::move(onDone)));
+        new TransferPeer(ctx, std::move(session), store, Role::kSender, sessionId, std::move(config), std::move(onDone)));
     peer->sourcePath_ = std::move(sourcePath);
     peer->remoteName_ = std::move(remoteName);
     peer->toPeerId_ = std::move(toPeerId);
@@ -201,7 +200,7 @@ std::shared_ptr<TransferPeer> TransferPeer::createReceiver(asio::io_context& ctx
                                                            std::function<void(const TransferResult&)> onDone)
 {
     std::shared_ptr<TransferPeer> peer(
-        new TransferPeer(ctx, std::move(session), store, pool, Role::kReceiver, sessionId, std::move(config), std::move(onDone)));
+        new TransferPeer(ctx, std::move(session), store, Role::kReceiver, sessionId, std::move(config), std::move(onDone)));
     peer->targetPath_ = std::move(targetPath);
     peer->receiver_ = std::make_unique<TransferReceiver>(store, pool, peer->config_.receiver);
 

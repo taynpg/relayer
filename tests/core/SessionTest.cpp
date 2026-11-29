@@ -153,7 +153,8 @@ TEST_CASE("handshake succeeds over loopback", "[session][integration]")
     auto client = Session::connect(ctx, "127.0.0.1", port, clientConfig(), makeHandler(clientObs));
     REQUIRE(client != nullptr);
 
-    REQUIRE(pumpUntil(ctx, [&] { return server->authenticated() && client->authenticated(); }, std::chrono::seconds(3)));
+    REQUIRE(pumpUntil(
+        ctx, [&] { return server != nullptr && server->authenticated() && client->authenticated(); }, std::chrono::seconds(3)));
 
     REQUIRE(server != nullptr);
 
@@ -270,7 +271,8 @@ TEST_CASE("server allocates a fresh id through the allocator", "[session][integr
     auto client = Session::connect(ctx, "127.0.0.1", port, clientConfig(), makeHandler(clientObs));
     // 要等**两端**都认证完：client->assignedId() 是服务端 kAnswerId 到达后
     // 才填上的，只等服务端会读到空 id。
-    REQUIRE(pumpUntil(ctx, [&] { return server->authenticated() && client->authenticated(); }, std::chrono::seconds(3)));
+    REQUIRE(pumpUntil(
+        ctx, [&] { return server != nullptr && server->authenticated() && client->authenticated(); }, std::chrono::seconds(3)));
 
     REQUIRE(server != nullptr);
     REQUIRE(allocCalls == 1);
@@ -347,7 +349,7 @@ TEST_CASE("late allocator install is rejected after auth", "[session][integratio
     });
 
     auto client = Session::connect(ctx, "127.0.0.1", port, clientConfig(), makeHandler(clientObs));
-    REQUIRE(pumpUntil(ctx, [&] { return server->authenticated(); }, std::chrono::seconds(2)));
+    REQUIRE(pumpUntil(ctx, [&] { return server != nullptr && server->authenticated(); }, std::chrono::seconds(2)));
 
     bool called = false;
     const bool accepted = server->setPeerIdAllocator([&called] {
@@ -391,7 +393,8 @@ TEST_CASE("business frames pass in both directions after auth", "[session][integ
     });
 
     auto client = Session::connect(ctx, "127.0.0.1", port, clientConfig(), makeHandler(clientObs));
-    REQUIRE(pumpUntil(ctx, [&] { return client->authenticated() && server->authenticated(); }, std::chrono::seconds(2)));
+    REQUIRE(pumpUntil(
+        ctx, [&] { return client->authenticated() && server != nullptr && server->authenticated(); }, std::chrono::seconds(2)));
 
     // 客户端 -> 服务端
     REQUIRE(client->send(makeFrame(FrameType::kAskId, "client-1")).ok());

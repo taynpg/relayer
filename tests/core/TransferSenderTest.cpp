@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -337,19 +338,27 @@ TEST_CASE("pump respects maxReadInFlight", "[transfer][sender]")
     // 上限 4：即使窗口是 100，也只能同时有 4 块在读。
     REQUIRE(sender.pump(inlinePost()) == 4);
 
-    // 立刻再 pump：reading_ 已经满了，一块都不该再提交。
+    // 立刻再 pump：名额已经被这 4 个任务占满，最多只能补齐到 4。
+    //
+    // 这里**不能**断言 "== 0"。读盘跑在线程池上，两次 pump 之间完全可能
+    // 已经读完一块——那时补交 1 块正是正确行为，断 0 会随机变红（实测
+    // 十几轮里红一次）。要锁的是"上限"本身：同时在跑的读盘任务不超过 4。
     //
     // 这是 maxReadInFlight 的全部意义：窗口允许发 100 块，但磁盘上同时
     // 只排 4 个读请求。不设这个上限时，慢盘会把"磁盘排队"变成"内存里
     // 堆满未读的块"。
-    REQUIRE(sender.pump(inlinePost()) == 0);
+    (void)sender.pump(inlinePost());
+    INFO("在跑的读盘任务 " << sender.pendingReads());
+    REQUIRE(sender.pendingReads() <= 4);
 
     // 收完之后，名额腾出来，可以继续提交。
     //
     // 注意"读完"不等于"腾出窗口"：块从 reading_ 移到 ready_ 之后仍然是
     // in-flight（等 ACK）。所以要先 ACK 掉这 4 块，窗口才真的有位置。
     REQUIRE(drainUntil(sender, 4).size() == 4);
-    REQUIRE(sender.pump(inlinePost()) == 0);
+    (void)sender.pump(inlinePost());
+    INFO("又提交一轮之后在跑的读盘任务 " << sender.pendingReads());
+    REQUIRE(sender.pendingReads() <= 4);
 
     ChunkAck ack;
     ack.ackThrough = 4;
@@ -402,6 +411,80 @@ TEST_CASE("worker pool back pressure returns chunks to the window", "[transfer][
         INFO("chunk " << i);
         REQUIRE(chunks[i].chunkIndex == i);
         REQUIRE(chunks[i].data.size() == kChunk);
+    }
+}
+
+// ===========================================================================
+// "在飞"的定义
+// ===========================================================================
+
+TEST_CASE("outstandingChunks only counts chunks whose bytes are already gone", "[transfer][sender][retransmit]")
+{
+    // 这条用例锁的是**语义**，不是某个实现细节：`outstandingChunks()` 的
+    // 唯一用途是"拿去过一遍重传定时器"，所以它必须只包含"数据已经交出去、
+    // 在等 ACK"的块。
+    //
+    // 窗口在 takeNextBatch 时就把块标成 kInflight，那时数据还在磁盘上。
+    // 若不把这段差扣掉，调用方会拿一个"上次发送的时间戳"去判超时，于是
+    // 正在重新读盘的重传块立刻又被判超时——同一个块反复入队、反复重发。
+    // 实测（Debug，丢 2 块）重传计数 4-5 次，e2e drop-chunks 直接红。
+    //
+    // 三个阶段的差别正是本用例要逐段盯住的东西：
+    //   读盘中    → 不在飞（一个字节都没上线）
+    //   读好了    → 不在飞（数据在 ready_，上层还没取）
+    //   被取走了  → 在飞（上层手里就是"要发出去"的那一份）
+    filestore::MemFileStore store;
+    store.putFile("/f.bin", makeContent(4 * kChunk));
+
+    WorkerPool pool(1, 4);
+    TransferSender::Config cfg;
+    cfg.windowChunks = 4;
+    cfg.maxReadInFlight = 4;
+    TransferSender sender(store, pool, cfg);
+    REQUIRE(sender.open("/f.bin", kChunk).ok());
+
+    // 把"读盘完成"的回调扣在手里，不执行——这样"读盘中"这一段能停住看。
+    // 回调是 worker 线程投过来的，所以要加锁。
+    std::mutex mu;
+    std::vector<std::function<void()>> held;
+    const PostFn holdingPost = [&mu, &held](std::function<void()> fn) {
+        std::lock_guard<std::mutex> lock(mu);
+        held.push_back(std::move(fn));
+    };
+
+    REQUIRE(sender.pump(holdingPost) == 4);
+    REQUIRE(sender.pendingReads() == 4);
+    INFO("读盘还没回来的时候，一块都不该算在飞");
+    REQUIRE(sender.outstandingChunks().empty());
+
+    // 等读盘全部完成（回调被扣住，所以块停在 reading_ 里）。
+    REQUIRE(waitUntil([&mu, &held] {
+        std::lock_guard<std::mutex> lock(mu);
+        return held.size() == 4;
+    }));
+    INFO("读完了但上层还没取，仍然不算在飞");
+    REQUIRE(sender.outstandingChunks().empty());
+
+    // 手动执行回调 → 块从 reading_ 挪到 ready_，语义不变。
+    std::vector<std::function<void()>> run;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        run.swap(held);
+    }
+    for (auto& fn : run) {
+        fn();
+    }
+    REQUIRE(sender.readyCount() == 4);
+    INFO("数据在 ready_ 里，上层没取走之前还是不算在飞");
+    REQUIRE(sender.outstandingChunks().empty());
+
+    // 取走 = 交给上层发帧，从这一刻起才算在飞。
+    REQUIRE(sender.takeReadyChunks().size() == 4);
+    const auto out = sender.outstandingChunks();
+    INFO("取走之后必须四块都在飞，否则重传定时器永远看不见它们");
+    REQUIRE(out.size() == 4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        REQUIRE(out[i] == i);
     }
 }
 

@@ -219,7 +219,7 @@ TransferSender::DigestResult TransferSender::computeDigestSync()
         }
     };
 
-    auto runRange = [this, &leaves, &failed, &recordFailure, chunks](std::uint32_t begin, std::uint32_t end) {
+    auto runRange = [this, &leaves, &failed, &recordFailure](std::uint32_t begin, std::uint32_t end) {
         Status openStatus;
         auto in = store_.openRead(sourcePath_, openStatus);
         if (!in) {
@@ -311,11 +311,19 @@ std::uint32_t TransferSender::pump(const PostFn& post)
 
     // 读盘在飞的任务数上限。超过它就不该再提交——那会把"磁盘排队"
     // 转成"内存里堆满未读的块"。
-    if (reading_.size() >= config_.maxReadInFlight) {
+    //
+    // 必须加锁读：reading_ 同时被 worker 线程（onChunkReady）改写，裸读是
+    // 数据竞争，而竞争在 Debug 下真的会读到不存在的长度。
+    std::size_t readingCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        readingCount = reading_.size();
+    }
+    if (readingCount >= config_.maxReadInFlight) {
         return 0;
     }
 
-    const auto budget = config_.maxReadInFlight - static_cast<std::uint32_t>(reading_.size());
+    const auto budget = config_.maxReadInFlight - static_cast<std::uint32_t>(readingCount);
     auto batch = window_->takeNextBatch(budget);
 
     if (batch.empty()) {
@@ -328,6 +336,20 @@ std::uint32_t TransferSender::pump(const PostFn& post)
         // 计数在**提交前**加：任务可能被另一个线程立刻取走开跑，
         // 提交后再加会让析构看到一个偏小的值。
         runningTasks_.fetch_add(1, std::memory_order_acq_rel);
+
+        // 登记 reading_ 也必须**早于** submit。
+        //
+        // 反过来的写法（先 submit、返回后再 push）有个真实的丢块窗口：
+        // 任务可能在这个线程执行到 push 之前就跑完、并把完成回调执行掉
+        // （PostFn 是同步的时候是必然，生产里 io_context 已在别的线程空转
+        // 时也够快）。那时 onChunkReady 在 reading_ 里找不到这一块，按
+        // "取消后回来的块"丢掉——然后这里再把它 push 进去，它就永远留在
+        // reading_ 里：读盘名额被一个不会回来的任务占着，块也永远不会
+        // 被取走重发。实测症状是 10 块里只到 8-9 块、然后一直等。
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            reading_.push_back(idx);
+        }
 
         const auto accepted = pool_.submit([this, idx, post]() {
             auto& rp = readProf();
@@ -438,6 +460,16 @@ std::uint32_t TransferSender::pump(const PostFn& post)
             // 提交失败，这个任务不会执行，计数要还回去。
             runningTasks_.fetch_sub(1, std::memory_order_acq_rel);
 
+            // 刚才登记的那一项要撤掉。任务没被接受就绝不会跑，所以此刻
+            // 不可能有它的完成回调在路上——撤除是安全的。
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                const auto it = std::find(reading_.begin(), reading_.end(), idx);
+                if (it != reading_.end()) {
+                    reading_.erase(it);
+                }
+            }
+
             // 队列满：把**从这一块起**还没提交的都归还窗口，然后停手。
             //
             // 按顺序处理很重要：batch 是升序的，已经提交成功的前缀保持在
@@ -451,10 +483,6 @@ std::uint32_t TransferSender::pump(const PostFn& post)
             break;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            reading_.push_back(idx);
-        }
         ++submitted;
     }
 
@@ -465,8 +493,12 @@ void TransferSender::onChunkReady(ReadChunk chunk)
 {
     std::lock_guard<std::mutex> lock(mu_);
 
-    // 从 reading_ 里摘掉。找不到说明这一块已经被 cancelAll 归还过了，
+    // 从 reading_ 里摘掉。找不到的只有一种情况：cancelAll 已经把它归还过了，
     // 那次取消之后回来的块直接丢弃——上层已经不关心它了。
+    //
+    // 注意这里**不能**再出现第二种"找不到"：pump 会先把块登记进 reading_
+    // 再提交任务（见那里的长注释）。若哪天改回"提交后再登记"，这里就会
+    // 把结果当成取消后回来的块丢掉，而那块任务已经跑完，永远不会再回来。
     const auto it = std::find(reading_.begin(), reading_.end(), chunk.chunkIndex);
     if (it == reading_.end()) {
         return;
@@ -563,7 +595,36 @@ void TransferSender::applyAck(const ChunkAck& ack)
 
 std::vector<std::uint32_t> TransferSender::outstandingChunks() const
 {
-    return window_ ? window_->outstanding() : std::vector<std::uint32_t>{};
+    if (!window_) {
+        return {};
+    }
+
+    auto out = window_->outstanding();
+    if (out.empty()) {
+        return out;
+    }
+
+    // 扣掉"数据还没到手"的那部分。
+    //
+    // 窗口把块标成 kInflight 的时刻是 takeNextBatch——**提交读盘之前**，
+    // 那时一字节都还没上线。真正的"在飞"要等上层把 takeReadyChunks() 拿到
+    // 的数据发出去。两者之间的差就是 reading_（读盘在跑）与 ready_（读好了
+    // 还没被取走）。
+    //
+    // 不扣的后果（2026-11-29 实测）：调用方拿这个列表去过重传定时器，而
+    // 重传块的 chunkSentAt_ 还停在**上一次**发送的时刻——于是它一进重传
+    // 队列就被判成"又超时了"，同一个块被反复入队、反复重发。Debug 构建下
+    // 丢 2 块实际重传了 4-5 块，e2e 的 drop-chunks 直接红；Release 下只是
+    // 因为读盘快、窗口极短才侥幸没撞上（那是时序运气，不是正确性）。
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto notYetSent = [this](std::uint32_t idx) {
+        if (std::find(reading_.begin(), reading_.end(), idx) != reading_.end()) {
+            return true;
+        }
+        return std::any_of(ready_.begin(), ready_.end(), [idx](const ReadChunk& c) { return c.chunkIndex == idx; });
+    };
+    out.erase(std::remove_if(out.begin(), out.end(), notYetSent), out.end());
+    return out;
 }
 
 std::uint32_t TransferSender::markRetransmit(const std::vector<std::uint32_t>& chunks)
