@@ -25,6 +25,10 @@ CMakeCache.txt
 CMakeFiles/
 CMakeUserPresets.json
 
+# ---- Python ----
+__pycache__/
+*.pyc
+
 # ---- Qt 生成物 ----
 moc_*.cpp
 qrc_*.cpp

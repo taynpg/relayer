@@ -23,18 +23,24 @@
 [`third_party/README.md`](third_party/README.md)。**不要**改用 FetchContent 或
 系统包管理器获取依赖，理由同样写在那份文档里。
 
-### Windows（MSYS2 UCRT64）
+### Windows（MSYS2 clang64）
+
+本项目在 Windows 上只用一条工具链：**MSYS2 clang64**（clang + libc++），
+安装在 `C:\msys64\clang64`。CI 跑的也是这一条。
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake \
-                    mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-clang-tools
+pacman -S --needed mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-cmake \
+                    mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python
 ```
 
-GUI 还需要 Qt6：
+GUI 需要 Qt6，打包还要 `ntldd`（`msys2Pack` / `Script/msys2_deps.py` 靠它解析 DLL 依赖）：
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-tools
+pacman -S --needed mingw-w64-clang-x86_64-qt6-base mingw-w64-clang-x86_64-ntldd
 ```
+
+出安装包还需要 NSIS：`winget install --id NSIS.NSIS -e`（详见
+[`README.md`](README.md) 的「打包」一节）。
 
 ### 通用构建
 

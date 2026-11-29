@@ -8,6 +8,10 @@
 
 - **服务端只做转发**，不落任何用户数据、不链接 filestore（`DESIGN.md` §3.1）。
 - **CI 只在打 tag 时触发**（`v*`），不在每次 push/PR 跑。
+- **CI 只有一条线：`windows-2022` + MSYS2 CLANG64**（2026-11-29 收敛，删掉了
+  Linux 与 UCRT64）。跑格式检查 → `-WERROR` 构建 + 全部 ctest →
+  `python Script/PackBuild.py --release --pack --yes --no-clean` → 上传安装包
+  与绿色目录。**别再加回 Linux/MSVC 线**：开发者从不在那上面构建。
 - **`third_party/` 整目录入库**，理由是"编译简单是重点，仓库大点没关系"。
 - **不着急出成果，慢工出细活**——宁可多写测试也不要留隐患。
 - **控制连接 + 数据连接（两条 TCP）**。曾评估"单连接 + 写出队优先级"够用
@@ -46,6 +50,22 @@
   （append / consume 压缩 / clear / 析构）少一个就"只涨不落"。
 - **`cli/src/RemoteFs`** 是对端请求里"纯文件系统"那一半；`serve*` 留在
   `Client::Impl`（要读连接状态，搬走只会多一层回调）。
+
+## 打包（`Script/PackBuild.py`）
+
+```bash
+python Script/PackBuild.py                         # 交互式
+python Script/PackBuild.py --release --pack --yes  # 无人值守（CI 走这条）
+```
+
+- 产物：`build-pack-release/bin/`（绿色目录）+ `build-pack-release/relayer-setup-x64-v<版本>-<release|dev>-<commit>.exe`。
+- 构建目录刻意叫 `build-pack-*`，与 cmk 的 `build`/`build-rel` 分开——那两个带测试，
+  测试 exe 会混进安装包。
+- 只支持 MSYS2 clang64（默认 `C://msys64//clang64`，`--root`/`MSYS2_ROOT` 可换）。
+- 收集 DLL 优先 `msys2Pack`（本机工具），没有就退回 `Script/msys2_deps.py`
+  （ntldd -R + 只复制工具链目录下的 DLL）。**两套实现实测产物逐字节一致**，
+  所以 CI 出的包与本机一致。
+- 需要 NSIS（已用 `winget install --id NSIS.NSIS -e` 装到 `C://Program Files (x86)\NSIS`）。
 
 ## 工程约定
 
@@ -100,6 +120,15 @@ cd build && ctest --output-on-failure   # 9 项，约 390 秒
 - **`set_source_files_properties(... COMPILE_OPTIONS ...)` 不生效**：要加 `-O2`
   只能用 `target_compile_options(... PRIVATE "$<$<CONFIG:Debug>:-O2>")`，且改完
   必须 `cmk config` 重新生成，否则 `compile_commands.json` 里根本没有它。
+- **NSIS 脚本必须存成 UTF-8 BOM**：无 BOM 直接 `Bad text encoding: xxx.nsi:2`
+  （NSIS 3 按 ACP 读脚本，中文全炸）。
+- **`makensis` 的参数全以 `/D` 开头，别从 Git Bash / MSYS2 shell 直接调**：
+  `/DSRC_BIN_DIR=...` 会被 MSYS 当成路径转义成一堆 `...\PortableGit\D...`。
+  要让脚本/python 用原生 CreateProcess 去起它。
+- **`sys.stdin.isatty()` 在 Windows 下重定向到 NUL 时会谎报 True**，随后
+  `input()` 抛 EOFError。凡是给 CI 用的交互脚本，每个提问都要 `except
+  EOFError` 退回默认值。
+- **clang64 的编译器进程叫 `c++.exe`**（不是 `clang++.exe`），查卡死时别搜错名字。
 - **链接"Permission denied" / `ld returned 1` 无诊断 = exe 正被占用**：先查
   `build-rel/bin/relayer.exe`、`relayerd.exe` 是否还开着，别怀疑编译选项。
 - **ninja 增量有时不重编 `.obj`**：改了源码却看到旧行为，先删目标文件。
