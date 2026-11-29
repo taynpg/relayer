@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <vector>
 
@@ -30,12 +31,83 @@ namespace relayer::core::transport {
 // 为什么不直接用 kMaxFrameSize：帧本身最大 32MB，但"收到一半的帧"加上
 // "扫描垃圾时保留的尾巴"可能略多。留一倍余量。超过这个值说明对端不是在
 // 发帧，而是在灌垃圾。
+//
+// 注意这是**单条连接**的上限。中继上同时挂着几十上百条连接，光靠这个数
+// 约束不住总量（100 条 × 64MB = 6.4GB），所以还有下面的进程级预算。
 inline constexpr std::size_t kMaxBufferedBytes = 2u * protocol::frame::kMaxFrameSize;
+
+// 进程级帧缓冲预算。
+//
+// 为什么单连接上限不够：kMaxBufferedBytes 只管一条连接。中继是"一个进程
+// 挂 N 条连接"的形态，N 不设上限，于是单连接上限等于没有全局上限——
+// 一群慢对端各自停在"差几个字节就凑成一帧"的状态，就能把进程撑爆。
+// 这类攻击不需要任何恶意构造，只要 N 够大、每条都发半帧即可。
+//
+// 为什么是 256 MiB：正常连接的在途缓冲只有一帧到几帧（256 KiB ~ 32 MiB），
+// 256 MiB 足够几十条连接同时跑满帧；同时它小到可以在 512 MiB 内存的
+// 小机器上安全存在。超配了应该调这个值，而不是调单连接上限。
+//
+// 记账口径是**容器里的字节数**（含已消费待压缩的前缀），不是 available()：
+// 容器占用的是真实内存，压不压缩只是延迟，不是免除。
+//
+// 为什么用全局单例而不是逐层注入：预算必须在所有 FrameReader 之间共享，
+// 而 FrameReader 被 Connection 直接以成员持有，注入要么改 Connection 的
+// 构造函数签名、要么给 relay/server/CLI/GUI/tests 全套加参数。为一个
+// "进程级"的东西加一条穿透五层的手动管道不划算——它本来就是全局的。
+class BufferBudget
+{
+public:
+    static constexpr std::size_t kDefaultLimit = 256u * 1024 * 1024;
+
+    // 申请 n 字节。失败表示全进程的帧缓冲已经到顶，调用方应当断开这条连接。
+    //
+    // 是**原子**的 check-and-add：先查后加会让并发 append 一起越过上限。
+    [[nodiscard]] bool tryAcquire(std::size_t n) noexcept;
+
+    void release(std::size_t n) noexcept;
+
+    [[nodiscard]] std::size_t used() const noexcept
+    {
+        return used_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::size_t limit() const noexcept
+    {
+        return limit_.load(std::memory_order_relaxed);
+    }
+
+    // 改上限。**只应在启动期（尚无连接）或测试里调用**：运行中调低不会
+    // 回收已发放的额度，只影响后续申请。
+    void setLimit(std::size_t limit) noexcept
+    {
+        limit_.store(limit, std::memory_order_relaxed);
+    }
+
+    static BufferBudget& global();
+
+private:
+    BufferBudget() = default;
+
+    std::atomic<std::size_t> used_{0};
+    std::atomic<std::size_t> limit_{kDefaultLimit};
+};
 
 class FrameReader
 {
 public:
     FrameReader() = default;
+
+    // 析构时把还在账上的额度还回去。少了这一步，任何一条连接关闭后
+    // 它的缓冲字节就永久占着预算，跑几天必然"配额耗尽"。
+    ~FrameReader();
+
+    // 不可拷贝也不可移动：本类持有进程级预算的账目，复制/移动会让同一笔
+    // 额度出现两个所有者（复制=双倍申请，移动=两个对象都以为自己欠账）。
+    // 实际用法里也不需要——Connection 在构造时就地持有它。
+    FrameReader(const FrameReader&) = delete;
+    FrameReader& operator=(const FrameReader&) = delete;
+    FrameReader(FrameReader&&) = delete;
+    FrameReader& operator=(FrameReader&&) = delete;
 
     // 追加收到的字节。
     //
@@ -109,6 +181,19 @@ private:
 
     std::uint64_t framesRead_ = 0;
     std::uint64_t garbageBytes_ = 0;
+
+    // 本对象当前向 BufferBudget 申请着的字节数。
+    //
+    // 恒等于 buffer_.size()（每次 append/consume/clear 后同步），之所以存
+    // 成成员而不是现算，是为了在析构和 clear 里能精确退还，不依赖"此刻
+    // buffer_ 长什么样"——析构时少退一笔就再也找不回来了。
+    std::size_t charged_ = 0;
+
+    // 让 charged_ 与 buffer_.size() 对齐，差额从预算里加减。
+    //
+    // consume 之后容器可能变小（压缩搬掉前缀），clear 之后归零，这两处
+    // 都要调用它，否则预算只增不减。
+    void reconcileBudget() noexcept;
 
     [[nodiscard]] std::size_t available() const noexcept
     {

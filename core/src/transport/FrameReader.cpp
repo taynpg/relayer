@@ -27,6 +27,77 @@ constexpr std::size_t kFrameLenOffset = 28;
 
 }   // namespace
 
+bool BufferBudget::tryAcquire(std::size_t n) noexcept
+{
+    // 先挡掉"比总预算还大"的申请：否则下面的 cur + n 会无符号回绕成一个
+    // 小数，判断通过、分配照做——上限被绕过。
+    if (n > limit_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    std::size_t cur = used_.load(std::memory_order_relaxed);
+    for (;;) {
+        if (cur + n > limit_.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        // 用 CAS 完成 check-and-add。先 load 再 fetch_add 的话，两个线程会
+        // 同时看到"还够"然后各自加上去，上限被突破 n 字节——而恰好是并发
+        // append 最密集的时候。
+        if (used_.compare_exchange_weak(cur, cur + n, std::memory_order_relaxed)) {
+            return true;
+        }
+        // 失败时 cur 已被更新成别人写的值，直接重试即可。
+    }
+}
+
+void BufferBudget::release(std::size_t n) noexcept
+{
+    if (n == 0) {
+        return;
+    }
+    const std::size_t before = used_.fetch_sub(n, std::memory_order_relaxed);
+    // 多退（n > before）说明记账有 bug。这里不抛不崩——那是生产路径上
+    // 最不能出事的地方——但要把计数夹回 0，否则下溢后的天文数字会让
+    // 之后每一次 tryAcquire 都失败，表现为"所有新连接一上来就被断开"。
+    if (before < n) {
+        used_.store(0, std::memory_order_relaxed);
+    }
+}
+
+BufferBudget& BufferBudget::global()
+{
+    // 函数内静态：第一次用到时构造，且 C++11 之后保证线程安全。
+    // 不用全局变量是为了避开静态初始化顺序问题——CoreService、服务端、
+    // 测试各自可能在任意时点拉起第一条连接。
+    static BufferBudget instance;
+    return instance;
+}
+
+FrameReader::~FrameReader()
+{
+    BufferBudget::global().release(charged_);
+    charged_ = 0;
+}
+
+void FrameReader::reconcileBudget() noexcept
+{
+    const std::size_t size = buffer_.size();
+    if (size > charged_) {
+        // 逻辑上不该走到这里：append 是"先预留、后插入"，两者永远同步。
+        // 真发生了说明有人绕过 append 直接改了 buffer_。这时预留失败也没有
+        // 回退的余地（字节已经在容器里了），只能照样记账——**宁可多算**，
+        // 因为少算会让预算变成一个假的宽松值，而多算最多让之后的申请失败。
+        const bool reserved = BufferBudget::global().tryAcquire(size - charged_);
+        (void)reserved;
+        charged_ = size;
+        return;
+    }
+    if (size < charged_) {
+        BufferBudget::global().release(charged_ - size);
+        charged_ = size;
+    }
+}
+
 Status FrameReader::append(const char* data, std::size_t len)
 {
     if (len == 0) {
@@ -48,7 +119,21 @@ Status FrameReader::append(const char* data, std::size_t len)
         return Status::Fail(ErrorCode::kProtocol, "frame reader buffer overflow: peer is not sending valid frames");
     }
 
-    buffer_.insert(buffer_.end(), data, data + len);
+    // 进程级预算。这条与单连接上限是两道独立的闸：前者防"一条连接吃光"，
+    // 后者防"很多条连接合起来吃光"。
+    //
+    // 记账放在 insert 之前（原子预留），插入抛 bad_alloc 时把预留退回去。
+    // 真在 OOM 路径上，但退对了账才能让同一进程里别的连接继续正常关闭。
+    if (!BufferBudget::global().tryAcquire(len)) {
+        return Status::Fail(ErrorCode::kProtocol, "frame reader budget exhausted: process-wide frame buffering is at its limit");
+    }
+    try {
+        buffer_.insert(buffer_.end(), data, data + len);
+    } catch (...) {
+        BufferBudget::global().release(len);
+        throw;
+    }
+    charged_ += len;
     return Status::Ok();
 }
 
@@ -181,7 +266,11 @@ bool FrameReader::next(protocol::Frame& frame, Status& status)
             status = Status::Fail(ErrorCode::kProtocol, "frame reader: unrecoverable stream error");
             // 出错后清空缓冲：这条连接已经作废，留着字节只会在下一次 next()
             // 时被重新解析一遍，产生一堆重复的错误日志。
-            buffer_.clear();
+            //
+            // clear() 会同步退还进程级预算——这条连接马上要被断开，但它
+            // 占的额度不能等到 FrameReader 析构才放（析构可能因为 shared_ptr
+            // 环、回调在飞而拖很久）。
+            clear();
             return false;
         }
     }
@@ -193,6 +282,10 @@ void FrameReader::clear() noexcept
 {
     buffer_.clear();
     readPos_ = 0;
+    // buffer_.clear() 不释放容量，但容量不是"缓冲中的字节"，继续占着它
+    // 没有意义——预算要跟着**逻辑字节**走，否则一条刚清空的大缓冲会一直
+    // 挂着几十 MB 额度，而它下一帧也许只有几百字节。
+    reconcileBudget();
 }
 
 void FrameReader::consume(std::size_t n) noexcept
@@ -214,6 +307,10 @@ void FrameReader::consume(std::size_t n) noexcept
     if (readPos_ >= kCompactThreshold && readPos_ * 2 >= buffer_.size()) {
         buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(readPos_));
         readPos_ = 0;
+        // 容器小了，把多占的进程级额度退回去。不在这里退的话，预算只在
+        // append 时增长、永不下落，跑一阵就"配额耗尽"——症状是所有新连接
+        // 都连不上，而 used() 看起来还远没到上限。
+        reconcileBudget();
     }
 }
 

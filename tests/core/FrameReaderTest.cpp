@@ -447,3 +447,79 @@ TEST_CASE("reader handles a large frame split across chunks", "[transport][frami
     REQUIRE(f.body.size() == body.size());
     REQUIRE(std::equal(f.body.begin(), f.body.end(), body.begin()));
 }
+
+// ===========================================================================
+// 进程级预算
+// ===========================================================================
+
+TEST_CASE("global buffer budget is shared by all readers", "[transport][framing][budget]")
+{
+    // 单连接上限（kMaxBufferedBytes = 64MB）挡不住"很多条连接各占一份"：
+    // 中继上一个进程挂 N 条连接，N × 64MB 就是攻击面。这条用例锁住的是
+    // **进程级**那道闸。
+    auto& budget = BufferBudget::global();
+
+    // 额度是进程级全局状态，必须还原：断言失败提前退出时也得还原，所以
+    // 用 RAII 而不是在末尾手动 setLimit。
+    struct RestoreLimit {
+        BufferBudget& b;
+        std::size_t limit;
+        ~RestoreLimit()
+        {
+            b.setLimit(limit);
+        }
+    } restore{budget, budget.limit()};
+
+    // 用相对基线度量，不假设"此刻 used() == 0"——同进程里别的用例
+    // （含真实 Connection）可能还挂着额度，那是它们的事。
+    const std::size_t baseline = budget.used();
+    budget.setLimit(baseline + 48 * 1024);
+
+    const std::vector<char> chunk(16 * 1024, 'Q');   // 'Q' 不是 magic 首字节
+
+    {
+        FrameReader a;
+        REQUIRE(a.append(chunk).ok());
+        REQUIRE(budget.used() == baseline + 16 * 1024);
+
+        FrameReader b;
+        REQUIRE(b.append(chunk).ok());
+        REQUIRE(b.append(chunk).ok());
+        REQUIRE(budget.used() == baseline + 48 * 1024);   // 正好到顶
+
+        SECTION("到顶后新连接连一个字节都申请不到")
+        {
+            FrameReader c;
+            REQUIRE_FALSE(c.append(chunk).ok());
+            // 连 1 字节也失败——说明拦的是全局额度，不是那个 64MB 的单连接上限
+            REQUIRE_FALSE(c.append(std::vector<char>{'x'}).ok());
+            REQUIRE(c.buffered() == 0);                       // 被拒时不留下半截数据
+            REQUIRE(budget.used() == baseline + 48 * 1024);   // 失败不入账
+        }
+    }
+
+    SECTION("读者析构后额度归还，不是一次性消耗")
+    {
+        // 上面那个作用域已经结束：a/b 析构，48KB 应当全部退回。
+        // 少了 ~FrameReader 里的 release，这条必红——而现场症状是
+        // "跑一阵之后所有新连接一上来就被断开"。
+        REQUIRE(budget.used() == baseline);
+
+        FrameReader d;
+        REQUIRE(d.append(chunk).ok());
+        REQUIRE(d.append(chunk).ok());
+        REQUIRE(d.append(chunk).ok());
+        REQUIRE(budget.used() == baseline + 48 * 1024);
+    }
+
+    SECTION("clear 立即归还额度，不等析构")
+    {
+        FrameReader e;
+        REQUIRE(e.append(chunk).ok());
+        REQUIRE(budget.used() == baseline + 16 * 1024);
+        e.clear();
+        REQUIRE(budget.used() == baseline);
+    }
+
+    REQUIRE(budget.used() == baseline);
+}
