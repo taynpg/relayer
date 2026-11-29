@@ -79,6 +79,10 @@ public:
         // 上层策略（GUI 的发送前检查已经把这件事问完了）。
         bool overwriteExisting = false;
 
+        // 发送前是否整读一遍源文件算摘要，并由接收端比对 Merkle 根。
+        // **默认关**：理由与代价见 TransferPeer::Config::verifyDigest。
+        bool verifyDigest = false;
+
         // 传输开始后的空闲上限：多久没有任何进展就判对端失联。
         //
         // 语义是"空闲"而不是"总时长"——1GB 在慢盘上可能跑很久，用总时长
@@ -129,6 +133,14 @@ public:
         std::string path;
         std::uint64_t bytesDone = 0;
         std::uint64_t bytesTotal = 0;
+
+        // 这一路**真的开始收发数据块了**（TransferPeer::started()）。
+        //
+        // 与 bytesTotal > 0 是两件事：bytesTotal 在 open() 成功那一刻就有值，
+        // 而"能收发块"要等对端应答（发送方）或 open 通过（接收方）。空闲
+        // 看门狗必须看这个字段——拿 bytesTotal 判会把"本端还在准备 / 对端
+        // 还在扫残片"当成"对端失联"，60 秒就砍掉一次正常传输（DESIGN §6）。
+        bool started = false;
 
         // 这一路是被**本端这条数据连接断开**收掉的：不是对端取消，也不是
         // 用户取消。

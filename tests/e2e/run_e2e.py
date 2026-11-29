@@ -1373,17 +1373,22 @@ def reconnect_resume(workdir: Path, bin_dir: Path) -> None:
         c.shutdown()
 
 
-@scenario("resume-forged-fragment", "预置伪造残片：整体丢弃，下一轮全量重传成功")
+@scenario("resume-forged-fragment", "预置伪造残片（--verify-digest）：整体丢弃，下一轮全量重传成功")
 def resume_forged(workdir: Path, bin_dir: Path) -> None:
-    """残片的后半段被改过——它必须被整体丢弃，并且**不能污染后续传输**。
+    """残片的后半段被改过——严格校验下它必须被整体丢弃，且**不能污染后续传输**。
 
-    这个场景要分两轮看，第一轮失败是**正确行为**，不是缺陷：
+    这条场景跑的是 `--verify-digest`（**非默认**）。默认不校验：续传点只按
+    长度算，伪造残片会被直接续上，得到一个大小正确、内容错误的文件
+    （DESIGN §6 的取舍，需要校验时用【粗校验】）。要测"能发现伪造"就得
+    显式打开严格校验。
 
-      - 协议描述里只有整文件 sha256 和一个覆盖前 64KB 的 fingerprint。
-        伪造残片的前 64KB 恰好是对的，所以 `open()` 阶段没有任何依据
-        可以拒绝它。续传点也只按残片长度算（见 scanResumePoint）。
-      - 于是接收端会从 16MB 处接着收，收满 100% 后算真实 merkle 根，
-        发现对不上 —— 此刻才可能知道这份残片是假的。
+    分两轮看，第一轮失败是**正确行为**：
+
+      - 描述里只有一个覆盖前 64KB 的 fingerprint，而伪造残片的前 64KB
+        恰好是对的，所以 `open()` 阶段没有依据拒绝它；续传点也只按残片
+        长度算（见 scanResumePoint）。
+      - 于是接收端会从 16MB 处接着收，收满 100% 后与发送端给的 merkle 根
+        比对，发现对不上 —— 此刻才可能知道这份残片是假的。
 
     真正会变成事故的是**第一轮之后**：如果把坏残片留在盘上，下一次传输
     又会在这份坏残片上面续传，于是永远失败，且症状一模一样（每次都传满
@@ -1413,7 +1418,7 @@ def resume_forged(workdir: Path, bin_dir: Path) -> None:
 
         # --- 第一轮：必须明确失败，且不得产出目标文件 ---
         recv, rid = c.start_receiver(idle_timeout=120)
-        sender = c.send(src, rid, extra=["--chunk-size", "1048576", "--idle-timeout", "120"])
+        sender = c.send(src, rid, extra=["--chunk-size", "1048576", "--idle-timeout", "120", "--verify-digest"])
 
         sender_rc = sender.wait_exit(600)
         recv_rc = recv.wait_exit(120)
@@ -1437,7 +1442,8 @@ def resume_forged(workdir: Path, bin_dir: Path) -> None:
         recv2 = c.cli("recv2", "recv", "--to-dir", str(c.dst), *c.cli_common(), "--idle-timeout", "120")
         line = recv2.wait_for(ASSIGNED_PREFIX, 20.0)
         rid2 = line.split(ASSIGNED_PREFIX, 1)[1].strip()
-        s2 = c.send(src, rid2, name="send2", extra=["--chunk-size", "1048576", "--idle-timeout", "120"])
+        s2 = c.send(src, rid2, name="send2",
+                    extra=["--chunk-size", "1048576", "--idle-timeout", "120", "--verify-digest"])
         expect_eq(s2.wait_exit(600), 0, "第二轮发送端退出码")
         expect_eq(recv2.wait_exit(120), 0, "第二轮接收端退出码")
 

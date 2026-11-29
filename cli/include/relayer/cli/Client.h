@@ -277,6 +277,11 @@ struct ClientConfig {
     // 永远失败。
     bool overwriteExisting = false;
 
+    // 发送前整读源文件算摘要、由接收端比对 Merkle 根。默认关（`--verify-digest`
+    // 打开）。关掉的理由见 TransferPeer::Config::verifyDigest：这条路在
+    // 慢源上会让"第一个字节"晚几分钟出现，而校验本身有【粗校验】可替代。
+    bool verifyDigest = false;
+
     // 自检：接收会话建立后，把这一个文件发给**自己**（PROTOCOL.md §11.3.1）。
     //
     // 空 = 关闭。非空只在 kReceive 下有意义：一个进程同时当收发两端，

@@ -221,6 +221,16 @@ void TransferPeer::startSending()
     // 这不是"请求已经发出"的信号——那要等摘要算完，见 requestSent_。
     digestStarted_ = true;
 
+    // 不校验：直接发描述帧。这是默认路径。
+    //
+    // 描述里的 sha256 留空、收尾请求里的根也留空，接收方据此跳过根比对。
+    // 少掉的这一遍本地整读不是"省事"，而是它本来就没被消费（DESIGN §6）：
+    // 慢源上 1 GiB 能白等 200 秒，而它换不到任何对端会用的信息。
+    if (!config_.verifyDigest) {
+        sendRequest(std::string(), std::string());
+        return;
+    }
+
     // 摘要必须异步算。它要**整读一遍文件**：1GB 在机械盘上是几十秒，
     // 在 strand 上同步做等于把这条连接的心跳、收帧、超时判定全部冻住
     // （见 Session.h 的"不能做阻塞操作"）。TransferSender 专门提供了
@@ -228,6 +238,7 @@ void TransferPeer::startSending()
     //
     // 代价是"发请求"这个动作被推迟到摘要算完，期间对端什么都不收到。
     // 这在语义上是对的——请求体里的 sha256 本来就得等摘要出来才能填。
+    // **这条路径现在只有显式打开 verifyDigest 才走**，别把它当成默认行为。
     const auto digestT0 = ProfClock::now();
     const auto st = sender_->computeDigest([self = shared_from_this(), digestT0](TransferSender::DigestResult digest) {
         // 回调在 WorkerPool 线程上。所有状态归 strand 管，必须投回去。
@@ -256,16 +267,24 @@ void TransferPeer::onDigestReady(TransferSender::DigestResult digest)
         return;
     }
 
-    // 存下来给收尾握手用。重算要再整读一遍文件，而文件在传输过程中完全
-    // 可能被改动——那时算出来的根和描述对不上，接收方会报 kRootMismatch，
-    // 而真正的错误（源文件被改了）谁也看不出来。
-    merkleRootHex_ = digest.merkleRootHex;
+    // 根存下来给收尾握手用（sendRequest 里统一存，这里只负责转交）。
+    sendRequest(digest.sha256Hex, digest.merkleRootHex);
+}
+
+void TransferPeer::sendRequest(std::string sha256Hex, std::string merkleRootHex)
+{
+    if (finished_) {
+        return;
+    }
+    merkleRootHex_ = std::move(merkleRootHex);
 
     TransferDesc desc;
     desc.displayName = remoteName_.empty() ? sourcePath_ : remoteName_;
     desc.totalSize = sender_->totalSize();
     desc.chunkSize = sender_->chunkSize();
-    desc.sha256Hex = digest.sha256Hex;
+    desc.sha256Hex = std::move(sha256Hex);
+    // 粗校验的锚点：大小 + 首尾各 64 KiB。两次小读，SMB 上也是毫秒级，
+    // 和"整读一遍"是两回事——它才是那个该一直开着的校验。
     desc.fingerprintHex = store_.quickFingerprint(sourcePath_);
     desc.root = desc.displayName;   // 接收方以它为准决定落点名
 
@@ -542,8 +561,11 @@ void TransferPeer::sendCompleteRequest()
     completeRequested_ = true;
     completeRequestedAt_ = std::chrono::steady_clock::now();
 
-    // 根在这里才算：前面 computeDigest 已经算过一遍，但要再读一次文件
-    // 太浪费。改为在 startSending 时存下来——见 merkleRootHex_。
+    // 根只在这里用一次，值在 sendRequest 时存好（见 merkleRootHex_）。
+    //
+    // 默认不校验时它是空串：这里照样发出去，接收端看到空根就跳过比对。
+    // **不能**因为"空根没意义"就干脆不发这一帧——收尾握手同时承担"我已经
+    // 发完了，请落盘"的语义，缺了它接收端会一直等。
     std::vector<char> body;
     if (auto st = encodeCompleteRequest(merkleRootHex_, sender_->totalSize(), body); !st.ok()) {
         finish(TransferOutcome::kFailed, st);

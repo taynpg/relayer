@@ -109,6 +109,26 @@ public:
         // 收尾握手的超时。对端算 Merkle 根可能较慢（要整读一遍文件）。
         std::chrono::milliseconds finalizeTimeout{60000};
 
+        // 发送前是否整读一遍源文件算摘要（整文件 SHA-256 + Merkle 根），
+        // 并在收尾时由接收方比对根。**默认关**。
+        //
+        // 关掉它是因为这条预读在关键路径上什么也没买到：
+        //   - `desc.sha256Hex` 接收方从来不读（整个 core 里只有写入点），
+        //     是纯上线的负担；
+        //   - Merkle 根只在收尾的 `kFileRequestComplete` 里比对，也就是
+        //     **所有块都发完之后**才用到，没必要在第一个字节之前算出来。
+        //
+        // 代价却很实在：每个文件在发出请求之前都要先本地整读一遍。机械盘上
+        // 是秒级，在 5.4 MiB/s 的 SMB 源上 1 GiB 要 200 秒——实测就是这么
+        // 被 60 秒的空闲看门狗判成"对端无响应"的（DESIGN §6）。源越慢，
+        // 这段空转越荒唐，而它对传输本身毫无贡献。
+        //
+        // 打开它仍然有意义：能发现"源文件在传输过程中被改动"和"残片被
+        // 替换成前一半对、后一半垃圾"这两种情况。**日常校验请用粗校验**
+        // （`IFileStore::quickFingerprint`：大小 + 首尾各 64 KiB），它不需要
+        // 预读整个文件，GUI 的右键菜单里也已经是现成的。
+        bool verifyDigest = false;
+
         // 接收方覆盖策略：目标已存在时先删掉再收（而不是拒绝）。
         //
         // 为什么默认关：TransferReceiver::open 拒绝覆盖是刻意的——"要不要
@@ -235,6 +255,10 @@ private:
 
     // 摘要算完（在 strand 上）。异步计算的回投点，见 startSending()。
     void onDigestReady(TransferSender::DigestResult digest);
+
+    // 真正发出描述帧。摘要路径与"不校验"路径共用，避免两份几乎一样的
+    // 组帧代码各自演化。
+    void sendRequest(std::string sha256Hex, std::string merkleRootHex);
     void handleAnswerSend(const protocol::Frame& frame);
     void handleChunkAck(const protocol::Frame& frame);
     void handleAnswerComplete(const protocol::Frame& frame);
@@ -278,11 +302,14 @@ private:
     std::string targetPath_;
     std::string toPeerId_;
 
-    // 发送方的 Merkle 根。startSending 时算一次，收尾握手时用。
+    // 发送方的 Merkle 根。仅 Config::verifyDigest 打开时才有值。
     //
     // 存在这里而不是算完就丢：收尾时重算要再整读一遍文件，而文件在传输
     // 过程中完全可能被改动——那时算出来的根和发出去的描述对不上，接收方
     // 会报 kRootMismatch，而真正的错误（源文件被改了）谁也看不出来。
+    //
+    // 默认不校验时它是空串，收尾请求里带的就是空根，接收方据此跳过比对
+    // （见 TransferReceiver::finalize）。空根是协议的合法取值，不是"忘了填"。
     std::string merkleRootHex_;
 
     // 每块的发送时刻，用于重传判定。
@@ -307,11 +334,12 @@ private:
     // 接收方：open 成功（或确认可续传）后置位。
     bool started_ = false;
 
-    // 发送方：摘要计算已经启动。
+    // 发送方：发起动作已经执行过（**不是**"摘要算完了"）。
     //
-    // 与 requestSent_ 严格区分。摘要是异步的（要整读一遍文件），期间
-    // 请求帧**还没发出去**，对端什么都收不到。用一个标记表示"已经安排
-    // 好了、别重复安排"，另一个表示"真的发出去了、可以开始等应答"。
+    // 与 requestSent_ 严格区分：默认不校验时这里只意味着"描述帧已经投递"，
+    // 打开 verifyDigest 时中间还隔着一整遍异步摘要（见 startSending）。
+    // 用一个标记表示"已经安排好、别重复安排"，另一个表示"真的发出去了、
+    // 可以开始等应答"。
     //
     // 合成一个标记的后果我们踩过：pump 里按"已发出"去算等待时长，
     // 而计时起点还没被赋值（epoch），于是摘要阶段就被判成对端超时。

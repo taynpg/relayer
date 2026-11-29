@@ -632,6 +632,29 @@ TransferReceiver::FinalizeResult TransferReceiver::finalize(std::string_view exp
         return out;
     }
 
+    // 发送方没做整文件校验（根为空）：跳过建树与比对，直接落盘。
+    //
+    // 空根是协议允许的取值（见 encodeCompleteRequest 的校验），调用方只在
+    // TransferPeer::Config::verifyDigest 打开时才给值。这里跳过的不只是
+    // "比对"：树本身也不建——建树要把所有叶子过一遍，而结果没人会比。
+    //
+    // 丢掉的是什么，写清楚（DESIGN §6）：伪造残片——"前一半对、后一半是
+    // 垃圾"的 .relaypart 会被当成续传点接着收，最后得到一个大小正确、
+    // 内容错误的文件。该场景要求对方已经能写本机接收目录，那时他直接写
+    // 目标文件就够了，所以不是新增的攻击面。日常校验请用粗校验
+    // （IFileStore::quickFingerprint：大小 + 首尾各 64 KiB），它不需要预读。
+    if (expectedRootHex.empty()) {
+        // 顺序仍然是"先校验（这里只剩形状与写错误，已在上面查过）后改名"，
+        // 与有根时一致：先改名会留下名字正确、内容可疑的文件。
+        if (auto rs = store_.atomicReplace(partPath_, targetPath_); !rs.ok()) {
+            out.status = CompleteStatus::kWriteFailed;
+            out.error = std::move(rs);
+            return out;
+        }
+        out.status = CompleteStatus::kOk;
+        return out;
+    }
+
     // 用**写盘时攒下的叶子哈希**建树，不再重读残片。
     //
     // 原先这里 openRead + 顺序读一遍 + 每块算 leafHash，在 io 线程上串行

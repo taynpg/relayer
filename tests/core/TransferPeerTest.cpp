@@ -128,6 +128,10 @@ struct Harness {
     // 帧忘了填收件人"这种回归（历史上出过两次：应答帧和 ACK 帧）。
     std::vector<FrameType> framesWithoutTo;
 
+    // 帧旁路观察点（可选）。两侧收到的业务帧在交给 peer 之前先过它一次，
+    // 用来锁"线上到底发了什么"——摘要/根这类字段只有解码帧才看得见。
+    std::function<void(const Frame&)> spy;
+
     // 用例末尾统一调用。失败时把帧类型打出来——Catch2 默认不展开枚举
     // 容器，"哪个类型漏了"恰恰是唯一有用的信息。
     void requireEveryFrameAddressed() const
@@ -198,6 +202,9 @@ template <typename Fn> void connectPair(Harness& h, Fn&& onReady)
     serverHandler->onFrame = [&h, noteRecipient](Session&, const Frame& f) {
         // 这一侧收到的是**发送方**发出的帧（request / chunk / finish）。
         noteRecipient(f);
+        if (h.spy) {
+            h.spy(f);
+        }
         if (h.receiver) {
             h.receiver->onFrame(f);
         }
@@ -216,6 +223,9 @@ template <typename Fn> void connectPair(Harness& h, Fn&& onReady)
         // 历史上漏填 to 的正是这一类——发送方的 to 在构造时就填了，
         // 接收方的 to 要靠收到请求后才学到手，最容易忘。
         noteRecipient(f);
+        if (h.spy) {
+            h.spy(f);
+        }
         if (h.sender) {
             h.sender->onFrame(f);
         }
@@ -445,7 +455,7 @@ TEST_CASE("peer resumes from a valid partial file", "[peer][integration]")
     h.requireEveryFrameAddressed();
 }
 
-TEST_CASE("peer rejects a forged partial file and refetches everything", "[peer][integration]")
+TEST_CASE("伪造残片：默认信任续传点，打开 verifyDigest 才拦得住", "[peer][integration]")
 {
     test::TempDir srcDir;
     test::TempDir dstDir;
@@ -461,32 +471,130 @@ TEST_CASE("peer rejects a forged partial file and refetches everything", "[peer]
     REQUIRE(writeAllStore(h.storeA, srcPath, content));
     REQUIRE(writeAllStore(h.storeB, dstPath + ".relaypart", forged));
 
+    auto configFor = [](bool verify) {
+        auto c = peerConfig();
+        c.verifyDigest = verify;
+        return c;
+    };
+
+    auto run = [&](bool verify) {
+        connectPair(h, [&] {
+            const auto cfg = configFor(verify);
+            h.receiver = TransferPeer::createReceiver(h.ctx, h.server, h.storeB, h.recvPool, dstPath, 4, cfg,
+                                                      [sink = h.receiverSink](const TransferResult& r) {
+                                                          ++sink->calls;
+                                                          sink->result = r;
+                                                      });
+            h.sender = TransferPeer::createSender(h.ctx, h.client, h.storeA, h.sendPool, srcPath, "forged.bin", "client-1", 4,
+                                                  cfg, [sink = h.senderSink](const TransferResult& r) {
+                                                      ++sink->calls;
+                                                      sink->result = r;
+                                                  });
+        });
+        REQUIRE(driveUntil(h, [&] { return h.senderSink->calls > 0 && h.receiverSink->calls > 0; }));
+        h.requireEveryFrameAddressed();
+    };
+
+    SECTION("默认不校验：残片被当成已传部分续上（已知取舍）")
+    {
+        // 这一节锁的不是"内容正确"，而是**它不会有结论缺失**。
+        //
+        // 没有根就没有任何东西可以拿来比对：续传点只按长度算（见
+        // scanResumePoint 的注释），所以一份伪造残片必然被当成"前 8 块
+        // 已经好了"。结果是大小正确、内容错误，而本端无从知道。
+        //
+        // 这是 2026-11-29 的明确取舍（DESIGN §6）：整文件摘要要预读一遍
+        // 源文件，慢源上 1 GiB 白等 200 秒，而它换不到对端会用的任何信息；
+        // 需要校验时用【粗校验】（quickFingerprint：大小 + 首尾各 64 KiB）,
+        // 它由上层显式发起，不挂在传输关键路径上。
+        //
+        // 因此这里**不断言内容**——断言正确会变成"测一个假象"。只要求：
+        // 有且只有一个结论，落盘文件的大小与声明一致（形状自检还生效）。
+        run(false);
+
+        REQUIRE(h.receiverSink->calls == 1);
+        REQUIRE(h.receiverSink->result.outcome == TransferOutcome::kCompleted);
+        REQUIRE(h.storeB.stat(dstPath).exists);
+        REQUIRE(h.storeB.stat(dstPath).size == static_cast<std::uint64_t>(content.size()));
+    }
+
+    SECTION("打开 verifyDigest：根不匹配，残片被丢弃、目标不落地")
+    {
+        run(true);
+
+        REQUIRE(h.receiverSink->result.outcome == TransferOutcome::kFailed);
+        // 校验不过的残片必须删掉，否则下一次传输会在它上面继续续传，
+        // 于是永远失败、每次都是同一个症状。
+        REQUIRE_FALSE(h.storeB.stat(dstPath).exists);
+        REQUIRE_FALSE(h.storeB.stat(dstPath + ".relaypart").exists);
+    }
+}
+
+TEST_CASE("默认不预读源文件：描述里没有 sha256，收尾也没有根", "[peer][integration][digest]")
+{
+    // 这条锁的是"不校验"这个决定的**线上表现**，不是内部实现：
+    // 摘要若被悄悄接回来，描述里就会出现 64 个十六进制字符，这里立刻红。
+    test::TempDir srcDir;
+    test::TempDir dstDir;
+    Harness h;
+
+    const auto content = makeContent(8 * kChunk);
+    const auto srcPath = srcDir.utf8() + "/nodigest.bin";
+    const auto dstPath = dstDir.utf8() + "/nodigest.out";
+    REQUIRE(writeAllStore(h.storeA, srcPath, content));
+
+    bool gotDesc = false;
+    bool gotComplete = false;
+    TransferDesc seen;
+    std::string seenRoot;
+
+    h.spy = [&](const Frame& f) {
+        std::string err;
+        if (f.type == FrameType::kFileRequestSend) {
+            gotDesc = decodeDesc(f.body, seen, err);
+        } else if (f.type == FrameType::kFileRequestComplete) {
+            std::uint64_t size = 0;
+            gotComplete = decodeCompleteRequest(f.body, seenRoot, size, err);
+        }
+    };
+
     connectPair(h, [&] {
-        h.receiver = TransferPeer::createReceiver(h.ctx, h.server, h.storeB, h.recvPool, dstPath, 4, peerConfig(),
+        const auto cfg = peerConfig();
+        h.receiver = TransferPeer::createReceiver(h.ctx, h.server, h.storeB, h.recvPool, dstPath, 5, cfg,
                                                   [sink = h.receiverSink](const TransferResult& r) {
                                                       ++sink->calls;
                                                       sink->result = r;
                                                   });
-        h.sender = TransferPeer::createSender(h.ctx, h.client, h.storeA, h.sendPool, srcPath, "forged.bin", "client-1", 4,
-                                              peerConfig(), [sink = h.senderSink](const TransferResult& r) {
+        h.sender = TransferPeer::createSender(h.ctx, h.client, h.storeA, h.sendPool, srcPath, "nodigest.bin", "client-1", 5, cfg,
+                                              [sink = h.senderSink](const TransferResult& r) {
                                                   ++sink->calls;
                                                   sink->result = r;
                                               });
     });
 
+    // 建好之后、事件循环还没推进：描述帧甚至还没送到对端，绝不算"已开始"。
+    REQUIRE_FALSE(h.sender->started());
+
     REQUIRE(driveUntil(h, [&] { return h.senderSink->calls > 0 && h.receiverSink->calls > 0; }));
 
-    // 结果必须正确。残片的内容是错的，如果它被当成已传部分直接续上，
-    // 最终文件是坏，而这个坏**通不过**最终校验——但更糟的情形是它通过了
-    // 某种弱校验。这里断言的就是"要么全量重传、要么报错"，不能默默产出坏文件。
-    if (h.receiverSink->result.outcome == TransferOutcome::kCompleted) {
-        REQUIRE(readAllStore(h.storeB, dstPath) == content);
-    } else {
-        // 报错也是可接受的结果：残片不可信就该要求上层显式丢弃。
-        // 但不该留下一个"看起来完成"的目标文件。
-        REQUIRE_FALSE(h.storeB.stat(dstPath).exists);
-    }
+    // 发送方在"描述发出、对端还没应答"这段时间里 started() 必须是 false：
+    // cli::Client 的空闲看门狗靠它区分"本端在准备 / 对端在扫残片"和
+    // "对端失联"。拿 bytesTotal > 0 判会让这段准备期被当成沉默，60 秒后
+    // 砍掉一次正常传输（2026-11-29 实跑撞到）。
+    REQUIRE(h.sender->started());
 
+    REQUIRE(gotDesc);
+    REQUIRE(seen.sha256Hex.empty());
+    // 粗校验的锚点必须还在：它是"需要校验时"唯一可用的东西，而且只读
+    // 首尾各 64 KiB，与"整读一遍"不是一回事。
+    REQUIRE_FALSE(seen.fingerprintHex.empty());
+
+    REQUIRE(gotComplete);
+    REQUIRE(seenRoot.empty());
+
+    // 没有摘要不等于传不动：内容必须正确（这是 TCP 的职责，不是校验的）。
+    REQUIRE(h.receiverSink->result.outcome == TransferOutcome::kCompleted);
+    REQUIRE(readAllStore(h.storeB, dstPath) == content);
     h.requireEveryFrameAddressed();
 }
 

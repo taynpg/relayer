@@ -36,6 +36,7 @@ transfer::TransferPeer::Config TransferLink::peerConfig() const
         c.chunkSize = config_.chunkSize;
     }
     c.overwriteExisting = config_.overwriteExisting;
+    c.verifyDigest = config_.verifyDigest;
     c.sender.compress = config_.compress;
     c.finalizeTimeout = config_.idleTimeout;
     c.answerTimeout = config_.answerTimeout;
@@ -319,6 +320,7 @@ TransferLink::JobInfo TransferLink::infoOf(const Job& job) const
         const auto p = job.peer->progress();
         info.bytesDone = p.bytesDone;
         info.bytesTotal = p.bytesTotal;
+        info.started = job.peer->started();
         const auto st = job.peer->stats();
         info.chunksSent = st.chunksSent;
         info.chunksReceived = st.chunksReceived;
@@ -410,6 +412,8 @@ void TransferLink::reportProgress()
             info.sending = false;
             info.bytesDone = p.bytesDone;
             info.bytesTotal = p.bytesTotal;
+            // 能报出 chunksTotal 就说明 open 已通过、块正在进来。
+            info.started = true;
             handler_.onProgress(info);
         }
     }

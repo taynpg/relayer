@@ -82,6 +82,9 @@ void printUsage()
                 "      --reconnect-attempts <n>  最多连续重试几次，0 = 不限（默认 0）\n"
                 "      --compress           发送时压缩块载荷（zlib）；压不动的块按原样发\n"
                 "                           只影响发送，接收方按帧上的标志位处理\n"
+                "      --verify-digest      发送前整读源文件算摘要，接收端比对 Merkle 根\n"
+                "                           默认关：慢源上会推迟第一个字节很久；需要内容\n"
+                "                           校验时优先用 `op --op sha256`（对端算）或 GUI 的粗校验\n"
                 "  -q, --quiet              不打印进度，只在结束时输出一行结论\n"
                 "      --stats              结束时额外输出一行统计（STATS k=v ...），供脚本判断\n"
                 "  -h, --help               显示本帮助\n"
@@ -414,6 +417,12 @@ ParseResult parseArgs(int argc, char** argv)
             // 接收目标已存在时删旧收新。默认拒绝覆盖（保护用户文件），
             // "反复发同一个文件到同一目录"的场景需要显式打开。
             r.args.config.overwriteExisting = true;
+        } else if (a == "--verify-digest") {
+            // 发送前整读一遍源文件算摘要，接收端据此比对 Merkle 根。
+            // 默认关：慢源上"第一个字节"会被这遍预读推迟很久（5 MiB/s 的
+            // SMB 源上 1 GiB = 200 秒），而它只在收尾时才被用到。
+            // 日常校验用 `op --op sha256` 或 GUI 的【粗校验】。
+            r.args.config.verifyDigest = true;
         } else {
             r.error = "未知选项: " + std::string(a);
             return r;

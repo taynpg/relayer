@@ -1126,6 +1126,7 @@ struct Client::Impl {
         dc.receiveDir = targetPath;
         dc.chunkSize = config.chunkSize;
         dc.overwriteExisting = config.overwriteExisting;
+        dc.verifyDigest = config.verifyDigest;
         dc.idleTimeout = std::chrono::duration_cast<std::chrono::milliseconds>(config.idleTimeout);
         // 与 idleTimeout 解耦：它只管"请求帧发出后等 kAnswerSend"这一段。
         // 目标不在线时中继静默丢帧，用 60 秒的 idleTimeout 意味着"发错 id
@@ -2376,8 +2377,15 @@ struct Client::Impl {
 
     void reportProgress(const TransferLink::JobInfo& job)
     {
-        if (job.bytesTotal > 0 || job.bytesDone > 0) {
-            // 传输真的开始了：从现在起"没有进展"就是故障，不再豁免。
+        // "传输真的开始了"要看 TransferPeer::started()，**不是**看
+        // bytesTotal > 0。
+        //
+        // bytesTotal 在 open() 成功那一刻就有值——那还早得很：发送方在等
+        // 对端应答（对端可能在扫几 GB 的残片算续传点），接收方在等请求帧。
+        // 上一版拿 bytesTotal 判，于是这段准备期被当成"对端沉默"，60 秒
+        // 一到就报"对端长时间无响应（peer idle）"，而真正发生的事是
+        // "本端还没开始发"。用户实跑时就撞在这上面（DESIGN §6）。
+        if (job.started) {
             transferStarted = true;
         }
 
