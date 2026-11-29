@@ -14,10 +14,12 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <functional>
 
+#include "Base/InfoDrop.h"
 #include "Base/MenuIcons.h"
 #include "ReplaceArea.h"
 #include "model/PathText.h"
@@ -115,6 +117,10 @@ void ComparisonControl::initTable()
     layout->addWidget(table_);
     layout->setContentsMargins(0, 0, 0, 0);
     ui_->widget->setLayout(layout);
+
+    // 拖进来的条目交给本控件落行（表格不自己写格子，见 ComDropTable 的注释）。
+    table_->setOnInfoDrop(
+        [this](const InfoDrop& drop, const QString& peerId, int targetCol) { appendDropped(drop, peerId, targetCol); });
 }
 
 void ComparisonControl::initSignals()
@@ -179,15 +185,21 @@ void ComparisonControl::initConfigs()
     }
 }
 
-void ComparisonControl::writeStore()
+bool ComparisonControl::writeStore()
 {
     // 结构：{ "last": 当前配置名, "configs": { 配置名: [行对象...] } }
     // 原则：只重写磁盘上已有的配置 + 当前配置。其他配置的内容不经过本控件，
     // 不能凭内存里的空壳覆盖它们。
     QJsonObject configs;
-    QFile file(storePath());
-    if (file.open(QIODevice::ReadOnly)) {
-        configs = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("configs")).toObject();
+    {
+        // 作用域必须收在这里：Windows 上 QSaveFile::commit() 是靠 rename
+        // 覆盖目标的，**目标文件还被读句柄占着时 rename 直接失败**
+        // （Access denied）。这就是"点保存没反应"的真因——提交失败只写了
+        // 一行日志，而日志在另一个标签页。
+        QFile file(storePath());
+        if (file.open(QIODevice::ReadOnly)) {
+            configs = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("configs")).toObject();
+        }
     }
 
     QJsonArray rows;
@@ -209,7 +221,7 @@ void ComparisonControl::writeStore()
     QSaveFile out(storePath());
     if (!out.open(QIODevice::WriteOnly)) {
         emit logMessage(QStringLiteral("[配置] 保存失败：无法写入 %1").arg(storePath()));
-        return;
+        return false;
     }
     QJsonObject root;
     root[QStringLiteral("last")] = currentConfig_;
@@ -217,16 +229,50 @@ void ComparisonControl::writeStore()
     out.write(QJsonDocument(root).toJson());
     if (!out.commit()) {
         emit logMessage(QStringLiteral("[配置] 保存失败：%1").arg(out.errorString()));
+        return false;
     }
+    return true;
+}
+
+void ComparisonControl::flashSaveButton(const QString& text, bool error)
+{
+    // 保存的结论必须出现在**用户正看着的那个标签页**里。日志面板在另一个
+    // 标签页，只往那儿写等于"点了没反应"（用户的原话）。
+    ui_->btnSave->setText(text);
+    ui_->btnSave->setStyleSheet(error ? QStringLiteral("color: #c0392b;") : QStringLiteral("color: #1e8449;"));
+    QTimer::singleShot(1500, this, [this]() {
+        ui_->btnSave->setText(QStringLiteral("保存"));
+        ui_->btnSave->setStyleSheet(QString());
+    });
 }
 
 void ComparisonControl::saveConfig()
 {
+    // 还没选配置时不要只丢一句"请先选择或新建一个配置"就结束——那是把用户
+    // 卡在死路上（下拉不可编辑、又没有空的配置可存）。直接问名字，建完就存。
     if (currentConfig_.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请先选择或新建一个配置"));
+        bool ok = false;
+        const QString name =
+            QInputDialog::getText(this, QStringLiteral("保存配置"), QStringLiteral("配置名："), QLineEdit::Normal, {}, &ok);
+        if (!ok || name.trimmed().isEmpty()) {
+            return;
+        }
+        currentConfig_ = name.trimmed();
+        if (ui_->cbConfig->findText(currentConfig_) < 0) {
+            ui_->cbConfig->addItem(currentConfig_);
+        }
+        ui_->cbConfig->blockSignals(true);
+        ui_->cbConfig->setCurrentText(currentConfig_);
+        ui_->cbConfig->blockSignals(false);
+    }
+
+    if (!writeStore()) {
+        flashSaveButton(QStringLiteral("保存失败"), true);
+        QMessageBox::warning(this, QStringLiteral("提示"),
+                             QStringLiteral("保存失败，写入 %1 时出错（详见日志）").arg(storePath()));
         return;
     }
-    writeStore();
+    flashSaveButton(QStringLiteral("已保存"), false);
     emit logMessage(QStringLiteral("[配置] 已保存「%1」（%2 行）").arg(currentConfig_).arg(rows_.size()));
 }
 
@@ -279,9 +325,13 @@ void ComparisonControl::deleteConfig()
 
     // 从存储中移除该配置（其余配置原样保留）。
     QJsonObject configs;
-    QFile file(storePath());
-    if (file.open(QIODevice::ReadOnly)) {
-        configs = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("configs")).toObject();
+    {
+        // 同 writeStore：读句柄必须先关，否则下面的 QSaveFile::commit()
+        // 在 Windows 上 rename 覆盖不了它。
+        QFile file(storePath());
+        if (file.open(QIODevice::ReadOnly)) {
+            configs = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("configs")).toObject();
+        }
     }
     configs.remove(currentConfig_);
 
@@ -432,6 +482,48 @@ int ComparisonControl::appendRow(const Row& row)
         return viewRow;
     }
     return -1;
+}
+
+void ComparisonControl::appendDropped(const InfoDrop& drop, const QString& peerId, int targetCol)
+{
+    const bool remote = !peerId.isEmpty();
+    int firstViewRow = -1;
+    int added = 0;
+    for (const auto& item : drop.items) {
+        const bool isDir = item.type == 0;
+        Row r;
+        r.name = item.fileName;
+        r.type = isDir ? QStringLiteral("Dir") : QStringLiteral("File");
+        r.mark = markForName(r.name, isDir);
+
+        // 目录落的是"来源目录/名字"，文件落来源目录本身（v1 语义）。
+        // 远端来源的 from 是对端绝对路径，本地来源的 from 是本机绝对路径。
+        const QString path = isDir ? QDir(drop.from).filePath(item.fileName) : drop.from;
+        if (remote) {
+            r.peer = peerId;
+            r.relDir = relayer::app::normalizeRemotePath(path);
+        } else {
+            r.localDir = path;
+        }
+
+        const int viewRow = appendRow(r);
+        ++added;
+        if (firstViewRow < 0 && viewRow >= 0) {
+            firstViewRow = viewRow;
+        }
+    }
+
+    // 滚到刚落下的那一行：表格很长时"加了但看不见"和"没加"一样。
+    if (firstViewRow >= 0) {
+        table_->selectRow(firstViewRow);
+        if (auto* cell = table_->item(firstViewRow, toInt(ComColumn::Name))) {
+            table_->scrollToItem(cell);
+        }
+    }
+    emit logMessage(QStringLiteral("[对照] 拖入 %1 行，落到「%2」%3")
+                        .arg(added)
+                        .arg(targetCol == toInt(ComColumn::RelDir) ? QStringLiteral("相对目录") : QStringLiteral("本地目录"),
+                             remote ? QStringLiteral("，对端填 %1").arg(peerId) : QString()));
 }
 
 void ComparisonControl::syncRowFromItem(QTableWidgetItem* item)

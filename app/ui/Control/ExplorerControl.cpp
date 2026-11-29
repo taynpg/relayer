@@ -529,10 +529,10 @@ void ExplorerControl::setRemotePeer(const QString& peerId, const QString& peerNa
     // 在本机敲没有意义"。那个理由只对了一半：**敲**没有意义，**贴**有
     // ——用户刚在对端机器上看到的路径，正是最常要去的地方。
     //
-    // 拖出**保留**：载荷是相对路径，落到本地面板就是"下载"（v1 的跨面板
-    // 拖拽在 v2 的对应物）。表格上的标记让对照表拒收这种载荷。
+    // 拖出**保留**：载荷是对端的绝对路径，落到本地面板就是"下载"，落到
+    // 对照表就落「相对目录」列（并填上这个对端）——见 ExpDropTable 的标记。
     table_->setDragEnabled(true);
-    table_->setRemoteSource(true);
+    table_->setRemoteOrigin(peerId_);
     ui_->cbPath->setEditable(true);
     ui_->btnEnter->setEnabled(!peerId_.isEmpty());
     ui_->btnHome->setText(QStringLiteral("根"));
@@ -561,7 +561,7 @@ void ExplorerControl::useLocalSource()
     entries_.clear();
 
     table_->setDragEnabled(true);
-    table_->setRemoteSource(false);
+    table_->setRemoteOrigin(QString());   // 本地面板：拖出的载荷不带远端标记
     ui_->cbPath->setEditable(true);
     ui_->btnEnter->setEnabled(true);
     ui_->btnHome->setText(QStringLiteral("家目录"));

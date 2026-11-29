@@ -26,6 +26,9 @@
   **不出现在在线列表**——服务端按 `~d` **后缀**判定（见坑区"命名约定"）。
 - **远端浏览面板的路径框可编辑**（2026-11-29 用户问"为什么访问按钮不能点"
   之后改的）：贴一条对端绝对路径点「访问」直接跳，下拉存最近去过的目录。
+- **连接面板只放"每次连接要用的"**：本机标识挪进「设定」（唯一写入口），
+  面板上「本机标识地址」只读显示中继分配的 id。右键菜单没有「浏览此对端
+  的目录」——**设为通信对象就自动浏览**。别把这两样加回去。
 
 ## 架构约束
 
@@ -59,13 +62,14 @@
 cmk build -t Debug     # build/，含 RELAYER_BUILD_TESTS=ON
 cmk build -t Release   # build-rel/，-WERROR + tests，提交前跑一次
 cmk                    # 无参数 = 重放上次 build（日常增量）
-cd build && ctest --output-on-failure   # 8 项，约 230 秒
+cd build && ctest --output-on-failure   # 9 项，约 390 秒
 ```
 
 - 配置 `.cmk/cmk_config` 已入库；`cmk_cache`/`cmk_temp` 别动。
 - 没有 Qt 的机器/CI 要显式 `-DRELAYER_BUILD_GUI=OFF`。
-- 基线（2026-11-29）：Debug 8/8（232 s）、Release 8/8（198 s）。`core_test`
-  约 440 用例 / 6100 断言；`e2e_quick` 27 场景（2 个 slow 被 `--quick` 跳过）。
+- 基线（2026-11-29 晚）：Debug 9/9（385 s）、Release 9/9。`core_test`
+  约 440 用例 / 6100 断言；`e2e_quick` 27 场景（2 个 slow 被 `--quick` 跳过）；
+  `gui_widgets` 是窗口级用例（离屏 QApplication，真投拖放 + 真保存 + 读回 JSON）。
 
 ## 文档即契约
 
@@ -166,6 +170,10 @@ cd build && ctest --output-on-failure   # 8 项，约 230 秒
 **杂项**
 
 - MSYS2 的 GNU tar 不认 `D:/xxx`（当远程主机名），要在目录内用相对路径。
+- **`QSaveFile::commit()` 靠 rename 覆盖目标：目标文件还有读句柄开着时，
+  Windows 上直接 `Access denied`**（`QFile f(path); ...; QSaveFile out(path);`
+  同一作用域就中招）。对照表"点保存没反应"就是这么来的——读句柄收进作用域
+  即可。失败必须弹窗，只写日志等于没报。
 - `lzma_code` 会吞掉第一次"零进展"，截断检测要多读一轮。
 - **别用 `std::random_device`** 做安全随机（某些 MinGW 是固定种子 mt19937）。
 - **注释里的算术也要验算**（`"relayer/auth/v2"` 曾写成 24 字节，实际 15）。

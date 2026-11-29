@@ -88,4 +88,23 @@ if(RELAYER_BUILD_TESTS)
     add_executable(gui_smoke tools/gui_smoke.cpp)
     target_link_libraries(gui_smoke PRIVATE relayer_app_core)
     relayer_set_warnings(gui_smoke)
+
+    # 窗口级用例：真建一个（离屏）窗口，打真实的拖放事件，验"拖进来的行
+    # 进没进模型、保存后还在不在"。只拼需要的那几个源文件，不拉整个 app。
+    add_executable(gui_widgets
+        tools/gui_widgets.cpp
+        Base/InfoDrop.cpp
+        ui/ReplaceArea.cpp
+        ui/Control/ComparisonControl.cpp
+        ui/Control/OwnTableWidget.cpp
+    )
+    target_include_directories(gui_widgets PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/ui
+    )
+    # relayer_core 只为 include 路径与 normalizeRemotePath 这类纯函数：
+    # 对照表的路径规范化就是 core 那一份，测试不该有第二套实现。
+    target_link_libraries(gui_widgets PRIVATE Qt6::Widgets relayer_core)
+    relayer_set_warnings(gui_widgets)
 endif()

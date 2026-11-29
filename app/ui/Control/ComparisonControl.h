@@ -9,6 +9,8 @@
 
 class QComboBox;
 
+struct InfoDrop;
+
 namespace Ui {
 class ComparisonControl;
 }
@@ -84,14 +86,27 @@ private:
     int appendRow(const Row& row);
     bool isMarkVisible(const QString& mark) const;
 
+    // 浏览面板拖进来的条目：逐个 appendRow。peerId 空 = 本地面板（落
+    // 「本地目录」），非空 = 该对端的远端面板（落「相对目录」并填「对端」）。
+    //
+    // 拖拽的落格**只走这一条路**：表格自己在 dropEvent 里写格子会绕过
+    // rows_，界面看得见、保存时整批丢失。
+    void appendDropped(const InfoDrop& drop, const QString& peerId, int targetCol);
+
     // ---- 配置持久化 ----
     void saveConfig();
     void loadConfig(const QString& name);
     void deleteConfig();
     void newConfig();
     void copyConfig();
-    void writeStore();
+    // 落盘。返回 false 时调用方必须让用户看见（保存失败只写日志等于没报）。
+    bool writeStore();
     [[nodiscard]] QString storePath() const;
+
+    // 保存结果的即时反馈：把按钮文字临时改成结论（1.5 秒后复原）。
+    // 保存只写一行日志，而日志在另一个标签页——用户点完看不到任何变化，
+    // 就会以为按钮坏了（v1 为此弹过模态框，太重）。
+    void flashSaveButton(const QString& text, bool error);
 
     // ---- 表格动作 ----
     void onTableContextMenu(const QPoint& pos);

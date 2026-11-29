@@ -140,6 +140,16 @@ if(Python3_Interpreter_FOUND)
                              TIMEOUT 120
                              LABELS "e2e")
     endif()
+
+    # 窗口级用例（对照表的拖放 + 配置保存）。离屏平台：CI 上没有桌面，
+    # 也不该在跑测试时弹窗。
+    if(TARGET gui_widgets)
+        add_test(NAME gui_widgets COMMAND gui_widgets)
+        set_tests_properties(gui_widgets PROPERTIES
+                             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                             TIMEOUT 120
+                             LABELS "gui")
+    endif()
 else()
     message(WARNING "未找到 Python3，跳过架构与协议文档检查")
 endif()

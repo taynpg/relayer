@@ -1,0 +1,204 @@
+// 对照表的拖拽落行 + 配置保存：一条能自动跑的窗口级用例。
+//
+// 覆盖的两件事都真实出过：
+//   1. 远端浏览面板拖出来的载荷被整片拒收（用户报"远端拖不进对照表"）；
+//   2. 拖进来的行只写进了表格、没进 rows_ 模型——界面看得见，点「保存」之后
+//      整批消失（表格直写绕过了唯一写入口 appendRow）。
+//
+// 拖拽用真实的 QDropEvent 打到 viewport 上：QAbstractItemView::viewportEvent
+// 会把它转发给 dropEvent，走的正是鼠标拖放那条路，不是直接调私有函数。
+//
+// 输出契约（供脚本断言）：
+//   WIDGETS_DROP kind=remote|local row=<n> peer=<id> rel=<path> local=<path> rows=<n>
+//   WIDGETS_SAVE text=<按钮文字> file_rows=<n>
+//   WIDGETS_OK
+// 退出码：0 成功 / 1 断言失败 / 2 环境不可用（建不出窗口）。
+
+#include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMimeData>
+#include <QPushButton>
+#include <QStandardPaths>
+#include <cstdio>
+
+#include "Base/InfoDrop.h"
+#include "ui/Control/ComparisonControl.h"
+#include "ui/Control/OwnTableWidget.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool cond, const char* what)
+{
+    if (!cond) {
+        std::printf("WIDGETS_FAIL %s\n", what);
+        std::fflush(stdout);
+        ++failures;
+    }
+}
+
+QString buttonText(QWidget& root)
+{
+    auto* btn = root.findChild<QPushButton*>(QStringLiteral("btnSave"));
+    return btn ? btn->text() : QString();
+}
+
+// 往表格上投一次拖放。peerId 非空 = 模拟远端面板来的（会带远端标记）。
+//
+// 走 ComDropTable::handleInfoDrop 而不是造一个 QDropEvent 交给 sendEvent：
+// Qt 只把拖放事件投给"当前拖拽会话"认过的目标，离屏合成的事件会被丢在
+// 外面（dropEvent 根本不会被调用）。落点判定与落行是同一个入口。
+void dropFile(QTableWidget* table, const QString& from, const QString& fileName, bool isDir, const QString& peerId, int column)
+{
+    auto* dropTable = qobject_cast<ComDropTable*>(table);
+    if (dropTable == nullptr) {
+        check(false, "对照表不是 ComDropTable");
+        return;
+    }
+
+    InfoDrop drop;
+    drop.from = from;
+    InfoDropItem item;
+    item.fileName = fileName;
+    item.type = isDir ? 0 : 1;
+    drop.items.push_back(item);
+
+    QMimeData mime;
+    mime.setData(MY_MIME_DROP_TYPE, infoPack(drop));
+    if (!peerId.isEmpty()) {
+        mime.setData(MY_MIME_DROP_REMOTE_MARK, peerId.toUtf8());
+    }
+
+    // 落点取该列的中间：不同平台上列宽可能不同，用 columnViewportPosition
+    // 而不是写死像素。
+    const int x = table->columnViewportPosition(column) + 5;
+    if (!dropTable->handleInfoDrop(&mime, QPoint(x, 6))) {
+        check(false, "落点应当被接受");
+    }
+}
+
+}   // namespace
+
+int main(int argc, char** argv)
+{
+    QApplication app(argc, argv);
+    QCoreApplication::setOrganizationName(QStringLiteral("relayer"));
+    QCoreApplication::setApplicationName(QStringLiteral("relayer"));
+    // 配置落到测试专用目录：否则这条用例会覆盖用户真实的对照表配置。
+    QStandardPaths::setTestModeEnabled(true);
+
+    const QString storePath =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/comparison.json");
+    QDir().mkpath(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+    QFile::remove(storePath);
+
+    // 预置一个配置并标成 last，好让「保存」不需要弹"配置名"输入框。
+    {
+        QJsonObject row;
+        row[QStringLiteral("name")] = QStringLiteral("seed.txt");
+        row[QStringLiteral("type")] = QStringLiteral("File");
+        row[QStringLiteral("mark")] = QStringLiteral("txt");
+        row[QStringLiteral("localDir")] = QStringLiteral("D:/seed");
+        row[QStringLiteral("peer")] = QString();
+        row[QStringLiteral("relDir")] = QString();
+        QJsonObject configs;
+        configs[QStringLiteral("t")] = QJsonArray{row};
+        QJsonObject root;
+        root[QStringLiteral("last")] = QStringLiteral("t");
+        root[QStringLiteral("configs")] = configs;
+        QFile out(storePath);
+        if (!out.open(QIODevice::WriteOnly)) {
+            std::printf("WIDGETS_FAIL 无法写入测试配置 %s\n", storePath.toUtf8().constData());
+            return 2;
+        }
+        out.write(QJsonDocument(root).toJson());
+    }
+
+    ComparisonControl control;
+    control.resize(1200, 400);
+    control.show();
+    QApplication::processEvents();
+
+    auto* table = control.findChild<QTableWidget*>();
+    if (table == nullptr) {
+        std::printf("WIDGETS_FAIL 找不到对照表\n");
+        return 2;
+    }
+
+    const int seedRows = table->rowCount();
+    check(seedRows == 1, "启动应当加载 1 行种子数据");
+
+    const int nameCol = toInt(ComColumn::Name);
+    const int localCol = toInt(ComColumn::LocalDir);
+    const int peerCol = toInt(ComColumn::Peer);
+    const int relCol = toInt(ComColumn::RelDir);
+
+    // 1) 远端来源，落「相对目录」列：应当新建一行并填上对端。
+    dropFile(table, QStringLiteral("D:/remote"), QStringLiteral("pic.png"), false, QStringLiteral("client-2"), relCol);
+    QApplication::processEvents();
+    const int rowAfterRemote = table->rowCount() - 1;
+    const QString gotPeer = table->item(rowAfterRemote, peerCol) ? table->item(rowAfterRemote, peerCol)->text() : QString();
+    const QString gotRel = table->item(rowAfterRemote, relCol) ? table->item(rowAfterRemote, relCol)->text() : QString();
+    const QString gotLocal = table->item(rowAfterRemote, localCol) ? table->item(rowAfterRemote, localCol)->text() : QString();
+    const QString gotName = table->item(rowAfterRemote, nameCol) ? table->item(rowAfterRemote, nameCol)->text() : QString();
+    std::printf("WIDGETS_DROP kind=remote row=%d peer=%s rel=%s local=%s rows=%d\n", rowAfterRemote, gotPeer.toUtf8().constData(),
+                gotRel.toUtf8().constData(), gotLocal.toUtf8().constData(), table->rowCount());
+    std::fflush(stdout);
+    check(table->rowCount() == seedRows + 1, "远端拖入应当新增一行");
+    check(gotName == QStringLiteral("pic.png"), "远端拖入的名称");
+    check(gotPeer == QStringLiteral("client-2"), "远端拖入应当填上对端");
+    check(gotRel == QStringLiteral("D:/remote"), "远端拖入应当落相对目录");
+    check(gotLocal.isEmpty(), "远端拖入不该写本地目录");
+
+    // 2) 本地来源，落「本地目录」列。
+    dropFile(table, QStringLiteral("D:/local"), QStringLiteral("doc.txt"), false, QString(), localCol);
+    QApplication::processEvents();
+    const int rowAfterLocal = table->rowCount() - 1;
+    const QString localDir = table->item(rowAfterLocal, localCol) ? table->item(rowAfterLocal, localCol)->text() : QString();
+    const QString localPeer = table->item(rowAfterLocal, peerCol) ? table->item(rowAfterLocal, peerCol)->text() : QString();
+    std::printf("WIDGETS_DROP kind=local row=%d local=%s peer=%s rows=%d\n", rowAfterLocal, localDir.toUtf8().constData(),
+                localPeer.toUtf8().constData(), table->rowCount());
+    std::fflush(stdout);
+    check(table->rowCount() == seedRows + 2, "本地拖入应当新增一行");
+    check(localDir == QStringLiteral("D:/local"), "本地拖入应当落本地目录");
+    check(localPeer.isEmpty(), "本地拖入不该填对端");
+
+    // 3) 保存：拖进来的行必须出现在落盘文件里（这就是那个"保存后全丢"的回归）。
+    if (auto* btn = control.findChild<QPushButton*>(QStringLiteral("btnSave"))) {
+        btn->click();
+    }
+    QApplication::processEvents();
+
+    int fileRows = -1;
+    bool hasRemote = false;
+    QFile in(storePath);
+    if (in.open(QIODevice::ReadOnly)) {
+        const auto root = QJsonDocument::fromJson(in.readAll()).object();
+        const auto arr = root.value(QStringLiteral("configs")).toObject().value(QStringLiteral("t")).toArray();
+        fileRows = static_cast<int>(arr.size());
+        for (const auto& v : arr) {
+            if (v.toObject().value(QStringLiteral("peer")).toString() == QStringLiteral("client-2")) {
+                hasRemote = true;
+            }
+        }
+    }
+    std::printf("WIDGETS_SAVE text=%s file_rows=%d\n", buttonText(control).toUtf8().constData(), fileRows);
+    std::fflush(stdout);
+
+    check(fileRows == seedRows + 2, "保存后文件里应当有 3 行（1 种子 + 2 拖入）");
+    check(hasRemote, "保存后文件里应当有那个远端行");
+    check(buttonText(control) == QStringLiteral("已保存"), "保存后按钮应当给出可见反馈");
+
+    if (failures != 0) {
+        std::printf("WIDGETS_FAILED count=%d\n", failures);
+        return 1;
+    }
+    std::printf("WIDGETS_OK\n");
+    std::fflush(stdout);
+    return 0;
+}

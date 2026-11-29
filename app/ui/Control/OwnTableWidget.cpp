@@ -1,10 +1,8 @@
 #include "OwnTableWidget.h"
 
 #include <QApplication>
-#include <QDir>
 #include <QDrag>
 #include <QDropEvent>
-#include <QFileInfo>
 #include <QMimeData>
 #include <QMouseEvent>
 
@@ -21,9 +19,27 @@ ComDropTable::ComDropTable(QWidget* parent) : QTableWidget(parent)
 
 bool ComDropTable::isPathColumn(int col)
 {
-    // v2 只有一个拖拽路径列：本地目录。对端与相对目录是打字填的，
-    // 从资源管理器拖不出这两个值。
-    return col == toInt(ComColumn::LocalDir);
+    // 只有两个列存"路径"：本地目录（本机视角）与相对目录（对端视角）。
+    return col == toInt(ComColumn::LocalDir) || col == toInt(ComColumn::RelDir);
+}
+
+int ComDropTable::targetColumnFor(int col, bool remote)
+{
+    if (col == toInt(ComColumn::LocalDir)) {
+        return remote ? -1 : toInt(ComColumn::LocalDir);
+    }
+    if (col == toInt(ComColumn::RelDir)) {
+        return remote ? toInt(ComColumn::RelDir) : -1;
+    }
+    // 落在名称/对端/空白等非路径列：按来源选它该去的那一列。用户把文件扔
+    // 到表上就是要加一行，此时再要求"必须精确落在某一列"只会让人以为拖拽
+    // 坏了（本地那一列曾经可以随便落，远端整片都不行）。
+    return remote ? toInt(ComColumn::RelDir) : toInt(ComColumn::LocalDir);
+}
+
+void ComDropTable::setOnInfoDrop(std::function<void(const InfoDrop&, const QString&, int)> cb)
+{
+    onInfoDrop_ = std::move(cb);
 }
 
 bool ComDropTable::isReadOnlyColumn(int col)
@@ -74,72 +90,68 @@ void ComDropTable::ensureRowComplete(int row)
     }
 }
 
+namespace {
+// 远端来源的对端 id（空 = 本地来源）。标记 MIME 的载荷就是这个 id：
+// 只有 QByteArray 一个字段，不引入第二个 MIME。
+QString remotePeerOf(const QMimeData* mime)
+{
+    if (!mime->hasFormat(MY_MIME_DROP_REMOTE_MARK)) {
+        return QString();
+    }
+    return QString::fromUtf8(mime->data(MY_MIME_DROP_REMOTE_MARK));
+}
+}   // namespace
+
 void ComDropTable::dragEnterEvent(QDragEnterEvent* event)
 {
-    if (!event->mimeData()->hasFormat(MY_MIME_DROP_TYPE) || event->mimeData()->hasFormat(MY_MIME_DROP_REMOTE_MARK)) {
-        // 远端来的载荷里 from 是"对端的绝对路径"，不是本地路径——落进本地目录列
-        // 只会写出一句谁都认不出的路径。整个拒收，比落进去再报错好。
-        event->ignore();
+    if (event->mimeData()->hasFormat(MY_MIME_DROP_TYPE)) {
+        event->acceptProposedAction();
         return;
     }
-    event->acceptProposedAction();
+    event->ignore();
 }
 
 void ComDropTable::dragMoveEvent(QDragMoveEvent* event)
 {
-    if (!event->mimeData()->hasFormat(MY_MIME_DROP_TYPE) || event->mimeData()->hasFormat(MY_MIME_DROP_REMOTE_MARK)) {
+    // 拖动过程中就按"落点列 + 来源"给结论：不接受时鼠标显示禁止符，
+    // 而不是落下去什么都不发生。dragEnter 只看到列之前的粗判断（-1 时
+    // 按来源兜底，所以这里才是真正的判定点）。
+    if (!event->mimeData()->hasFormat(MY_MIME_DROP_TYPE)) {
+        event->ignore();
+        return;
+    }
+    const QPoint pos = event->position().toPoint();
+    const QString peer = remotePeerOf(event->mimeData());
+    if (targetColumnFor(columnAt(pos.x()), !peer.isEmpty()) < 0) {
         event->ignore();
         return;
     }
     event->acceptProposedAction();
+}
+
+bool ComDropTable::handleInfoDrop(const QMimeData* mime, const QPoint& viewportPos)
+{
+    if (mime == nullptr || !mime->hasFormat(MY_MIME_DROP_TYPE)) {
+        return false;
+    }
+    const QString peer = remotePeerOf(mime);
+    const int targetCol = targetColumnFor(columnAt(viewportPos.x()), !peer.isEmpty());
+    if (targetCol < 0) {
+        return false;
+    }
+    if (onInfoDrop_) {
+        onInfoDrop_(infoUnpack<InfoDrop>(mime->data(MY_MIME_DROP_TYPE)), peer, targetCol);
+    }
+    return true;
 }
 
 void ComDropTable::dropEvent(QDropEvent* event)
 {
-    if (event->mimeData()->hasFormat(MY_MIME_DROP_REMOTE_MARK)) {
-        event->ignore();
+    if (handleInfoDrop(event->mimeData(), event->position().toPoint())) {
+        event->acceptProposedAction();
         return;
     }
-    const QByteArray payload = event->mimeData()->data(MY_MIME_DROP_TYPE);
-    const InfoDrop infoDrop = infoUnpack<InfoDrop>(payload);
-
-    const QPoint pos = event->position().toPoint();
-    const int startRow = rowAt(pos.y());
-    const int startCol = columnAt(pos.x());
-
-    // 清单 #2：落点判定不再写死 4/5。
-    if (!isPathColumn(startCol)) {
-        return;
-    }
-
-    int curRow = startRow < 0 ? rowCount() : startRow;
-    for (const auto& dropped : infoDrop.items) {
-        if (curRow >= rowCount()) {
-            insertRow(rowCount());
-        }
-        ensureRowComplete(curRow);
-
-        const bool isDir = dropped.type == 0;
-        setText(curRow, toInt(ComColumn::Name), dropped.fileName);
-        setText(curRow, toInt(ComColumn::Type), isDir ? QStringLiteral("Dir") : QStringLiteral("File"));
-        setText(curRow, toInt(ComColumn::Mark), markFor(dropped.fileName, isDir));
-
-        // 目录落的是"源目录/名字"，文件直接落拖拽来源的完整路径（v1 语义）。
-        const QString pathContent = isDir ? QDir(infoDrop.from).filePath(dropped.fileName) : infoDrop.from;
-        setText(curRow, toInt(ComColumn::LocalDir), pathContent);
-
-        ++curRow;
-    }
-    event->acceptProposedAction();
-}
-
-QString ComDropTable::markFor(const QString& filePath, bool isDir) const
-{
-    if (isDir) {
-        return QStringLiteral("Dir");
-    }
-    const QString suffix = QFileInfo(filePath).suffix();
-    return suffix.isEmpty() ? QStringLiteral("File") : suffix.toLower();
+    event->ignore();
 }
 
 // ---------------------------------------------------------------------------
@@ -162,9 +174,9 @@ void ExpDropTable::setOnInfoDropped(std::function<void(const InfoDrop&)> onDropp
     onInfoDropped_ = std::move(onDropped);
 }
 
-void ExpDropTable::setRemoteSource(bool remote)
+void ExpDropTable::setRemoteOrigin(const QString& peerId)
 {
-    remoteSource_ = remote;
+    remoteOrigin_ = peerId;
 }
 
 void ExpDropTable::mousePressEvent(QMouseEvent* event)
@@ -212,10 +224,10 @@ void ExpDropTable::mouseMoveEvent(QMouseEvent* event)
 
     auto* mimeData = new QMimeData();
     mimeData->setData(MY_MIME_DROP_TYPE, infoPack(infoDrop));
-    if (remoteSource_) {
-        // 只给对照表看的"别收"标记（见头文件）。宿主的表格类型检查不认它，
-        // 认它的只有 ComDropTable。
-        mimeData->setData(MY_MIME_DROP_REMOTE_MARK, QByteArrayLiteral("1"));
+    if (!remoteOrigin_.isEmpty()) {
+        // 载荷里带对端 id：对照表据此把行落到「相对目录」列并填上「对端」。
+        // 本地面板不带这个 MIME，两者靠"有没有"区分，不看内容。
+        mimeData->setData(MY_MIME_DROP_REMOTE_MARK, remoteOrigin_.toUtf8());
     }
 
     auto* drag = new QDrag(this);
