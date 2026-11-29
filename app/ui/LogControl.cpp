@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStringList>
 #include <QUrl>
 #include <cstdio>
 
@@ -53,6 +54,51 @@ QString levelText(QtMsgType type)
     }
     return QStringLiteral("LOG");
 }
+
+// 日志时间戳。
+//
+// **只给时分秒 + 毫秒，不给日期**：日志文件按天切分（`gui-YYYY-MM-DD.log`），
+// 每次启动还写一条带完整日期的分隔行，所以日期在同一份文件里是常量；而界面
+// 上正文区默认只有 400px 宽，塞 23 个字符的完整时间会把正文挤到看不见。
+// 要改成完整日期只改这一处格式串。
+//
+// 毫秒是必需的：这类日志用来回答"两个事件隔了多久"（心跳 20s + 10s 判失联、
+// 请求超时、重连退避），秒级精度把"差 300ms"和"同时发生"混成一回事。
+QString nowStamp()
+{
+    return QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss.zzz"));
+}
+
+// 给每一条消息加时间戳，并保证以换行结束。
+//
+// 逐行加而不是只给第一行：多行消息（"结论 + 细节"那种）的第二行同样要能
+// 排序、能 grep、能看出是同一时刻发生的。同一次调用共用一个戳——那本来就是
+// 同一个事件，各取一次当前时间反而会出现"同一行日志里两个不同毫秒"。
+//
+// 顺带补上缺失的结尾换行：有调用方（对照表的 logMessage）发的是不带 \n 的
+// 句子，靠这里兜底。没有这一步两次调用会粘成一行，而"两件事粘成一行"在
+// 加了时间戳之后会变成一眼能看出的错乱——不如在这里治掉。
+QString stampLines(const QString& msg)
+{
+    QStringList lines = msg.split(QLatin1Char('\n'));
+    if (!lines.isEmpty() && lines.constLast().isEmpty()) {
+        lines.removeLast();   // 结尾那个 \n 不再单独算一行
+    }
+    if (lines.isEmpty()) {
+        return QString();
+    }
+
+    const QString stamp = nowStamp();
+    QString out;
+    out.reserve(msg.size() + lines.size() * 14);
+    for (const QString& line : lines) {
+        out += stamp;
+        out += QLatin1Char(' ');
+        out += line;
+        out += QLatin1Char('\n');
+    }
+    return out;
+}
 }   // namespace
 
 LogControl::LogControl(QWidget* parent) : QDialog(parent), ui_(new Ui::LogControl)
@@ -88,14 +134,16 @@ void LogControl::messageHandler(QtMsgType type, const QMessageLogContext& contex
     // 模型越界警告），没有这个开关就会无限递归直到栈溢出。
     static thread_local bool inHandler = false;
 
-    // 默认输出照旧送 stderr：桌面程序平时没有控制台，但调试构建在终端里
-    // 启动时还得看得见。
-    const QString line =
+    const QString body =
         QStringLiteral("[%1] %2%3\n")
             .arg(levelText(type), msg,
                  context.file != nullptr ? QStringLiteral("  (%1:%2)").arg(QString::fromUtf8(context.file)).arg(context.line)
                                          : QString());
-    std::fputs(qPrintable(line), stderr);
+
+    // 默认输出照旧送 stderr：桌面程序平时没有控制台，但调试构建在终端里
+    // 启动时还得看得见。时间戳在这里自己加一份（体里不带），因为 appendLog
+    // 会给它自己那份再加——两条路径各加一次，但**同一条消息只会被加一次**。
+    std::fputs(qPrintable(nowStamp() + QLatin1Char(' ') + body), stderr);
 
     // warning 以下不进界面日志（见头文件）。
     //
@@ -111,7 +159,7 @@ void LogControl::messageHandler(QtMsgType type, const QMessageLogContext& contex
     if (target != nullptr) {
         // Queued：handler 可能在 io 线程或后台线程上执行，而 appendLog 动的是
         // QPlainTextEdit 与 QFile，只能在 GUI 线程碰。
-        QMetaObject::invokeMethod(target, [target, line]() { target->appendLog(line); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(target, [target, body]() { target->appendLog(body); }, Qt::QueuedConnection);
     }
     inHandler = false;
 }
@@ -165,9 +213,18 @@ void LogControl::initMenu()
 
 void LogControl::appendLog(const QString& msg)
 {
+    if (msg.isEmpty()) {
+        return;
+    }
+    // 时间戳在这一处统一加：界面与落盘用的是同一份文本，事后对照两边不会
+    // 出现"文件里有时间、界面上没有"的差异。
+    const QString text = stampLines(msg);
+    if (text.isEmpty()) {
+        return;
+    }
     ui_->pedLog->moveCursor(QTextCursor::End);
-    ui_->pedLog->insertPlainText(msg);
-    writeToFile(msg);
+    ui_->pedLog->insertPlainText(text);
+    writeToFile(text);
 }
 
 void LogControl::openLogFile(const QDate& day)
@@ -196,7 +253,7 @@ void LogControl::writeToFile(const QString& text)
         if (logFile_.isOpen()) {
             // 每次启动留一条分隔，事后能看出"这一次"从哪开始。
             logFile_.write(QStringLiteral("----- %1 启动 relayer v%2 -----\n")
-                               .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss")),
+                               .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd hh:mm:ss.zzz")),
                                     QCoreApplication::applicationVersion())
                                .toUtf8());
         }

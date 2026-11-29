@@ -200,7 +200,15 @@ void MainWindow::wireSignals()
     connect(connector_, &ConnectorControl::probeRequested, this, &MainWindow::onProbeRequested);
     connect(connector_, &ConnectorControl::disconnectRequested, this, &MainWindow::onDisconnectRequested);
     connect(connector_, &ConnectorControl::browsePeerRequested, this, &MainWindow::onBrowsePeerRequested);
+    // 粗校验 / 时间戳校验：**两端都要接**。结论与发起方向无关（两个方向比的
+    // 都是"本地面板当前目录/name vs 远端面板当前目录的同一个 name"），所以
+    // 同一个槽就够了。
+    //
+    // 早先只接了本地面板，远端面板里那两项照样显示、点了却什么都不发生——
+    // 菜单项在、执行体在、只有连线缺，是最难自查的一类缺陷（不崩、不报错、
+    // 也不留日志）。改这里的时候别只接一侧。
     connect(explorer_, &ExplorerControl::compareRequested, this, &MainWindow::onCompareRequested);
+    connect(remoteExplorer_, &ExplorerControl::compareRequested, this, &MainWindow::onCompareRequested);
     connect(explorer_, &ExplorerControl::localTransferRequested, this, [this](const QStringList& paths) {
         if (paths.isEmpty()) {
             return;
@@ -646,7 +654,9 @@ void MainWindow::onCompareRequested(const QString& name, bool wantTime)
     const QString localPath = QDir(explorer_->currentPathForCompare()).filePath(name);
     const QFileInfo local(localPath);
     if (!local.exists() || !local.isFile()) {
-        log_->appendLog(QStringLiteral("[校验] 本地没有这个文件：%1\n").arg(name));
+        // 报**完整路径**而不是文件名：这一项可能是在远端面板上点下来的，
+        // 用户眼里的"这个文件"是对端那一份，只说名字会让他以为本地也有。
+        log_->appendLog(QStringLiteral("[校验] 本地没有这个文件：%1\n").arg(localPath));
         return;
     }
 
@@ -672,8 +682,8 @@ void MainWindow::onCompareRequested(const QString& name, bool wantTime)
         log_->appendLog(QStringLiteral("[校验] 当前不能查询对端（未连接或正在传输）\n"));
         return;
     }
-    log_->appendLog(
-        QStringLiteral("[校验] %1：本地 %2 字节，正在取对端信息…\n").arg(name, QString::number(pendingCompare_.localSize)));
+    log_->appendLog(QStringLiteral("[校验] %1：本地 %2（%3 字节）↔ 对端 %4:%5，正在取对端信息…\n")
+                        .arg(name, localPath, QString::number(pendingCompare_.localSize), peer, pendingCompare_.absPath));
 }
 
 void MainWindow::onLocalCompareMetaFinished(bool ok, const QString& summary, const QList<relayer::app::RemoteMetaRow>& rows)
