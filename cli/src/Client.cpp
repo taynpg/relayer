@@ -69,8 +69,8 @@ constexpr int kNegotiateMaxAttempts = 40;
 // 150 × 200ms = 30 秒，仍然有界。
 constexpr int kNegotiateMaxAttemptsAfterReconnect = 150;
 
-// 慢请求的应答时限：目录取回与解压的应答在**对端压缩/解压完成之后**才发
-// （PROTOCOL.md §11.10.2 / §11.12）。
+// 慢请求的应答时限：目录取回、解压、整文件哈希、递归删除的应答都在**对端
+// 干完之后**才发（PROTOCOL.md §11.10.2 / §11.12）。
 //
 // 这个数必须与打包上限对得上，否则"合法的慢"会被自己的超时掐死：
 //
@@ -79,6 +79,11 @@ constexpr int kNegotiateMaxAttemptsAfterReconnect = 150;
 //   系统 `tar | xz -1` 在同样数据上是 2.5 MiB/s，可见瓶颈是 LZ 搜索而不是
 //   我们的 I/O 路径）
 //   → 最坏 256 / 1.3 ≈ 200 秒，再给慢盘留一倍余量 → 600 秒。
+//
+// 整文件哈希按文件大小线性增长，没有打包那样的上限：本机 SSD 上几百 MB/s，
+// 网络盘只有几 MB/s 到几十 MB/s，几十 GiB 的文件要跑几十分钟。所以慢活除了
+// 这个单轮时限，还要 ControlLink 的续期（对端在线就一直等），单靠调大这个
+// 常数只能把阈值往后挪，治不了根。
 //
 // 120 秒的老值只够 156 MiB：超过就把"正在打包"报成"对端可能已离线"，
 // 方向完全指错。真嫌慢该去改打包吞吐（换 zstd / 多线程 xz），而不是把
@@ -2207,8 +2212,15 @@ struct Client::Impl {
         opExtractedDir.clear();
         opFailedPaths.clear();
 
-        // 解压要给足时间（对端在解一个大包，几十秒很正常），其余用默认 10 秒。
-        const auto timeout = (req.kind == FileOpKind::kUnarchive) ? kSlowAskTimeout : std::chrono::seconds(0);
+        // 慢活 = 服务端要交给工作线程的那几类（ControlLink::Disposition::
+        // kDeferred）：解压、整文件哈希、递归删除。应答在对端干完之后才发，
+        // 用默认 10 秒会把"正在算"报成"对端离线"——纯软件 SHA-256 大致
+        // 几百 MB/s，遇到网络盘或大文件，十秒根本不够。
+        //
+        // 建目录与重命名是 O(1)，仍旧走默认时限：对端真没回应时能立刻报错。
+        const bool slow =
+            req.kind == FileOpKind::kUnarchive || req.kind == FileOpKind::kSha256 || req.kind == FileOpKind::kDelete;
+        const auto timeout = slow ? kSlowAskTimeout : std::chrono::seconds(0);
 
         std::weak_ptr<char> token = alive;
         // opKind / 结果字段是**共享成员**：两个远端操作同时在飞时会互相覆盖。
@@ -2216,14 +2228,16 @@ struct Client::Impl {
         const FileOpKind kind = req.kind;
         return control->ask(
             askType, req.peerId, std::move(body),
-            [this, token, kind, done = std::move(done)](const ControlLink::Answer& a) {
+            [this, token, kind, slow, done = std::move(done)](const ControlLink::Answer& a) {
                 if (token.expired()) {
                     return;
                 }
                 Outcome o;
                 if (!a.ok) {
                     o.ok = false;
-                    o.summary = "对端没有响应（可能已离线）";
+                    // 慢活超时不是"离线"：断线由 failAll 报成连接已关闭，
+                    // 能走到超时的只有"续满总时长上限还没算完"。
+                    o.summary = slow ? "对端在时限内没有完成（已放弃等待）" : "对端没有响应（可能已离线）";
                     o.status = a.status;
                     done(o);
                     return;
@@ -2231,7 +2245,7 @@ struct Client::Impl {
                 parseFileOpAnswer(kind, a.body, o);
                 done(o);
             },
-            timeout);
+            timeout, slow);
     }
 
     void parseFileOpAnswer(FileOpKind kind, const std::vector<char>& body, Outcome& o)
@@ -2692,7 +2706,7 @@ struct Client::Impl {
                     return;
                 }
             },
-            archive ? kSlowAskTimeout : std::chrono::seconds(0));
+            archive ? kSlowAskTimeout : std::chrono::seconds(0), archive);
         if (!asked) {
             finish(false, "取回请求没发出去", Status::Fail(ErrorCode::kCancelled, "control link not ready"));
         }
@@ -3107,7 +3121,7 @@ bool Client::pullOnSession(std::string peerId, std::string relPath, bool archive
                         return;
                     }
                 },
-                archive ? kSlowAskTimeout : std::chrono::seconds(0));
+                archive ? kSlowAskTimeout : std::chrono::seconds(0), archive);
             if (!asked) {
                 Outcome o;
                 o.ok = false;

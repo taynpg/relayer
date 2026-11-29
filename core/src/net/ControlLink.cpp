@@ -184,7 +184,8 @@ void ControlLink::onSessionClosed(Status why)
     }
 }
 
-bool ControlLink::ask(FrameType askType, std::string to, std::vector<char> body, AnswerFn done, std::chrono::seconds timeout)
+bool ControlLink::ask(FrameType askType, std::string to, std::vector<char> body, AnswerFn done, std::chrono::seconds timeout,
+                      bool renewWhileAlive)
 {
     if (!ready_ || closing_ || session_ == nullptr) {
         return false;
@@ -209,7 +210,25 @@ bool ControlLink::ask(FrameType askType, std::string to, std::vector<char> body,
     }
 
     auto p = std::make_shared<Pending>(ctx_, *expected, std::move(done));
-    p->timer.expires_after(timeout.count() > 0 ? timeout : config_.askTimeout);
+    p->period = timeout.count() > 0 ? timeout : config_.askTimeout;
+    p->renew = renewWhileAlive;
+    p->renewDeadline = std::chrono::steady_clock::now() + config_.slowAskTotal;
+
+    // 先入表再挂计时：armAskTimer 从表里取 Pending，调不到就等于这个请求
+    // 永远不超时。
+    pending_.emplace(id, std::move(p));
+    armAskTimer(id);
+    return true;
+}
+
+void ControlLink::armAskTimer(std::uint64_t id)
+{
+    const auto it = pending_.find(id);
+    if (it == pending_.end()) {
+        return;
+    }
+    auto p = it->second;
+    p->timer.expires_after(p->period);
 
     std::weak_ptr<ControlLink> weak = weak_from_this();
     p->timer.async_wait([weak, id](const std::error_code& ec) {
@@ -217,12 +236,31 @@ bool ControlLink::ask(FrameType askType, std::string to, std::vector<char> body,
             return;   // 被 cancel（应答已到 / 连接关闭）
         }
         if (auto link = weak.lock()) {
-            link->deliver(id, false, Status::Fail(ErrorCode::kTimeout, "控制请求应答超时"), {});
+            link->onAskTimer(id);
         }
     });
+}
 
-    pending_.emplace(id, std::move(p));
-    return true;
+void ControlLink::onAskTimer(std::uint64_t id)
+{
+    const auto it = pending_.find(id);
+    if (it == pending_.end()) {
+        return;   // 应答和超时同时到：应答先被处理过了
+    }
+    auto p = it->second;
+
+    // 慢请求续期。判据只是"连接还活着"：Session 的 kAskHeart 是端到端的，
+    // 对端进程要是没了，心跳先失败、会话关闭、挂起请求走 failAll，根本轮不到
+    // 这里判超时。所以能走到这一行就意味着"对端在线，只是这个请求还没干完"。
+    //
+    // 总上限比的是"现在越没越线"，不是"下一轮能不能整轮跑完"：后者在期限
+    // 恰好是 period 整数倍时要求零延迟才成立，实测差几毫秒就整轮不续。
+    if (p->renew && ready_ && std::chrono::steady_clock::now() < p->renewDeadline) {
+        armAskTimer(id);
+        return;
+    }
+
+    deliver(id, false, Status::Fail(ErrorCode::kTimeout, "控制请求应答超时"), {});
 }
 
 Status ControlLink::post(Frame frame)

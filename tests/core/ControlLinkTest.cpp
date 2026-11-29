@@ -214,6 +214,100 @@ TEST_CASE("对端不回应答时按超时收尾", "[controllink][integration]")
     REQUIRE(stub->received.size() == 1);
 }
 
+TEST_CASE("慢请求到期时连接还活着就续期，不按单轮时限失败", "[controllink][integration][slow]")
+{
+    // 整文件哈希、解压、递归删除的应答在对端干完之后才发，时长由数据量
+    // 决定——固定时限只能把"误判成对端离线"的阈值往后挪。这里把单轮时限
+    // 压到 1 秒（远小于真实哈希），验证到期后会续，而不是回一个超时。
+    asio::io_context ctx;
+    asio::ip::tcp::acceptor acc(ctx);
+    const auto port = listen(acc);
+
+    auto stub = std::make_shared<ServerStub>();
+    acc.async_accept([&](const asio::error_code& ec, asio::ip::tcp::socket sock) {
+        if (ec) {
+            return;
+        }
+        stub->session = session::Session::accept(ctx, std::move(sock), serverConfig(), stubHandler(stub));
+    });
+
+    auto link = ControlLink::connect(ctx, linkConfig(port), {});
+    REQUIRE(pumpUntil(
+        ctx, [&] { return link->ready() && stub->session && stub->session->authenticated(); }, std::chrono::seconds(5)));
+
+    bool done = false;
+    bool ok = true;
+    REQUIRE(link->ask(
+        FrameType::kAskSha256, "client-1", {},
+        [&](const ControlLink::Answer& a) {
+            done = true;
+            ok = a.ok;
+        },
+        std::chrono::seconds(1), true));
+
+    // 跨过单轮时限：没续期的话这里已经超时收场了。
+    pump(ctx, std::chrono::milliseconds(1600));
+    REQUIRE_FALSE(done);
+    REQUIRE(link->inFlight() == 1);
+
+    // 迟到的应答仍然要能用：续期不能把请求变成"只等不读"。
+    REQUIRE(stub->received.size() == 1);
+    stub->answer(stub->received.at(0), std::vector<char>{'h', 'i'});
+    REQUIRE(pumpUntil(ctx, [&] { return done; }, std::chrono::seconds(3)));
+    REQUIRE(ok);
+    REQUIRE(link->inFlight() == 0);
+}
+
+TEST_CASE("慢请求续期有总时长上限，不会永久等待", "[controllink][integration][slow]")
+{
+    // 续期必须封顶：对端进程活着、心跳正常，但这个请求永远不回（比如对端
+    // 的实现有 bug）时，请求不能挂到天荒地老。
+    asio::io_context ctx;
+    asio::ip::tcp::acceptor acc(ctx);
+    const auto port = listen(acc);
+
+    auto stub = std::make_shared<ServerStub>();
+    acc.async_accept([&](const asio::error_code& ec, asio::ip::tcp::socket sock) {
+        if (ec) {
+            return;
+        }
+        stub->session = session::Session::accept(ctx, std::move(sock), serverConfig(), stubHandler(stub));
+    });
+
+    auto cfg = linkConfig(port);
+    cfg.slowAskTotal = std::chrono::seconds(2);
+    auto link = ControlLink::connect(ctx, cfg, {});
+    REQUIRE(pumpUntil(
+        ctx, [&] { return link->ready() && stub->session && stub->session->authenticated(); }, std::chrono::seconds(5)));
+
+    bool done = false;
+    bool ok = true;
+    relayer::ErrorCode code = relayer::ErrorCode::kUnknown;
+    REQUIRE(link->ask(
+        FrameType::kAskSha256, "client-1", {},
+        [&](const ControlLink::Answer& a) {
+            done = true;
+            ok = a.ok;
+            code = a.status.code;
+        },
+        std::chrono::seconds(1), true));
+
+    // 先跨过第一轮 1 秒：必须还在飞。少了这一条，这个用例证明不了"续期
+    // 有上限"——1 秒就到期的普通超时也能让它通过。
+    const auto t0 = std::chrono::steady_clock::now();
+    pump(ctx, std::chrono::milliseconds(1200));
+    CAPTURE(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(), done,
+            link->inFlight());
+    REQUIRE_FALSE(done);
+    REQUIRE(link->inFlight() == 1);
+
+    // 1 + 1 = 2 秒是上限，第三轮不再续。
+    REQUIRE(pumpUntil(ctx, [&] { return done; }, std::chrono::seconds(6)));
+    REQUIRE_FALSE(ok);
+    REQUIRE(code == relayer::ErrorCode::kTimeout);
+    REQUIRE(link->inFlight() == 0);
+}
+
 TEST_CASE("应答类型与请求不匹配时立即失败", "[controllink][integration]")
 {
     // 请求号对上、类型不对：说明对端回错了。让它挂到超时是最糟的处理——

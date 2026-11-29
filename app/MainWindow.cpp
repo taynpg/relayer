@@ -802,6 +802,17 @@ void MainWindow::onRemoteOpRequested(const QString& kind, const QString& peerId,
 
     if (!started) {
         log_->appendLog(QStringLiteral("[远端] 当前不能执行「%1」：未连接、正在传输，或已有别的远端请求在飞\n").arg(kind));
+        return;
+    }
+
+    // 慢活（整文件哈希 / 解压 / 递归删除）在对端干完之前不会有任何回调，
+    // 界面上就是"点了没反应"。先写一条，用户才知道请求真的发出去了。
+    if (kind == QLatin1String("sha256")) {
+        log_->appendLog(QStringLiteral("[远端] 正在计算 SHA-256：%1（对端算完才回结果，大文件要等一会儿）\n").arg(absPath));
+    } else if (kind == QLatin1String("unpack")) {
+        log_->appendLog(QStringLiteral("[远端] 正在解压：%1（对端解完才回结果）\n").arg(absPath));
+    } else if (kind == QLatin1String("delete")) {
+        log_->appendLog(QStringLiteral("[远端] 正在删除 %1 项…\n").arg(static_cast<int>(paths.size())));
     }
 }
 

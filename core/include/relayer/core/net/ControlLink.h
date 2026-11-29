@@ -60,6 +60,13 @@ public:
         // 投给不在线对端的帧。
         std::chrono::seconds askTimeout{10};
 
+        // 慢请求（见 ask() 的 renewWhileAlive）的总时长上限。
+        //
+        // 慢请求到期时只要连接还活着就续一轮，靠这个封顶防止"对端活着但
+        // 永远不回"把请求挂成永久等待。一小时足够覆盖任何还算合理的
+        // O(文件大小) 操作：整文件哈希在慢速网络盘上是分钟级，而不是秒级。
+        std::chrono::seconds slowAskTotal{std::chrono::hours(1)};
+
         // 同时在飞的请求上限。超了 ask() 直接返回 false，由调用方决定
         // 是排队还是提示。
         //
@@ -180,11 +187,19 @@ public:
     // 类型不符，四条路径都归一到 done。
     // timeout 为 0 表示用 Config::askTimeout。
     //
-    // 需要单独指定的是**慢请求**：目录取回（§11.10）与解压（§11.12）的应答
-    // 在对端压缩/解压完成之后才发，几十秒是正常值。用统一的 10 秒会让正常
-    // 的目录取回被误判成"对端离线"。
+    // 需要单独指定时限的是**慢请求**：应答在对端把 O(文件大小) 的活干完之后
+    // 才发。属于这一类的有目录取回/打包（§11.10）、解压、整文件哈希、
+    // 递归删除（§11.12）。用统一的 10 秒会把"正在算"报成"对端离线"。
+    //
+    // renewWhileAlive：慢请求到期时，只要控制连接还活着（端到端心跳在跑，
+    // 说明对端进程还在、只是这个请求还没干完）就再等一轮，总时长封顶
+    // Config::slowAskTotal。这两者缺一不可——只给长时限会在"对端进程正常
+    // 但请求丢了"时挂十分钟，只续期不给上限会永久等待。
+    //
+    // 真正离线不靠它收尾：心跳超时会让 Session 结束，挂起请求走 failAll
+    // 立刻以连接断开收场。
     [[nodiscard]] bool ask(protocol::FrameType askType, std::string to, std::vector<char> body, AnswerFn done,
-                           std::chrono::seconds timeout = std::chrono::seconds(0));
+                           std::chrono::seconds timeout = std::chrono::seconds(0), bool renewWhileAlive = false);
 
     // 发一条不需要应答的帧（通知）。失败只表达"没写进发送队列"。
     [[nodiscard]] Status post(protocol::Frame frame);
@@ -220,6 +235,12 @@ private:
         // 每个请求一个计时器：在飞请求很少（GUI 个位数），换来的是
         // 互不干扰的独立超时，比一条共享的扫描链简单得多。
         asio::steady_timer timer;
+
+        // 这一轮等多久（timeout 为 0 时取 Config::askTimeout）。
+        std::chrono::milliseconds period{0};
+        // 慢请求续期：到期时连接还活着就再来一轮，直到 renewDeadline。
+        bool renew = false;
+        std::chrono::steady_clock::time_point renewDeadline{};
     };
 
     void onSessionReady(std::string assignedId);
@@ -227,6 +248,10 @@ private:
     void onSessionClosed(Status why);
     void deliver(std::uint64_t id, bool ok, Status status, std::vector<char> body);
     void failAll(const Status& why);
+
+    // 给一个挂起的请求挂上这一轮计时。续期时重新调用同一个入口。
+    void armAskTimer(std::uint64_t id);
+    void onAskTimer(std::uint64_t id);
 
     // 把一帧应答发出去（kAnswered 的同步路径与 Reply 的延后路径共用）。
     // index/to 在这里统一填：回显请求号是配对的唯一依据。
