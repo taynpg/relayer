@@ -450,19 +450,27 @@ void RelayTaskControl::onSessionEnded(bool ok, const QString& summary, const QSt
     }
     Q_UNUSED(ok);
 
-    // 结束的是**常驻接收会话**。并发发送各自有连接，理论上不受它影响，
-    // 但中继整体挂了的话它们也会各自失败。所以这里只把排队的项标跳过，
-    // 在跑的那几路等它们自己的结论——强行改它们的状态会让结论对不上。
+    // 会话结束了：**排队的和在跑的都要当场收尾**。
+    //
+    // 上一版只把排队中的标"已跳过"，在跑的那几路"等它们自己的结论"。
+    // 那个结论永远不会来：cli::Client 在会话级收尾里是 `sends.clear()`
+    // （见 Client::finish：会话级结论只发一次，子操作不再单独回调）。
+    // 于是那几行永久停在"传输中"，进度停在 0.0%——用户看到的就是一个
+    // 永远不动的进度条，而日志里其实早就写了失败原因（2026-11-29 实跑）。
+    //
+    // 标"失败"而不是"跳过"：它们确实开始过，跳过会让人以为没发过。失败的
+    // 行可以用「重传失败项」重来，残片还在，续传点会接上。
     for (int i = 0; i < rows_.size(); ++i) {
         if (rows_[i].status == kWait) {
             setStatus(i, kSkipped);
+        } else if (active_.contains(i)) {
+            setStatus(i, kFailed);
         }
     }
-    emit logMessage(QStringLiteral("[任务] 常驻会话已结束（%1%2），在跑的项各自报结果\n")
+
+    emit logMessage(QStringLiteral("[任务] 会话已结束（%1%2），未完成的项标为失败\n")
                         .arg(summary, detail.isEmpty() ? QString() : QStringLiteral("：") + detail));
-    if (active_.isEmpty()) {
-        finishBatch(false);
-    }
+    finishBatch(false);
 }
 
 void RelayTaskControl::onSendTaskProgress(qint64 taskId, quint64 bytesDone, quint64 bytesTotal, double bytesPerSecond)
