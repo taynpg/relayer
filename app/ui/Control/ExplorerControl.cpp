@@ -254,7 +254,7 @@ void ExplorerControl::enterPath(const QString& path)
         // 先显示"要去的地方"，回来再以 currentPath_ 为准（失败时停在原地）。
         // 用 showPath 而不是 setCurrentText：后者在不可编辑的 QComboBox 上
         // 对不存在的项是静默空操作，界面会看起来毫无反应。
-        showPath(abs.isEmpty() ? QStringLiteral("%1:/").arg(peerId_) : QStringLiteral("%1:%2").arg(peerId_, abs));
+        showPath(abs.isEmpty() ? QStringLiteral("/") : abs);
         table_->setRowCount(0);
         const QString what = abs.isEmpty() ? QStringLiteral("<根：盘符与家目录>") : abs;
         setStatus(QStringLiteral("正在读取 %1 …（对端离线时约 10 秒后超时）").arg(what));
@@ -500,8 +500,17 @@ QString ExplorerControl::displayPath() const
     if (peerId_.isEmpty()) {
         return QStringLiteral("<未选择对端>");
     }
-    // 根列表（currentPath_ 为空）显示成 peer:/，具体盘符在表格里。
-    return currentPath_.isEmpty() ? QStringLiteral("%1:/").arg(peerId_) : QStringLiteral("%1:%2").arg(peerId_, currentPath_);
+    // 根列表（currentPath_ 为空）用 `/` 表示"最上一层"，具体盘符在表格里。
+    // 不写 `peer:/`：对端 id 在面板标题上，这里再写一遍只是冗余。
+    return currentPath_.isEmpty() ? QStringLiteral("/") : currentPath_;
+}
+
+QString ExplorerControl::qualifiedPath() const
+{
+    if (source_ == Source::Local || peerId_.isEmpty()) {
+        return displayPath();
+    }
+    return QStringLiteral("%1:%2").arg(peerId_, displayPath());
 }
 
 void ExplorerControl::setRemotePeer(const QString& peerId, const QString& peerName, const QString& relPath)
@@ -545,7 +554,7 @@ void ExplorerControl::setRemotePeer(const QString& peerId, const QString& peerNa
         // 远端面板常驻显示（v1 是本地/远端各占一半），未选对端时也要有
         // 明确状态，否则看起来像坏了。
         showPath(QStringLiteral("<未选择对端>"));
-        setStatus(QStringLiteral("未选择对端——在上方对端表右键「浏览此对端的目录」。"));
+        setStatus(QStringLiteral("未选择对端——在上方对端表右键「设为通信对象」（会顺带浏览它的目录）。"));
         return;
     }
     // 不在这里再调 navigateTo：一次切换只发一个列举请求（见头文件）。
@@ -610,7 +619,7 @@ void ExplorerControl::applyRemoteEntries(bool ok, bool rootListing, const QStrin
         }
     }
     setStatus(QStringLiteral("%1 项（%2 个目录，%3 个文件）").arg(entries_.size()).arg(dirs).arg(entries_.size() - dirs));
-    emit notice(QStringLiteral("[浏览] %1 共 %2 项").arg(displayPath()).arg(entries_.size()));
+    emit notice(QStringLiteral("[浏览] %1 共 %2 项").arg(qualifiedPath()).arg(entries_.size()));
 }
 
 void ExplorerControl::onHeaderClicked(int index)
@@ -826,7 +835,7 @@ void ExplorerControl::showMetaInfo(int row)
     FileMetaInfo dlg(this);
     // 目录没有"大小"（-1 = 不适用，显示为 "-"，避免被读成 0 字节的空目录）；
     // 远端条目由 applyRemoteEntries 带回 mtime，本地由 listDir 带回。
-    dlg.setMeta(displayPath(), name, isDir, (isDir || entry == nullptr) ? -1 : entry->size,
+    dlg.setMeta(qualifiedPath(), name, isDir, (isDir || entry == nullptr) ? -1 : entry->size,
                 entry != nullptr ? entry->modifiedMs : -1, source_ == Source::Remote);
     dlg.exec();
 }

@@ -73,6 +73,12 @@ public:
         return onlineIds_.contains(id);
     }
 
+    // 在线列表里该 id 的地址（`主机:端口`）。不在列表里返回空。
+    //
+    // 给"远端面板标题"用：标题要显示"看的是哪台机器"，id 之外还得有地址
+    // ——同名 id 在不同地址上是两台机器（中继本身不校验这个，见 §3.2）。
+    [[nodiscard]] QString peerAddress(const QString& id) const;
+
 signals:
     // 右键"发送文件到此对端"。MainWindow 负责弹文件选择框并调 CoreService。
     void sendToPeerRequested(const QString& peerId, const QString& peerName);

@@ -302,6 +302,22 @@ void ConnectorControl::onPeerListReceived(const QList<PeerRow>& rows)
     }
 }
 
+QString ConnectorControl::peerAddress(const QString& id) const
+{
+    if (id.isEmpty()) {
+        return QString();
+    }
+    const QTableWidget* table = ui_->tableClients;
+    for (int r = 0; r < table->rowCount(); ++r) {
+        const QTableWidgetItem* idItem = table->item(r, kColId);
+        if (idItem != nullptr && idItem->text() == id) {
+            const QTableWidgetItem* addrItem = table->item(r, kColAddress);
+            return addrItem != nullptr ? addrItem->text() : QString();
+        }
+    }
+    return QString();   // 不在最近一次列表里（对端刚下线、或还没刷新过）
+}
+
 void ConnectorControl::setCurrentPeer(const QString& id, const QString& address)
 {
     currentPeerId_ = id;

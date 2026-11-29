@@ -1121,10 +1121,20 @@ void MainWindow::switchRemotePeer(const QString& peerId, const QString& peerName
     // 不做独立窗口——那样会把表格/导航/筛选复制一遍，且两个窗口之间
     // 没有共享状态可用（跨面板拖拽正是靠这个）。
     remoteExplorer_->setRemotePeer(peerId, peerName, relPath);
-    // 标题带对端名：切换成功与否一眼可见（面板内容可能因对方未开共享而为空，
-    // 只靠表格判断不了"到底切没切"）。
+    // 标题是这块面板唯一的"我在看哪台机器"：id 是稳定身份（§3.2），地址是
+    // 实际那条连接。两个都要——只看 id，换了一台机器却同名时无从分辨；只看
+    // 地址，用户又对不上对端表里的名字。所以路径框里不再重复 id（见
+    // ExplorerControl::displayPath）。
     if (remoteBox_) {
-        remoteBox_->setTitle(QStringLiteral("远端 —— %1").arg(peerName.isEmpty() ? peerId : peerName));
+        QString addr = connector_->peerAddress(peerId);
+        if (addr.isEmpty() && peerName != peerId) {
+            addr = peerName;   // 列表还没刷新到时的兜底：入口给的若就是地址
+        }
+        // 地址用「（…）」括起来，与连接面板的「通信对象」一栏同一种写法
+        // （`id（地址）`）：分隔符用「·」在两个中文字之间太细，缩小后连同
+        // 后面的数字一起糊成一团。
+        remoteBox_->setTitle(addr.isEmpty() ? QStringLiteral("远端 —— %1").arg(peerId)
+                                            : QStringLiteral("远端 —— %1（%2）").arg(peerId, addr));
     }
     log_->appendLog(QStringLiteral("[浏览] 远端面板切到 %1%2\n")
                         .arg(peerId, relPath.isEmpty() ? QStringLiteral(" 的共享目录") : QStringLiteral(" 的 ").append(relPath)));

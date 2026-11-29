@@ -94,8 +94,12 @@ if(RELAYER_BUILD_TESTS)
     add_executable(gui_widgets
         tools/gui_widgets.cpp
         Base/InfoDrop.cpp
+        model/ProgressTracker.cpp
+        ui/FileMetaInfo.cpp
         ui/ReplaceArea.cpp
+        ui/Control/CheckableComboBox.cpp
         ui/Control/ComparisonControl.cpp
+        ui/Control/ExplorerControl.cpp
         ui/Control/OwnTableWidget.cpp
     )
     target_include_directories(gui_widgets PRIVATE
@@ -105,6 +109,8 @@ if(RELAYER_BUILD_TESTS)
     )
     # relayer_core 只为 include 路径与 normalizeRemotePath 这类纯函数：
     # 对照表的路径规范化就是 core 那一份，测试不该有第二套实现。
-    target_link_libraries(gui_widgets PRIVATE Qt6::Widgets relayer_core)
+    # relayer_app_core 是 relayer_client 的传递者：ExplorerControl 用到
+    # RemoteRow / RelayTaskItems 这些 bridge 类型（只做编译期依赖）。
+    target_link_libraries(gui_widgets PRIVATE Qt6::Widgets relayer_app_core relayer_core)
     relayer_set_warnings(gui_widgets)
 endif()

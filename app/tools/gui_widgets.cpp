@@ -1,9 +1,11 @@
 // 对照表的拖拽落行 + 配置保存：一条能自动跑的窗口级用例。
 //
-// 覆盖的两件事都真实出过：
+// 覆盖的三件事都真实出过：
 //   1. 远端浏览面板拖出来的载荷被整片拒收（用户报"远端拖不进对照表"）；
 //   2. 拖进来的行只写进了表格、没进 rows_ 模型——界面看得见，点「保存」之后
-//      整批消失（表格直写绕过了唯一写入口 appendRow）。
+//      整批消失（表格直写绕过了唯一写入口 appendRow）；
+//   3. 远端浏览面板的路径框把对端 id 和路径挤在一起（`Java:/`），换对端之后
+//      两处是两份可能矛盾的事实。
 //
 // 拖拽用真实的 QDropEvent 打到 viewport 上：QAbstractItemView::viewportEvent
 // 会把它转发给 dropEvent，走的正是鼠标拖放那条路，不是直接调私有函数。
@@ -11,10 +13,12 @@
 // 输出契约（供脚本断言）：
 //   WIDGETS_DROP kind=remote|local row=<n> peer=<id> rel=<path> local=<path> rows=<n>
 //   WIDGETS_SAVE text=<按钮文字> file_rows=<n>
+//   WIDGETS_PATH root=<路径框文字> / dir=<路径框文字>
 //   WIDGETS_OK
 // 退出码：0 成功 / 1 断言失败 / 2 环境不可用（建不出窗口）。
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -27,6 +31,7 @@
 
 #include "Base/InfoDrop.h"
 #include "ui/Control/ComparisonControl.h"
+#include "ui/Control/ExplorerControl.h"
 #include "ui/Control/OwnTableWidget.h"
 
 namespace {
@@ -193,6 +198,31 @@ int main(int argc, char** argv)
     check(fileRows == seedRows + 2, "保存后文件里应当有 3 行（1 种子 + 2 拖入）");
     check(hasRemote, "保存后文件里应当有那个远端行");
     check(buttonText(control) == QStringLiteral("已保存"), "保存后按钮应当给出可见反馈");
+
+    // 4) 远端浏览面板：路径框只说路径，对端 id 归面板标题。
+    //
+    // 早先路径框写成 `peer:/`，对端 id 在标题和路径框里各说一遍；换对端之后
+    // 两处就有两份可能互相矛盾的事实，而且粘贴一条路径还得先手删前缀。
+    {
+        ExplorerControl explorer;
+        explorer.setRemotePeer(QStringLiteral("Java"), QStringLiteral("127.0.0.1:59690"));
+        QApplication::processEvents();
+        auto* cb = explorer.findChild<QComboBox*>(QStringLiteral("cbPath"));
+        if (cb == nullptr) {
+            std::printf("WIDGETS_FAIL 找不到远端路径框\n");
+            return 2;
+        }
+        std::printf("WIDGETS_PATH root=%s\n", cb->currentText().toUtf8().constData());
+        std::fflush(stdout);
+        check(cb->currentText() == QStringLiteral("/"), "远端根目录的路径框不应带对端 id");
+
+        // 切到某一层之后同样只有路径。
+        explorer.navigateTo(QStringLiteral("D:/视频"));
+        QApplication::processEvents();
+        std::printf("WIDGETS_PATH dir=%s\n", cb->currentText().toUtf8().constData());
+        std::fflush(stdout);
+        check(cb->currentText() == QStringLiteral("D:/视频"), "远端路径框只应放路径本身");
+    }
 
     if (failures != 0) {
         std::printf("WIDGETS_FAILED count=%d\n", failures);
