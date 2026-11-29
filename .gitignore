@@ -59,3 +59,4 @@ __pycache__/
 # ---> cmk
 cmk_cache
 cmk_temp
+.clice/

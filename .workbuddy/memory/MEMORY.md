@@ -36,6 +36,16 @@
 - `core/` 只能 include `IFileStore.h`，不能 include 具体实现；可以 include `common/`。
 - 跨模块边界**不用异常**，全部 `Status` + `ErrorCode`（定义在 `common/Status.h`，
   命名空间是 `relayer` 不是 `relayer::common`）。
+- **io 线程上不许做 O(大小) 的活**（DESIGN §3.9）。打包/解压/整文件哈希/递归删树
+  走 `Client::Impl::runHeavy`（本地线程池，2~8 线程 + 有界队列），应答用
+  `ControlLink::Disposition::kDeferred` + `ControlLink::Reply::send()` 延后发。
+  这不只是洁癖：80 MiB 目录打包实测 40 秒，跑在 io 线程上会饿死心跳，中继
+  20s+10s 判失联断开，而请求方等到 600s 超时才报"对端可能已离线"。
+- **帧缓冲两道闸**（DESIGN §3.10）：单连接 `kMaxBufferedBytes`=64 MiB，
+  进程级 `BufferBudget`=256 MiB。只有前者等于没有全局上限（中继 N 条连接 × 64 MiB）。
+  记账的三个归还点（append / consume 压缩 / clear+析构）少一个就"只涨不落"。
+- **`cli/src/RemoteFs`** 是对端请求里"纯文件系统"那一半（打包/摘要/删树/路径还原），
+  `serve*` 留在 `Client::Impl`——它们要读连接状态，搬走只会多一层回调接口。
 
 ## 工程约定
 
@@ -131,12 +141,25 @@ git 历史里，别再重建。
 
 ## 定位
 
-**v2 仓库是 `D:/Code/relayer`**。`D:/Code/relayFile` 是 v1 的老仓库，
-它的 `v2-main` 分支名有误导性，内容其实是 v1 历史。开工前先确认在这两个
-目录中的哪一个，搞错会误判"v2 代码丢了"。
+**v2 仓库是 `D:/Git/relayer`**（旧笔记写过 `D:/Code/relayer`，那个目录已不存在）。
+`D:/Code/relayFile` 是 v1 的老仓库，它的 `v2-main` 分支名有误导性，内容其实是
+v1 历史。开工前先确认在这两个目录中的哪一个，搞错会误判"v2 代码丢了"。
 
 ## 容易踩的坑
 
+- **`set_source_files_properties(... COMPILE_OPTIONS ...)` 不生效**：要在 Debug 下
+  给某个慢库（`relayer_common`）加 `-O2`，只能 `target_compile_options(... PRIVATE
+  "$<$<CONFIG:Debug>:-O2>")`，而且改完必须 `cmk config` 重新生成——否则
+  `compile_commands.json` 里根本没有那个 `-O2`，你会以为生效了。
+- **有析构函数的类要顺手禁掉拷贝/移动**：`FrameReader` 记着进程级预算的账，
+  复制=双倍申请、移动=两个对象都以为自己欠账。`BufferBudget::release` 还
+  必须夹住"多退"（`before < n` 时置 0），否则下溢后的天文数字会让之后每次
+  申请都失败。
+- **`noexcept` 的私有 helper 里调 `[[nodiscard]]` 函数要显式 `(void)`**，
+  否则 `-Werror` 直接红。
+- **`packDirectory` 只有 1.3 MiB/s**（preset 1 vs 6 几乎无差；系统
+  `tar | xz -1` 同数据 2.5 MiB/s）。瓶颈是 xz 的 LZ 搜索，不是我们的 I/O 循环，
+  所以"调压缩级别/调块大小"救不了慢目录取回。要真快就换 zstd 或多线程 xz。
 - **验收必须跑 Debug，不能只跑 Release**。Debug（-O0）比 Release 慢 8 倍，
   "Release 靠时序侥幸躲过"的竞态只有它照得出来——2026-11-29 那批就是这样：
   Release 全绿，Debug 一对红（丢块卡死 + 重复重传）。
