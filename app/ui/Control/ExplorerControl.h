@@ -259,4 +259,13 @@ private:
 
     // 有后台本地操作在跑（见 runAsync）。
     bool busy_ = false;
+
+    // 正在重建表格；重建期间又被要求重建，就记一个待办。
+    //
+    // rebuildView() 里每 50 行会 processEvents() 让界面有机会刷新，代价是
+    // 用户可以在这个空档里双击目录、切换筛选——那些槽会再次调用本函数。
+    // 重入一次会把表格清空重来，外层循环接着往里写，行号立刻错位。所以重入
+    // 只置待办，外层跑完再补一次。
+    bool rebuilding_ = false;
+    bool rebuildPending_ = false;
 };

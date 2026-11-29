@@ -568,9 +568,22 @@ void ExplorerControl::updateExtOptions()
 
 void ExplorerControl::rebuildView()
 {
+    // 重入保护：见头文件里 rebuilding_ 的说明。重入只置待办，不碰表格。
+    if (rebuilding_) {
+        rebuildPending_ = true;
+        return;
+    }
+    rebuilding_ = true;
+
     // 1) 过滤；目录与文件分两组（目录恒置顶，与资源管理器一致）。
-    QVector<const FileEntry*> dirs;
-    QVector<const FileEntry*> files;
+    //
+    // 存**值**而不是指向 entries_ 的指针：下面的循环里每 50 行会
+    // processEvents()，那一瞬间用户能双击目录、切换筛选，而 navigate() 里
+    // 的 `entries_ = items` 会把旧数据块释放掉——指针就悬空了，后面的
+    // setFileItem 是在读已释放内存。拷一份值的代价是大目录一次几 MB 的
+    // 内存与拷贝，换的是"重建过程中随便点都不会崩"。
+    QVector<FileEntry> dirs;
+    QVector<FileEntry> files;
     for (const FileEntry& e : entries_) {
         if (!filterName_.isEmpty() && !e.name.contains(filterName_, Qt::CaseInsensitive)) {
             continue;
@@ -586,12 +599,12 @@ void ExplorerControl::rebuildView()
                 continue;
             }
         }
-        (e.isDir ? dirs : files).push_back(&e);
+        (e.isDir ? dirs : files).push_back(e);
     }
 
     // 2) 各组内独立排序，再按方向翻转（保持目录置顶）。
     const int col = sortColumn_;
-    auto cmp = [col](const FileEntry* a, const FileEntry* b) { return lessThan(*a, *b, col); };
+    auto cmp = [col](const FileEntry& a, const FileEntry& b) { return lessThan(a, b, col); };
     std::stable_sort(dirs.begin(), dirs.end(), cmp);
     std::stable_sort(files.begin(), files.end(), cmp);
     if (sortOrder_ == Qt::DescendingOrder) {
@@ -606,9 +619,9 @@ void ExplorerControl::rebuildView()
     table_->setRowCount(0);
     int row = 0;
     for (const auto* group : {&dirs, &files}) {
-        for (const FileEntry* e : *group) {
+        for (const FileEntry& e : *group) {
             table_->insertRow(row);
-            setFileItem(*e, row);
+            setFileItem(e, row);
             ++row;
             if (row % 50 == 0) {
                 QGuiApplication::processEvents();
@@ -619,6 +632,15 @@ void ExplorerControl::rebuildView()
     table_->horizontalHeader()->setSortIndicator(sortColumn_, sortOrder_);
     table_->horizontalHeader()->blockSignals(false);
     table_->setUpdatesEnabled(true);
+
+    rebuilding_ = false;
+
+    // 重建期间发生过重入：用最新的 entries_ 再来一次（上面那一次画的是
+    // 旧目录的内容）。
+    if (rebuildPending_) {
+        rebuildPending_ = false;
+        rebuildView();
+    }
 }
 
 bool ExplorerControl::lessThan(const FileEntry& a, const FileEntry& b, int column)
