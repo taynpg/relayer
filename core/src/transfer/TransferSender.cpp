@@ -84,13 +84,8 @@ TransferSender::~TransferSender()
     // 注意这里不能先 stop() 整个池子：池子是调用方的，可能还在服务别的
     // 传输（多任务并行是设计目标）。本类只有"别让我的任务活着越过我"
     // 这一项责任。
-    for (;;) {
-        const auto n = runningTasks_.load(std::memory_order_acquire);
-        if (n == 0) {
-            break;
-        }
-        std::this_thread::yield();
-    }
+    std::unique_lock<std::mutex> lock(doneMu_);
+    doneCv_.wait(lock, [this] { return runningTasks_.load(std::memory_order_acquire) == 0; });
 }
 
 Status TransferSender::open(std::string_view sourcePath, std::uint32_t chunkSize)
@@ -305,7 +300,7 @@ Status TransferSender::computeDigest(std::function<void(DigestResult)> onDone)
 
 std::uint32_t TransferSender::pump(const PostFn& post)
 {
-    if (!opened_ || !window_ || !readError_.ok()) {
+    if (!opened_ || !window_ || readErrorCode_.load(std::memory_order_acquire) != ErrorCode::kOk) {
         return 0;
     }
 
@@ -360,13 +355,23 @@ std::uint32_t TransferSender::pump(const PostFn& post)
 
             // 任务体退出时把计数还回去。用 RAII 而不是在每个 return 前
             // 手动减：这条函数里有五个出口，漏一个就是永久等待。
+            //
+            // 减到 0 时要唤醒析构里的 doneCv_。减计数放在 doneMu_ 里做：
+            // 析构那边是"持锁判谓词 → 释放锁并阻塞"，两边都碰这把锁，
+            // 就不存在"刚判完 0 不为真、还没阻塞就被唤醒"的空档。
             struct RunningGuard {
                 std::atomic<std::uint32_t>& n;
+                std::mutex& mu;
+                std::condition_variable& cv;
                 ~RunningGuard()
                 {
-                    n.fetch_sub(1, std::memory_order_acq_rel);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        n.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                    cv.notify_all();
                 }
-            } guard{runningTasks_};
+            } guard{runningTasks_, doneMu_, doneCv_};
 
             ReadChunk chunk;
             chunk.chunkIndex = idx;
@@ -378,6 +383,9 @@ std::uint32_t TransferSender::pump(const PostFn& post)
                     std::lock_guard<std::mutex> lock(mu_);
                     if (readError_.ok()) {
                         readError_ = std::move(st);
+                        // 消息先落地，再发错误码。顺序反过来的话，pump() 可能
+                        // 看到非 kOk 就进锁读消息，读到的却还是空的。
+                        readErrorCode_.store(readError_.code, std::memory_order_release);
                     }
                 }
                 if (post) {
@@ -458,7 +466,10 @@ std::uint32_t TransferSender::pump(const PostFn& post)
 
         if (!accepted) {
             // 提交失败，这个任务不会执行，计数要还回去。
-            runningTasks_.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                std::lock_guard<std::mutex> lk(doneMu_);
+                runningTasks_.fetch_sub(1, std::memory_order_acq_rel);
+            }
 
             // 刚才登记的那一项要撤掉。任务没被接受就绝不会跑，所以此刻
             // 不可能有它的完成回调在路上——撤除是安全的。

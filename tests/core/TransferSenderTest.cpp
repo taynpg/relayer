@@ -14,6 +14,7 @@
 
 #include "relayer/common/crypto/Sha256.h"
 #include "relayer/core/transfer/MerkleTree.h"
+#include "relayer/core/transfer/TransferReceiver.h"
 #include "relayer/filestore/MemFileStore.h"
 
 using namespace relayer;
@@ -106,6 +107,39 @@ std::vector<ReadChunk> drainUntil(TransferSender& sender, std::size_t want, bool
 }
 
 }   // namespace
+
+// ===========================================================================
+// 默认参数之间的换算关系
+// ===========================================================================
+//
+// 这些数字在注释里被反复引用（"48 块""16 MiB""必须明显大于窗口"），而它们
+// 全是推算出来的。注释漂移过一次：windowBytes 从 4 MiB 改到 12 MiB 之后，
+// 好几处注释还写着 4 MiB / 16 块，读代码的人会按错的数去理解背压。
+//
+// 与其靠"改常量时记得改注释"，不如把换算关系写成断言：改任何一个默认值而
+// 没同步更新设计，这条用例先红。
+
+TEST_CASE("默认窗口、缓冲与块大小的换算关系", "[transfer][defaults]")
+{
+    // 默认块 256 KiB。
+    REQUIRE(kDefaultChunkSize == 256u * 1024);
+
+    // 12 MiB 在飞 / 256 KiB = 48 块（注释里的"48 块"就是这个数）。
+    REQUIRE(kDefaultWindowBytes % kDefaultChunkSize == 0);
+    const std::size_t windowChunks = kDefaultWindowBytes / kDefaultChunkSize;
+    REQUIRE(windowChunks == 48);
+
+    // 读盘并发要小于窗口：否则一批就能填满窗口，读写节奏会抖。
+    REQUIRE(kDefaultMaxReadInFlight < windowChunks);
+
+    // 接收端缓冲必须**明显**大于发送端窗口，否则两边一贴边就丢块重传。
+    // 16 块的余量是实测定的（见 kDefaultWindowBytes 的注释）。
+    REQUIRE(kDefaultMaxBufferedChunks > windowChunks);
+    REQUIRE(kDefaultMaxBufferedChunks - windowChunks >= 16);
+
+    // 接收端缓冲换算成内存是 16 MiB——这是"内存上限"这条约束的实际数字。
+    REQUIRE(static_cast<std::uint64_t>(kDefaultMaxBufferedChunks) * kDefaultChunkSize == 16u * 1024 * 1024);
+}
 
 // ===========================================================================
 // open 的前置校验

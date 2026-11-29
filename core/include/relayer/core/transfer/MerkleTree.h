@@ -46,7 +46,7 @@ inline constexpr std::uint32_t kChunkSizeAlignment = 1024;
 //      4 MiB 在 1 MB/s 的上行链路上要 4 秒才写完，排在它后面的 Cancel /
 //      Complete 只能干等。窗口 4 块时最坏要等十几秒——用户点了"取消"，
 //      界面半天没反应。256 KiB 把这个量级压到 0.25 秒。
-//   2. **内存**。接收端 maxBufferedChunks(16) × 4 MiB = 64 MiB 的未落盘
+//   2. **内存**。接收端 maxBufferedChunks(64) × 4 MiB = 256 MiB 的未落盘
 //      缓冲上限，多任务并发时直接翻倍。
 //
 // 帧头与 ACK 的摊薄改用"窗口按字节配额"解决（TransferSender::Config::

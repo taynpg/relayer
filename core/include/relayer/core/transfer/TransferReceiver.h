@@ -75,20 +75,26 @@ struct ReceivedChunk {
     bool compressed = false;
 };
 
+// 默认的"已收未落盘"块数上限。
+//
+// 按块数而不是字节数：块大小是传输开始时就定好的常量，一个块数上限换算成
+// 内存是确定的（块数 × chunkSize）。默认 256 KiB 块下是 64 × 256 KiB =
+// 16 MiB；块大小调到协议上限 4 MiB 时会变成 256 MiB，调大块之前先想想这个数。
+//
+// **必须明显大于发送端的窗口**（kDefaultWindowBytes 换算出的 48 块）：两边
+// 一贴边，接收端刚收完一个窗口缓冲就满了，紧接着到的块被判 kBusy 丢掉，
+// 只能等重传超时。这条约束由 TransferDefaultsTest 钉住。
+inline constexpr std::uint32_t kDefaultMaxBufferedChunks = 64;
+
 class TransferReceiver
 {
 public:
     struct Config {
-        // "已收到但还没写盘"的块数上限。它同时是内存上限与背压着力点。
+        // "已收到但还没写盘"的块数上限，也就是背压的着力点。
         //
-        // 按块数而不是字节数：块大小是传输开始时就定好的常量，一个块数
-        // 上限换算成内存是确定的（maxBufferedChunks × chunkSize）。
-        // 默认 16 × 256 KiB = 4 MiB 未落盘缓冲；块大小调到 4 MiB 时会变成
-        // 64 MiB，调大块之前先想想这个数。
-        // "已收未落盘"的块数上限，也就是背压的着力点。64 块 × 256 KiB
-        // = 16 MiB。它要明显大于发送端的窗口（48 块），否则两边一贴边就
-        // 触发丢块重传（见 TransferSender::Config::windowBytes 的说明）。
-        std::uint32_t maxBufferedChunks = 64;
+        // 取值与约束见 kDefaultMaxBufferedChunks 的说明。这里只补一句
+        // 容易被忽略的：它同时是**内存上限**，不是调度偏好。
+        std::uint32_t maxBufferedChunks = kDefaultMaxBufferedChunks;
 
         // 曾经还有一个 maxWriteInFlight（"同时写盘的块数"），2026-11-04 删掉了：
         // 它与上面那个数**统计的是同一个变量**（已收未落盘的块数），两个一起
