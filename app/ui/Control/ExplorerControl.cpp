@@ -90,6 +90,10 @@ QString fileSha256(const QString& path, QString& err)
 // 后缀筛选里代表"无后缀文件"的特殊标签。
 constexpr const char* kNoExtLabel = "(无后缀)";
 
+// 远端路径下拉保留多少条"最近去过"。20 条覆盖一次正常的目录穿梭，
+// 再多就变成翻简历了——那不是下拉该干的事。
+constexpr int kMaxRemotePathHistory = 20;
+
 QString typeText(bool isDir)
 {
     return isDir ? QStringLiteral("Dir") : QStringLiteral("File");
@@ -109,6 +113,32 @@ QString sizeText(qint64 bytes)
         ++i;
     }
     return QString::number(v, 'f', 1) + QLatin1String(units[i]);
+}
+
+// 路径框里写的是**别的对端**的路径吗？是就返回那个 id，否则返回空串。
+//
+// 判据是"冒号出现在第一个分隔符之前，且前面不止一个字符"：盘符只有一位
+// （`D:`），对端 id 不止一位（`client-2:`）。不做这个区分，把 `client-2:D:/x`
+// 当成本机对端的相对路径发出去，对端只会回"路径不存在"——错误现场和真实
+// 原因隔着好几层。
+QString foreignPeerPrefix(const QString& text)
+{
+    const qsizetype colon = text.indexOf(QLatin1Char(':'));
+    if (colon <= 1) {
+        return QString();   // 没有冒号，或者是盘符
+    }
+    const qsizetype fwd = text.indexOf(QLatin1Char('/'));
+    const qsizetype bwd = text.indexOf(QLatin1Char('\\'));
+    qsizetype sep = -1;
+    if (fwd >= 0 && bwd >= 0) {
+        sep = qMin(fwd, bwd);
+    } else {
+        sep = qMax(fwd, bwd);
+    }
+    if (sep >= 0 && sep < colon) {
+        return QString();   // 冒号在目录段之后，属于文件名，不是对端前缀
+    }
+    return text.left(colon);
 }
 }   // namespace
 
@@ -154,6 +184,12 @@ void ExplorerControl::initControl()
 void ExplorerControl::initSignals()
 {
     connect(ui_->btnEnter, &QPushButton::clicked, this, &ExplorerControl::onEnter);
+    // 回车等同点「访问」：手输路径之后手不用离开键盘。
+    connect(ui_->cbPath->lineEdit(), &QLineEdit::returnPressed, this, &ExplorerControl::onEnter);
+    // 从下拉里挑一项也直接跳。用 activated 而不是 currentIndexChanged：
+    // 前者只在**用户**选择时发出，后者连 showPath 里的 setCurrentIndex 都会
+    // 触发——那会让每次刷新路径框都再发一次列举请求。
+    connect(ui_->cbPath, &QComboBox::activated, this, &ExplorerControl::onEnter);
     connect(ui_->btnHome, &QPushButton::clicked, this, &ExplorerControl::onHome);
     connect(ui_->btnUp, &QPushButton::clicked, this, &ExplorerControl::onUp);
     connect(table_, &QTableWidget::itemDoubleClicked, this,
@@ -251,12 +287,37 @@ void ExplorerControl::enterPath(const QString& path)
 
 void ExplorerControl::onEnter()
 {
+    // 资源管理器「复制路径」给的是带引号的 `"D:\x\y"`，从别处贴过来也常带。
+    // 不剥掉它，本地会去找一个名字里带引号的目录，远端会拼出一条对端不可能
+    // 存在的路径——两种情况报的都是"路径不存在"，看不出是引号的事。
+    QString text = ui_->cbPath->currentText().trimmed();
+    if (text.size() >= 2 && text.startsWith(QLatin1Char('"')) && text.endsWith(QLatin1Char('"'))) {
+        text = text.mid(1, text.size() - 2).trimmed();
+    }
+
     if (source_ == Source::Remote) {
-        // 远端路径不可手输：它是**对端**的绝对路径，在本机敲没有意义。
-        // 导航靠双击、上一级与"根目录"按钮。
+        if (peerId_.isEmpty()) {
+            return;   // 还没选对端，路径框里是"<未选择对端>"，敲什么都无处可去
+        }
+        // 远端路径框里通常带 `<peer>:` 前缀（那是显示用的），手输时多半不带。
+        // 两种都接受——前缀是本面板自己加上的，剥掉才是 enterPath 要的形态。
+        const QString prefix = peerId_ + QLatin1Char(':');
+        if (text.startsWith(prefix)) {
+            text = text.mid(prefix.size());
+        } else if (const QString foreign = foreignPeerPrefix(text); !foreign.isEmpty()) {
+            // 粘进来的是**别的**对端的路径（`client-2:D:/x`）。本面板绑的是
+            // peerId_，直接按本对端处理会把请求发到错的机器上、拿回一个
+            // "没有这个目录"——比拒绝更让人费解。
+            emit notice(QStringLiteral("[浏览] %1 不是本面板的对端：这里只浏览 %2 上的文件，"
+                                       "换对端请从对端表重新「浏览此对端的目录」")
+                            .arg(foreign, peerId_));
+            showPath(displayPath());
+            return;
+        }
+        enterPath(text);
         return;
     }
-    enterPath(ui_->cbPath->currentText().trimmed());
+    enterPath(text);
 }
 
 void ExplorerControl::onHome()
@@ -350,8 +411,30 @@ QStringList ExplorerControl::selectedLocalPaths() const
 
 void ExplorerControl::showPath(const QString& text)
 {
-    // 远端模式 cbPath 不可编辑：setCurrentText 在非可编辑的 QComboBox 上
-    // 只查已有项，查不到就静默忽略。改成"清空 + 加一项 + 选中"。
+    // 远端模式下这个下拉是"最近去过的对端目录"：刚进去过的目录留在顶上，
+    // 想回去不用一路「上一级」。本地面板不走这条路——它的下拉是家目录 +
+    // 盘符列表，由 onHome 填，语义完全不同。
+    if (source_ == Source::Remote && !text.isEmpty()) {
+        // 先摘掉已有项再插到最前：同一个目录重复访问不该堆出一串相同项，
+        // 也不该让它的位置原地不动（"最近用过"的次序要跟着动）。
+        const int at = ui_->cbPath->findText(text);
+        if (at == 0) {
+            ui_->cbPath->setCurrentIndex(0);
+            return;
+        }
+        if (at > 0) {
+            ui_->cbPath->removeItem(at);
+        }
+        ui_->cbPath->insertItem(0, text);
+        while (ui_->cbPath->count() > kMaxRemotePathHistory) {
+            ui_->cbPath->removeItem(ui_->cbPath->count() - 1);
+        }
+        ui_->cbPath->setCurrentIndex(0);
+        return;
+    }
+
+    // 非可编辑与可编辑两种情况都能用"清空 + 加一项"：setCurrentText 在
+    // 非可编辑的 QComboBox 上只查已有项，查不到会静默忽略。
     ui_->cbPath->clear();
     ui_->cbPath->addItem(text);
     ui_->cbPath->setCurrentIndex(0);
@@ -412,6 +495,14 @@ QString ExplorerControl::displayPath() const
 
 void ExplorerControl::setRemotePeer(const QString& peerId, const QString& peerName, const QString& relPath)
 {
+    // 换对端要丢掉路径历史：下拉里留着 `client-1:...`，切到 client-2 之后
+    // 点一下就会拿别人的绝对路径去问 client-2——它当然没有，界面上看起来
+    // 像"这个目录不存在"，其实是在问错了机器。
+    const bool peerChanged = peerId != peerId_;
+    if (source_ != Source::Remote || peerChanged) {
+        ui_->cbPath->clear();
+    }
+
     source_ = Source::Remote;
     peerId_ = peerId;
     peerName_ = peerName;
@@ -419,16 +510,20 @@ void ExplorerControl::setRemotePeer(const QString& peerId, const QString& peerNa
     entries_.clear();
     remotePendingPath_.clear();
 
-    // 远端模式下路径框不可手输（那是**对端**的路径，在本机敲没有意义），
-    // 「进入」按钮随之禁用。其余交互（右键菜单、拖出）与本地面板一致——
-    // 菜单只有一套，差异由"这一端有没有执行体"决定，见 onTableContextMenu。
+    // 远端模式下路径框**可编辑**：贴一条对端的绝对路径直接跳，比一层层
+    // 双击进去快得多（深层目录尤其明显）。「访问」按钮随之可用；未选对端
+    // 时禁用——那时路径框里是"<未选择对端>"，跳转无处可去。
+    //
+    // 早先这里是 `setEditable(false)` + 按钮禁用，理由是"路径是对端的，
+    // 在本机敲没有意义"。那个理由只对了一半：**敲**没有意义，**贴**有
+    // ——用户刚在对端机器上看到的路径，正是最常要去的地方。
     //
     // 拖出**保留**：载荷是相对路径，落到本地面板就是"下载"（v1 的跨面板
     // 拖拽在 v2 的对应物）。表格上的标记让对照表拒收这种载荷。
     table_->setDragEnabled(true);
     table_->setRemoteSource(true);
-    ui_->cbPath->setEditable(false);
-    ui_->btnEnter->setEnabled(false);
+    ui_->cbPath->setEditable(true);
+    ui_->btnEnter->setEnabled(!peerId_.isEmpty());
     ui_->btnHome->setText(QStringLiteral("根"));
     ui_->filterWidget->setVisible(ui_->btnFilter->isChecked());
 
