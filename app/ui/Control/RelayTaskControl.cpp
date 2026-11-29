@@ -146,7 +146,7 @@ void RelayTaskControl::buildLayout()
     table_->setColumnWidth(kColSize, 90);
     table_->setColumnWidth(kColStatus, 70);
     table_->setColumnWidth(kColProgress, 150);
-    table_->setColumnWidth(kColAvgSpeed, 100);
+    table_->setColumnWidth(kColAvgSpeed, 110);
     table_->horizontalHeader()->setSectionResizeMode(kColName, QHeaderView::Stretch);
     table_->horizontalHeader()->setStretchLastSection(false);
 
