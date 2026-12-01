@@ -12,6 +12,10 @@ on:
   push:
     tags:
       - "v*"
+    # TEMP-DIAG：临时让 main 也跑，只跑打包那一段，用来定位打包步骤失败的原因。
+    # 定位完连同下面"构建 + 测试"的 if 一起删掉（项目口径是"只在 tag 跑"）。
+    branches:
+      - main
   workflow_dispatch:
 
 # 同一 tag 不会被并发触发两次；手动触发时允许替换前一次
@@ -80,6 +84,9 @@ jobs:
           clang-format --dry-run --Werror "${files[@]}"
 
       - name: 构建 + 测试（Release，-WERROR）
+        # TEMP-DIAG：main 上的诊断轮跳过这一步（打包那次自己会全量构建一遍），
+        # 省掉几分钟。tag 上照旧跑。
+        if: github.ref_type == 'tag'
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -119,18 +126,29 @@ jobs:
 
       # 打包失败时把日志末尾转成 annotation：Actions 的完整日志要登录才能
       # 下载，annotation 走公开的 check-runs API 就能读到，够定位。
+      #
+      # 只取最后 8 行：GitHub 每个 step 保留的 annotation 条数有限，多发的
+      # 会被丢掉——发 40 行时留下的是日志开头那几行，恰恰不含错误。
       - name: 打包失败诊断
         if: failure()
         run: |
           if [ -f pack.log ]; then
             echo "===== pack.log 末尾 40 行 ====="
             tail -40 pack.log
-            tail -40 pack.log | while IFS= read -r line; do
+            tail -8 pack.log | while IFS= read -r line; do
               printf '::error::%s\n' "$line"
             done
           else
             printf '::error::pack.log 不存在：脚本在启动阶段就退出了\n'
           fi
+
+      - name: 上传打包日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-log
+          path: pack.log
+          if-no-files-found: ignore
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
