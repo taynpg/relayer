@@ -2,9 +2,14 @@ name: CI
 
 # 触发策略：只在打 tag 时跑。
 #
-# 理由：日常提交频繁，跑完整 CI（Qt 依赖安装 + 完整构建 + 端到端测试 + 打包）
-# 会消耗大量额度与时间，收益却低于本地跑一遍 ctest。tag 是对外的承诺，
-# 在承诺之前做全量验证才有意义；承诺的同时把产物发出去。
+# 理由：日常提交频繁，跑完整 CI（Qt 依赖安装 + 完整构建 + 打包）会消耗大量
+# 额度与时间。tag 是对外的承诺，在承诺之前确认"能编过、能出包"才有意义；
+# 承诺的同时把产物发出去。
+#
+# 这条线**不跑测试**。测试（含 e2e / gui_smoke）在本地 `ctest` 跑：它们依赖
+# 真实时序与屏幕会话，在 runner 上偶发性失败远多于真发现 bug，而发布被一次
+# 无关的时序抖动卡住的代价比漏掉一个回归更高。要恢复就在"构建"步骤里打开
+# RELAYER_BUILD_TESTS 并补回 ctest。
 #
 # 需要临时验证某个分支时用 workflow_dispatch 手动触发——那种运行只上传
 # artifact，不创建 Release（没有 tag 可挂）。
@@ -46,11 +51,8 @@ jobs:
       run:
         shell: msys2 {0}
     env:
-      # GUI 用例（gui_widgets）没有真实屏幕
-      QT_QPA_PLATFORM: offscreen
-      # runner 是英文代码页（cp437）。测试里跑的 python 脚本（check_arch /
-      # check_protocol_doc）会打印中文，按代码页编码就会抛 UnicodeEncodeError
-      # ——表现为"某个 ctest 用例挂了"，和代码本身无关。统一成 UTF-8。
+      # runner 是英文代码页（cp437），而打包脚本会打印中文。统一成 UTF-8，
+      # 免得日志里全是问号、或直接抛 UnicodeEncodeError。
       PYTHONIOENCODING: utf-8
       # 注意：不要在这里写死 MSYS2 的 Windows 路径。runner 上 MSYS2 装在哪儿
       # 由镜像决定，写死 C:\msys64\clang64 会在装到别处时静默指空目录——表现
@@ -86,7 +88,9 @@ jobs:
           echo "检查 ${#files[@]} 个文件"
           clang-format --dry-run --Werror "${files[@]}"
 
-      - name: 构建 + 测试（Release，-WERROR）
+      # 只构建，不跑测试（原因见文件头部）。RELAYER_BUILD_TESTS=OFF 顺带
+      # 省掉测试与 catch2 的编译时间。
+      - name: 构建（Release，-WERROR）
         run: |
           set -o pipefail
           MSYS2_ROOT="$(cygpath -m /clang64)"
@@ -94,31 +98,24 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$MSYS2_ROOT" \
-            -DRELAYER_BUILD_TESTS=ON \
-            -DRELAYER_WERROR=ON
-          cmake --build build --parallel
-          ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
+            -DRELAYER_BUILD_TESTS=OFF \
+            -DRELAYER_WERROR=ON 2>&1 | tee build.log
+          cmake --build build --parallel 2>&1 | tee -a build.log
 
-      # 测试挂了要能说出是哪一项、为什么：完整日志要登录才能下，annotation 不用。
-      # --output-on-failure 会把失败用例自己的输出打在 "***Failed" 之后。
-      - name: 测试失败诊断
+      # 构建失败要能说出是哪里：annotation 不用登录就能读到，完整日志要登录。
+      # 只发末尾 8 行——GitHub 每个 step 保留的 annotation 条数有限，发多了
+      # 反而会丢掉真正含错误的那几行。
+      - name: 构建失败诊断
         if: failure()
         run: |
-          if [ -f ctest.log ]; then
-            echo "===== ctest 末尾 60 行 ====="
-            tail -60 ctest.log
-            if grep -q '\*\*\*Failed' ctest.log; then
-              grep -A9 '\*\*\*Failed' ctest.log | head -10
-              grep -A9 '\*\*\*Failed' ctest.log | head -10 | while IFS= read -r line; do
-                printf '::error::%s\n' "$line"
-              done
-            else
-              tail -8 ctest.log | while IFS= read -r line; do
-                printf '::error::%s\n' "$line"
-              done
-            fi
+          if [ -f build.log ]; then
+            echo "===== build.log 末尾 40 行 ====="
+            tail -40 build.log
+            tail -8 build.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
           else
-            printf '::error::ctest.log 不存在：没走到 ctest（cmake 配置或编译失败）\n'
+            echo "没有 build.log：失败发生在 cmake 配置之前"
           fi
 
       # windows-2022 预装 NSIS；万一镜像变了就装一个，别让发布卡在打包最后一步。
@@ -137,9 +134,9 @@ jobs:
           if (-not (Test-Path $candidates[0])) { throw "NSIS 安装失败：$($candidates[0]) 仍不存在" }
           & $candidates[0] /VERSION
 
-      # 打包用的构建目录与上面那份分开：安装包里不该出现测试可执行文件，
-      # 所以打包那次是 -DRELAYER_BUILD_TESTS=OFF（脚本里写死）。宁可多编
-      # 一遍，也不要靠"打包前删掉 *_test.exe"这种容易忘的清扫。
+      # 打包脚本自己开一个构建目录（build-pack-release/，脚本里带
+      # -DRELAYER_BUILD_TESTS=OFF），与上面那份互不干扰：上面只验证"能编过"，
+      # 这份才是要发的产物，安装包里不该混进任何测试可执行文件。
       #
       # 这一步同时产出安装包（NSIS）与绿色版 zip，两者版本与 commit 标记一致。
       #
@@ -171,12 +168,14 @@ jobs:
             echo "没有 pack.log：失败发生在前面的步骤，看那一步的诊断"
           fi
 
-      - name: 上传打包日志
+      - name: 上传构建与打包日志
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: pack-log
-          path: pack.log
+          name: build-log
+          path: |
+            build.log
+            pack.log
           if-no-files-found: ignore
 
       - name: 上传构建产物

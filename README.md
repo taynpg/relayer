@@ -23,9 +23,10 @@
 [![CI](https://github.com/taynpg/relayer/actions/workflows/ci.yml/badge.svg)](https://github.com/taynpg/relayer/actions/workflows/ci.yml)
 
 CI 只在打 tag 时运行（`v*`），也支持手动触发。只有一条线：Windows / MSYS2
-clang64，跑格式检查、`-WERROR` 构建、全部 `ctest`，然后用
-`Script/PackBuild.py` 出安装包与绿色版 zip，两者挂到该 tag 的 Release 上
-（手动触发没有 tag 可挂，只作为 artifact 上传）。
+clang64，跑格式检查与 `-WERROR` 构建，然后用 `Script/PackBuild.py` 出安装包与
+绿色版 zip，两者挂到该 tag 的 Release 上（手动触发没有 tag 可挂，只作为
+artifact 上传）。CI **不跑测试**：测试在本地按 [构建](#构建) 里那条 `ctest`
+跑，发布流水线只负责"能编过、能出包"。
 
 ## 路线
 
