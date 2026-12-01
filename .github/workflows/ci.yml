@@ -48,6 +48,10 @@ jobs:
     env:
       # GUI 用例（gui_widgets）没有真实屏幕
       QT_QPA_PLATFORM: offscreen
+      # runner 是英文代码页（cp437）。测试里跑的 python 脚本（check_arch /
+      # check_protocol_doc）会打印中文，按代码页编码就会抛 UnicodeEncodeError
+      # ——表现为"某个 ctest 用例挂了"，和代码本身无关。统一成 UTF-8。
+      PYTHONIOENCODING: utf-8
       # 注意：不要在这里写死 MSYS2 的 Windows 路径。runner 上 MSYS2 装在哪儿
       # 由镜像决定，写死 C:\msys64\clang64 会在装到别处时静默指空目录——表现
       # 是"工具链缺文件"（cmake/ninja/windeployqt 全都找不到），而它们就在
@@ -84,6 +88,7 @@ jobs:
 
       - name: 构建 + 测试（Release，-WERROR）
         run: |
+          set -o pipefail
           MSYS2_ROOT="$(cygpath -m /clang64)"
           echo "工具链根目录: $MSYS2_ROOT"
           cmake -S . -B build -G Ninja \
@@ -92,7 +97,21 @@ jobs:
             -DRELAYER_BUILD_TESTS=ON \
             -DRELAYER_WERROR=ON
           cmake --build build --parallel
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
+
+      # 测试挂了要能说出是哪一项：完整日志要登录才能下，annotation 不用。
+      - name: 测试失败诊断
+        if: failure()
+        run: |
+          if [ -f ctest.log ]; then
+            echo "===== ctest 末尾 40 行 ====="
+            tail -40 ctest.log
+            { grep -A4 "The following tests FAILED" ctest.log || tail -6 ctest.log; } | head -6 | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          else
+            printf '::error::ctest.log 不存在：没走到 ctest（cmake 配置或编译失败）\n'
+          fi
 
       # windows-2022 预装 NSIS；万一镜像变了就装一个，别让发布卡在打包最后一步。
       - name: 确认 makensis 可用
@@ -141,7 +160,7 @@ jobs:
               printf '::error::%s\n' "$line"
             done
           else
-            printf '::error::pack.log 不存在：脚本在启动阶段就退出了\n'
+            echo "没有 pack.log：失败发生在前面的步骤，看那一步的诊断"
           fi
 
       - name: 上传打包日志
