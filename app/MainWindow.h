@@ -13,6 +13,8 @@ class MainWindow;
 QT_END_NAMESPACE
 
 class QGroupBox;
+class QShowEvent;
+class QSplitter;
 
 class ConnectorControl;
 class ComparisonControl;
@@ -47,6 +49,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
 private slots:
     void onSendToPeer(const QString& peerId, const QString& peerName);
@@ -165,27 +168,13 @@ private:
     // key = 对端 id + "|" + 绝对路径
     QHash<QString, relayer::app::RemoteMetaRow> preCheckResults_;
 
-    // "下载到本地目录"的逐行队列（对照表右键）。
+    // 下载队列**不在这里**：取回批次归「传输任务」窗口（RelayTaskControl）
+    // 执行，界面与发送共用同一张表。这里只负责把用户动作翻译成一批条目。
     //
-    // 为什么要排队：协议上一次只允许一个取回请求在飞（Client 的 pullActive），
-    // 而且对端在打包/发送期间会拒绝新的取回请求。所以按行串行，一行真正
-    // 落地（或失败）之后才发下一行的请求。
-    //
-    // "落地"的判据是 fileReceived / archiveExtracted —— 只等应答（"对方
-    // 接受了"）是不够的：文件还在传，下一行的请求会被对端以"正忙"拒掉。
-    struct DownloadJob {
-        QString peer;
-        QString relPath;   // 对端绝对路径（relDir/name）
-        QString name;      // 期望收到的名字（认领 fileReceived 用）
-        bool isDir = false;
-        QString into;   // 落点：该行的本地目录；空 = 全局接收目录
-    };
-    void nextDownload();
-    void finishDownloadStep();
-
-    QList<DownloadJob> downloads_;
-    int downloadIndex_ = -1;         // -1 = 空闲；否则是"已发请求、等接受"的下标
-    bool downloadWaiting_ = false;   // 已接受，等文件落地
+    // 早先这里是 MainWindow 自己的一套逐行队列（only 日志、没有窗口），
+    // 结果是"左→右上传会弹传输任务窗口，右→左下载却什么都不弹"——同一个
+    // 动作两种反馈。协议的串行约束（一次只允许一个取回在飞）仍然成立，
+    // 只是那条约束现在写在 RelayTaskControl::pullNext 里。
 
     // 一次待完成的比对。对端那一侧走 kAskPathMeta（一次往返就能拿到
     // size / mtime / 内容指纹），不列举整个目录——v1 的粗校验也只关心这一个
@@ -211,6 +200,17 @@ private:
     ExplorerControl* explorer_ = nullptr;         // 本地
     ExplorerControl* remoteExplorer_ = nullptr;   // 远端（同一个类，换数据源）
     QGroupBox* remoteBox_ = nullptr;              // 标题带对端名，切换时一眼可见
+
+    // 下半部"本地 | 远端"的分栏。默认**等分**：两侧是同一件事的两个方向，
+    // 谁大谁小没有依据；QSplitter 的初始值是各控件的 sizeHint 比例，两个
+    // 面板的标题/内容宽度不同，开出来就是歪的（用户实测报的就是这个）。
+    //
+    // 只在第一次显示时摆一次：之后用户拖过就是用户的，不再覆盖。
+    QSplitter* bottomSplitter_ = nullptr;
+    bool bottomSplitEvened_ = false;
+
+    // 把下半部摆成等分。attempt 是重试计数（布局还没算出宽度时隔一拍再来）。
+    void applyEvenBottomSplit(int attempt = 0);
     ComparisonControl* comparison_ = nullptr;
     relayer::app::RelayTaskControl* taskControl_ = nullptr;
 

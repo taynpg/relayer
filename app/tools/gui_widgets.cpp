@@ -44,6 +44,7 @@
 #include "ui/Control/ComparisonControl.h"
 #include "ui/Control/ExplorerControl.h"
 #include "ui/Control/OwnTableWidget.h"
+#include "ui/Control/RelayTaskControl.h"
 
 namespace {
 
@@ -325,6 +326,38 @@ int main(int argc, char** argv)
         check(after.first > before.first, "重命名对话框应当比默认宽度更宽");
         check(after.first >= 560, "重命名对话框应当被撑宽");
         check(after.second >= 540, "重命名的输入框本身也应当够宽");
+    }
+
+    // 8) 取回批次：没有会话时每一项都要有交代，批次必须结束。
+    //
+    // 用户报的问题是"右侧拖到左侧没有传输界面"——取回这条路以前只写日志。
+    // 现在它进任务窗口，于是这条最危险的失败方式（某一行永远停在"传输中"）
+    // 也要一条用例按住：会话不可用时不是静默跳过，而是逐项标失败并收尾。
+    {
+        relayer::app::RelayTaskControl tasks;   // 故意不注入 CoreService
+        relayer::app::RelayTaskItems items;
+        for (int i = 0; i < 3; ++i) {
+            relayer::app::RelayTaskItem item;
+            item.name = QStringLiteral("f%1.bin").arg(i);
+            item.isDir = false;
+            item.relDir = QStringLiteral("D:/remote");
+            item.localDir = QStringLiteral("D:/local");
+            item.peerId = QStringLiteral("peerA");
+            items.append(item);
+        }
+        tasks.startDownloads(items, QString());
+        QApplication::processEvents();
+
+        int failed = 0;
+        for (const auto& r : tasks.rows_) {
+            failed += (r.status == relayer::app::RelayTaskControl::kFailed) ? 1 : 0;
+        }
+        std::printf("WIDGETS_PULL rows=%d failed=%d running=%d\n", static_cast<int>(tasks.rows_.size()), failed,
+                    tasks.isRunning() ? 1 : 0);
+        std::fflush(stdout);
+        check(tasks.rows_.size() == 3, "取回批次应当建出 3 行");
+        check(failed == 3, "没有会话时每一项都该标失败，而不是停在传输中");
+        check(!tasks.isRunning(), "没有会话时批次应当当场结束");
     }
 
     if (failures != 0) {

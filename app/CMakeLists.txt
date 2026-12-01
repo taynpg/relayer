@@ -106,6 +106,9 @@ if(RELAYER_BUILD_TESTS)
         ui/Control/ComparisonControl.cpp
         ui/Control/ExplorerControl.cpp
         ui/Control/OwnTableWidget.cpp
+        # 取回批次的执行体在任务窗口里（拖右→左要弹的就是它），用例直接
+        # 建一个不注入 CoreService 的实例，验"没有会话时逐项标失败并收尾"。
+        ui/Control/RelayTaskControl.cpp
     )
     target_include_directories(gui_widgets PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

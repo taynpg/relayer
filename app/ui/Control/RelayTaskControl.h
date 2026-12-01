@@ -55,6 +55,19 @@ public slots:
     void startTasks(const relayer::app::RelayTaskItems& items, const relayer::app::ConnInfo& conn,
                     const QString& defaultPeerId = QString());
 
+    // 开始一批**取回**（从对端下载）。
+    //
+    // 与发送共用同一个窗口、同一张表：用户眼里的"传输界面"只该有一个。但
+    // 执行模型不同——取回**必须串行**：协议层同一时刻只允许一个取回在飞
+    // （对端用"下一个应答就是我的"来配对），并发发两个会被直接拒掉。所以
+    // 这条路径不用 active_ 那套并发窗口，只用 pullRow_ 记当前唯一在飞的行。
+    //
+    // 条目语义（与发送相反的一侧）：
+    //   - name     对端上的文件名
+    //   - relDir   对端的目录（从这一层取）
+    //   - localDir 落到本地的哪一层
+    void startDownloads(const relayer::app::RelayTaskItems& items, const QString& defaultPeerId = QString());
+
     // 停止批次：当前项硬取消，剩余等待项标"已取消"。批次结束照常发
     // batchFinished（ok=false）。
     void stopBatch();
@@ -74,6 +87,18 @@ private slots:
     // 当前项不会再有 sendFinished，批次就此中止。
     void onSessionEnded(bool ok, const QString& summary, const QString& detail);
     void onSendTaskProgress(qint64 taskId, quint64 bytesDone, quint64 bytesTotal, double bytesPerSecond);
+
+    // ---- 取回（下载）的四个结论来源 ----
+    //
+    // 取回没有 taskId：接收侧只知道"收到了一份文件"，不知道是哪一行要的。
+    // 所以按**名字**认领（与 MainWindow 原来的行级下载同一套判据）：名字不
+    // 符就是别人推来的，继续等自己那一份。
+    void onPullAnswered(bool ok, const QString& summary);       // 对端答复了请求
+    void onPullFileReceived(const QString& targetPath);         // 文件落到本地
+    void onPullArchiveExtracted(bool ok, const QString& dir);   // 目录包解开
+    void onPullProgress(quint64 bytesDone, quint64 bytesTotal, double bytesPerSecond);
+    void onPullReceiveFailed(const QString& message);
+
     void onRetryFailed();
     void onStopClicked();
     void onClearClicked();
@@ -92,16 +117,22 @@ public:
 
     struct Row {
         QString name;        // 文件名（不含路径）
-        QString localPath;   // 完整本地路径
+        QString localPath;   // 发送：完整本地路径；取回：落到本地的目录
         QString peerId;      // 目标对端
         QString relDir;      // 对端接收根目录之下的相对路径（含文件名）
         quint64 size = 0;
         Status status = kWait;
+        // 取回专用：这一项在远端是目录（对端会打成 tar.xz 再发，落地要等解包）。
+        bool isDir = false;
     };
 
     void buildLayout();
     // 把并发窗口补满：从 rows_ 里找还没开始的行，启动直到 active_ 达到上限。
     void fillWindow();
+    // 取回模式下的推进：启动下一个待取回的行（同一时刻只有一项在飞）。
+    void pullNext();
+    // 给当前取回行下结论并推进。note 非空时写进日志。
+    void advancePull(Status st, const QString& note);
     void finishBatch(bool allOk);
 
     // 分页（v1 RelayTask 的同款控件）：一次把几万个文件插进 QTableWidget
@@ -122,6 +153,10 @@ public:
     void rebuildTable();
     void setStatus(int row, Status st);
     void refreshRowCells(int row);
+
+    // 把某行的"进度 / 平均速度"文本刷到表格。行不在当前页时只更新模型侧
+    // 文本（切页时 fillRow 会带上最新值）。发送与取回共用这一处渲染。
+    void applyProgressText(int row);
 
     // 把这一行的进度定成 100%（保留已有的速度段）。成功结论回来时调用：
     // 进度是"每 100ms 一次的快照"，完成是"收尾握手这个事件"，两者之间最后
@@ -175,6 +210,21 @@ public:
 
     bool running_ = false;
     bool stopping_ = false;
+
+    // 这一批是发还是取。两者共用 rows_ / 表格 / 按钮，但推进方式不同
+    // （发送并发、取回串行），结论也来自不同信号。
+    enum class Mode {
+        kSend,
+        kPull,
+    };
+    Mode mode_ = Mode::kSend;
+
+    // 取回：当前唯一在飞的行（-1 = 没有）。只能是 -1 或 0..rows_.size()-1。
+    int pullRow_ = -1;
+
+    // 取回：对端答复"已接受"之后的等待落地阶段。此时文件还在路上，不能
+    // 发下一项（对端会以"正忙"拒掉）。
+    bool pullWaitingLanding_ = false;
 
 protected:
     // 这个控件是**独立窗口**（v1 的 Form/RelayTask 形态），用户会点右上角

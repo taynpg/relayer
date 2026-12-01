@@ -222,6 +222,18 @@ void RelayTaskControl::attachCoreService(relayer::app::CoreService* core)
     connect(core_, &CoreService::sendTaskFinished, this, &RelayTaskControl::onSendTaskFinished);
     connect(core_, &CoreService::sendTaskProgress, this, &RelayTaskControl::onSendTaskProgress);
     connect(core_, &CoreService::operationFinished, this, &RelayTaskControl::onSessionEnded);
+
+    // 取回那一路的四个结论来源。它们**没有 taskId**——接收侧只知道"收到了一
+    // 份文件"，不知道是哪一行要的，所以按名字认领（见 onPullFileReceived）。
+    //
+    // 这几条信号 MainWindow 也连着（它要写日志、刷面板、恢复自动接收），
+    // 两边各取所需：这里只在自己有取回行在飞时才动状态。
+    connect(core_, &CoreService::remotePullFinished, this, &RelayTaskControl::onPullAnswered);
+    connect(core_, &CoreService::fileReceived, this, &RelayTaskControl::onPullFileReceived);
+    connect(core_, &CoreService::archiveExtracted, this,
+            [this](bool ok, const QString& dir, const QString&) { onPullArchiveExtracted(ok, dir); });
+    connect(core_, &CoreService::progressChanged, this, &RelayTaskControl::onPullProgress);
+    connect(core_, &CoreService::receiveFailed, this, &RelayTaskControl::onPullReceiveFailed);
 }
 
 void RelayTaskControl::startTasks(const RelayTaskItems& items, const ConnInfo& conn, const QString& defaultPeerId)
@@ -231,6 +243,9 @@ void RelayTaskControl::startTasks(const RelayTaskItems& items, const ConnInfo& c
         return;
     }
     conn_ = conn;
+    mode_ = Mode::kSend;
+    pullRow_ = -1;
+    pullWaitingLanding_ = false;
 
     // 目录行展开为文件序列：目录内容落到 relDir/name/ 之下（与 v1 的
     // 发送语义一致，展开逻辑自 MainWindow 临时执行器原样迁来）。
@@ -302,12 +317,235 @@ void RelayTaskControl::startTasks(const RelayTaskItems& items, const ConnInfo& c
     fillWindow();
 }
 
+// ---------------------------------------------------------------------------
+// 取回（下载）：与发送共用一张表，但**串行**推进
+// ---------------------------------------------------------------------------
+
+void RelayTaskControl::startDownloads(const RelayTaskItems& items, const QString& defaultPeerId)
+{
+    if (running_) {
+        emit logMessage(QStringLiteral("[任务] 已有任务正在进行\n"));
+        return;
+    }
+
+    mode_ = Mode::kPull;
+    pullRow_ = -1;
+    pullWaitingLanding_ = false;
+    active_.clear();
+    trackers_.clear();
+    progressText_.clear();
+    avgText_.clear();
+    rows_.clear();
+
+    for (const auto& item : items) {
+        // 对端列留空 = 连接面板选定的"当前通信对象"（与发送同一条解析规则，
+        // 就地解析成具体 id，表格里显示的就是实际目标）。
+        const QString peer = item.peerId.isEmpty() ? defaultPeerId : item.peerId;
+        Row row;
+        row.name = item.name;
+        row.peerId = peer;
+        row.relDir = item.relDir;        // 从对端的这一层取
+        row.localPath = item.localDir;   // 落到本地的这一层
+        row.isDir = item.isDir;
+        row.status = peer.isEmpty() ? kSkipped : kWait;
+        rows_.push_back(row);
+    }
+
+    page_ = 0;
+    rebuildTable();
+    updateSummary();
+    updateButtons();
+
+    if (rows_.isEmpty()) {
+        emit logMessage(QStringLiteral("[任务] 没有可取回的项\n"));
+        return;
+    }
+
+    running_ = true;
+    stopping_ = false;
+    emit logMessage(QStringLiteral("[任务] 开始取回：%1 项（逐项串行，等落地再发下一项）\n").arg(rows_.size()));
+    pullNext();
+}
+
+void RelayTaskControl::pullNext()
+{
+    if (!running_ || mode_ != Mode::kPull || pullRow_ >= 0) {
+        return;   // 已经有一项在飞：等它的落地结论再推进
+    }
+
+    for (int i = 0; i < rows_.size(); ++i) {
+        if (rows_[i].status != kWait) {
+            continue;
+        }
+        if (stopping_) {
+            setStatus(i, kCancelled);
+            continue;
+        }
+        Row& row = rows_[i];
+        const QString relPath = relayer::app::joinRemotePath(row.relDir, row.name);
+        if (core_ == nullptr || !core_->pullFileFromPeer(row.peerId, relPath, row.isDir, row.localPath)) {
+            // 发不出去（会话不可用/正忙）就标失败并继续下一项：拖过来的每一项
+            // 都该有个交代，失败项还能「重传失败项」再来一次。
+            setStatus(i, kFailed);
+            emit logMessage(QStringLiteral("[任务] %1：当前无法发起取回（会话不可用或正忙）\n").arg(row.name));
+            continue;
+        }
+        setStatus(i, kTransing);
+        trackers_.remove(i);   // 新的一项，进度从零算
+        progressText_.remove(i);
+        avgText_.remove(i);
+        pullRow_ = i;
+        pullWaitingLanding_ = false;
+        emit logMessage(
+            QStringLiteral("[任务] %1/%2  %3 ← %4:%5\n").arg(i + 1).arg(rows_.size()).arg(row.name, row.peerId, row.relDir));
+        return;
+    }
+
+    bool anyFailed = false;
+    for (const auto& r : rows_) {
+        anyFailed = anyFailed || r.status == kFailed;
+    }
+    // 被停掉的批次不算"全部完成"，哪怕剩下那些行是正常跑完的。
+    finishBatch(!anyFailed && !stopping_);
+}
+
+void RelayTaskControl::advancePull(Status st, const QString& note)
+{
+    const int row = pullRow_;
+    pullRow_ = -1;
+    pullWaitingLanding_ = false;
+
+    if (row >= 0 && row < rows_.size()) {
+        trackers_.remove(row);
+        if (st == kDone) {
+            // 进度是 100ms 一次的快照、完成是一个事件：不补报 100%，界面会
+            // 停在 9x% 而日志里写着"完成"。
+            markProgressDone(row);
+        }
+        setStatus(row, st);
+        if (!note.isEmpty()) {
+            emit logMessage(QStringLiteral("[任务] %1：%2\n").arg(rows_[row].name, note));
+        }
+    }
+    updateSummary();
+    pullNext();
+}
+
+void RelayTaskControl::onPullAnswered(bool ok, const QString& summary)
+{
+    if (!running_ || mode_ != Mode::kPull || pullRow_ < 0) {
+        return;   // 面板上的单次取回、或别的批次：不归这里管
+    }
+    if (ok) {
+        // 只是"对方接受了"，文件还在路上。此时发下一项会被对端以"正忙"拒掉。
+        pullWaitingLanding_ = true;
+        emit logMessage(QStringLiteral("[任务] %1：对端已接受，等待接收…\n").arg(rows_[pullRow_].name));
+        return;
+    }
+    // summary 常常已经以"对端…"开头，再套一层"对端没能给出（…）"会读成两句
+    // 互相嵌套的废话。
+    const QString why = summary.startsWith(QStringLiteral("对端")) ? summary : QStringLiteral("对端没能给出（%1）").arg(summary);
+    advancePull(kFailed, why);
+}
+
+void RelayTaskControl::onPullFileReceived(const QString& targetPath)
+{
+    if (!running_ || mode_ != Mode::kPull || pullRow_ < 0) {
+        return;
+    }
+    const Row& row = rows_.at(pullRow_);
+    // 目录在远端会被打成 tar.xz：这里收到的是包，落地要等解包完成
+    // （onPullArchiveExtracted），所以不算这一行完成。
+    if (row.isDir) {
+        return;
+    }
+    // 名字对不上 = 别人推来的文件（常驻接收还在跑），继续等自己那一份。
+    if (QFileInfo(targetPath).fileName() != row.name) {
+        return;
+    }
+    advancePull(kDone, QString());
+}
+
+void RelayTaskControl::onPullArchiveExtracted(bool ok, const QString& dir)
+{
+    if (!running_ || mode_ != Mode::kPull || pullRow_ < 0) {
+        return;
+    }
+    const Row& row = rows_.at(pullRow_);
+    if (!row.isDir || QFileInfo(dir).fileName() != row.name) {
+        return;
+    }
+    if (ok) {
+        advancePull(kDone, QString());
+        return;
+    }
+    // 包到了但解不开：标失败而不是"完成"——这一行实际没落地，重传还能再试。
+    advancePull(kFailed, QStringLiteral("包已收到但解不开（包还在接收目录）"));
+}
+
+void RelayTaskControl::onPullProgress(quint64 bytesDone, quint64 bytesTotal, double bytesPerSecond)
+{
+    if (!running_ || mode_ != Mode::kPull || pullRow_ < 0) {
+        return;
+    }
+    // bytesTotal == 0 是"还没开始收"的占位期，表格里保持空白。
+    if (bytesTotal == 0) {
+        return;
+    }
+    const int row = pullRow_;
+    // 取回前拿不到大小（对端才有一份），第一次进度到了才填进「大小」列：
+    // 否则那一列一直显示 0 B，看起来像"这个文件是空的"。
+    if (rows_[row].size != bytesTotal) {
+        rows_[row].size = bytesTotal;
+        const int sizeViewRow = viewRowOf(row);
+        if (sizeViewRow >= 0) {
+            if (auto* it = table_->item(sizeViewRow, kColSize)) {
+                it->setText(humanBytes(rows_[row].size));
+            }
+        }
+    }
+    progressText_[row] = trackers_[row].update(bytesDone, bytesTotal, bytesPerSecond);
+    avgText_[row] = trackers_[row].averageText();
+    applyProgressText(row);
+}
+
+void RelayTaskControl::onPullReceiveFailed(const QString& message)
+{
+    // 只在"已经等到对方接受、正在收"的阶段认领：更早的失败还没轮到这一项，
+    // 更晚的（队列跑完之后收到的）是常驻接收自己的事。
+    if (!running_ || mode_ != Mode::kPull || pullRow_ < 0 || !pullWaitingLanding_) {
+        return;
+    }
+    // 这一项没拿到就继续下一项——不推进的话队列会永远停在这一格，用户以为
+    // "卡住了"。
+    advancePull(kFailed, message);
+}
+
 void RelayTaskControl::stopBatch()
 {
     if (!running_) {
         return;
     }
-    stopping_ = true;
+
+    if (mode_ == Mode::kPull) {
+        stopping_ = true;
+        for (int i = 0; i < rows_.size(); ++i) {
+            if (rows_[i].status == kWait) {
+                setStatus(i, kCancelled);
+            }
+        }
+        updateSummary();
+        if (pullRow_ < 0) {
+            finishBatch(false);
+            return;
+        }
+        // 在飞的那一项硬取消。取回没有 taskId 级的取消，只能把这一路操作整个
+        // 停掉；接收会话随后由 MainWindow 按原设置重建（batchFinished）。
+        if (core_ != nullptr) {
+            core_->cancelCurrent();
+        }
+        return;
+    }
 
     // 还没开始的行现在就标取消：它们不会被发送了。
     for (int i = 0; i < rows_.size(); ++i) {
@@ -457,6 +695,29 @@ void RelayTaskControl::onSessionEnded(bool ok, const QString& summary, const QSt
     }
     Q_UNUSED(ok);
 
+    if (mode_ == Mode::kPull) {
+        // 会话没了：在飞的那一项不会再有答复，排队的也不会。当场收尾，
+        // 否则界面会留一行永远"传输中"（发送那边踩过完全一样的坑）。
+        //
+        // 用户按了「停止」而导致的结束标"已取消"，不是"失败"——两者对用户的
+        // 意思完全不同，后者会让人以为是网络或文件出了问题。
+        const Status inflight = stopping_ ? kCancelled : kFailed;
+        pullRow_ = -1;
+        pullWaitingLanding_ = false;
+        for (int i = 0; i < rows_.size(); ++i) {
+            if (rows_[i].status == kWait) {
+                setStatus(i, kSkipped);
+            } else if (rows_[i].status == kTransing) {
+                setStatus(i, inflight);
+            }
+        }
+        emit logMessage(QStringLiteral("[任务] 会话已结束（%1%2），未完成的项标为%3\n")
+                            .arg(summary, detail.isEmpty() ? QString() : QStringLiteral("：") + detail,
+                                 stopping_ ? QStringLiteral("已取消") : QStringLiteral("失败")));
+        finishBatch(false);
+        return;
+    }
+
     // 会话结束了：**排队的和在跑的都要当场收尾**。
     //
     // 上一版只把排队中的标"已跳过"，在跑的那几路"等它们自己的结论"。
@@ -497,6 +758,11 @@ void RelayTaskControl::onSendTaskProgress(qint64 taskId, quint64 bytesDone, quin
     // 每行一个 tracker：并发时共用一份会把别的任务的速率画到这一行上。
     progressText_[row] = trackers_[row].update(bytesDone, bytesTotal, bytesPerSecond);
     avgText_[row] = trackers_[row].averageText();
+    applyProgressText(row);
+}
+
+void RelayTaskControl::applyProgressText(int row)
+{
     const int viewRow = viewRowOf(row);
     if (viewRow < 0) {
         return;   // 不在当前页：文本已存，切页时 fillRow 会取
@@ -516,13 +782,18 @@ void RelayTaskControl::onRetryFailed()
     }
     // 不检查 sendInFlight()：单文件发送与批次可以并存（数据连接支持多路），
     // 而"批次正在跑"已经由上面的 running_ 挡住了。
-    if (core_ && core_->busy() && !core_->canPreempt()) {
-        emit logMessage(QStringLiteral("[任务] 通道被占用，稍后再试\n"));
-        return;
-    }
-    if (conn_.host.isEmpty()) {
-        emit logMessage(QStringLiteral("[任务] 未连接中继，请先连接\n"));
-        return;
+    //
+    // 取回批次没有 conn_（它搭的是常驻接收会话），所以那两条发送前置检查
+    // 不适用；能不能发起仍然由 pullFileFromPeer 当场判断。
+    if (mode_ == Mode::kSend) {
+        if (core_ && core_->busy() && !core_->canPreempt()) {
+            emit logMessage(QStringLiteral("[任务] 通道被占用，稍后再试\n"));
+            return;
+        }
+        if (conn_.host.isEmpty()) {
+            emit logMessage(QStringLiteral("[任务] 未连接中继，请先连接\n"));
+            return;
+        }
     }
 
     bool any = false;
@@ -545,6 +816,12 @@ void RelayTaskControl::onRetryFailed()
     avgText_.clear();
     updateButtons();
     emit logMessage(QStringLiteral("[任务] 重传失败项\n"));
+    if (mode_ == Mode::kPull) {
+        pullRow_ = -1;
+        pullWaitingLanding_ = false;
+        pullNext();
+        return;
+    }
     fillWindow();
 }
 
@@ -571,6 +848,8 @@ void RelayTaskControl::finishBatch(bool allOk)
     const int total = static_cast<int>(rows_.size());
     running_ = false;
     stopping_ = false;
+    pullRow_ = -1;
+    pullWaitingLanding_ = false;
     active_.clear();
     trackers_.clear();
     updateButtons();

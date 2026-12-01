@@ -183,6 +183,10 @@ void MainWindow::buildLayout()
     sBottom->addWidget(remoteBox_);
     sBottom->setStretchFactor(0, 1);
     sBottom->setStretchFactor(1, 1);
+    sBottom->setChildrenCollapsible(false);
+    // 等分的实际落点在 showEvent：那时才知道真实宽度。这里的 stretchFactor
+    // 只管"之后窗口变宽时按什么比例分"。
+    bottomSplitter_ = sBottom;
 
     auto* sMain = new QSplitter(Qt::Vertical, this);
     sMain->setHandleWidth(2);
@@ -241,26 +245,11 @@ void MainWindow::wireSignals()
                     remoteExplorer_->applyRemoteEntries(false, false, QStringLiteral("当前不能取回（会话不可用或正在传输）"), {});
                 }
             });
+    // 解包结论只写日志：谁在等这一份（取回批次的那一行）由 RelayTaskControl
+    // 自己认领——它那边的 row.isDir 与目录名对得上才算数。
     connect(core_, &relayer::app::CoreService::archiveExtracted, this,
             [this](bool ok, const QString& dir, const QString& detail) {
-                if (ok) {
-                    log_->appendLog(QStringLiteral("[取回] 已解包到 %1\n").arg(dir));
-                    // 行级下载的"目录行"：包解开才算落地（包本身已被删）。
-                    // 目录名与行名一致才算这一行的（见 fileReceived 的说明）。
-                    if (downloadWaiting_ && downloadIndex_ >= 0 && downloadIndex_ < downloads_.size()) {
-                        const auto job = downloads_.at(downloadIndex_);
-                        if (QFileInfo(dir).fileName() == job.name) {
-                            finishDownloadStep();
-                        }
-                    }
-                } else {
-                    log_->appendLog(QStringLiteral("[取回] %1\n").arg(detail));
-                    // 解包失败：包还在接收目录，这一行算"取到了但没解开"，
-                    // 不该卡住整个队列。
-                    if (downloadWaiting_) {
-                        finishDownloadStep();
-                    }
-                }
+                log_->appendLog(ok ? QStringLiteral("[取回] 已解包到 %1\n").arg(dir) : QStringLiteral("[取回] %1\n").arg(detail));
             });
     connect(core_, &relayer::app::CoreService::remotePullFinished, this, &MainWindow::onRemotePullFinished);
 
@@ -398,34 +387,17 @@ void MainWindow::wireSignals()
         // 常驻接收继续等下一个文件；重置空闲提示，让"等待文件……"
         // 再出现一次，用户才知道会话还活着。
         idleProgressLogged_ = false;
-
-        // 对照表的行级下载：这一份是刚才那一行要的东西吗？
-        // 只按"名字对得上"认领——队列表不可能知道来源，但名字不符
-        // 就说明这是别人推来的文件，队列继续等自己那份。
-        if (!downloadWaiting_ || downloadIndex_ < 0 || downloadIndex_ >= downloads_.size()) {
-            return;
-        }
-        const auto job = downloads_.at(downloadIndex_);
-        const QFileInfo got(targetPath);
-        if (got.fileName() != job.name) {
-            return;
-        }
-        log_->appendLog(QStringLiteral("[下载] %1：已落到 %2\n").arg(job.name, got.absolutePath()));
-        finishDownloadStep();
+        // 取回批次里"这一份是不是那一行要的"由 RelayTaskControl 按名字认领，
+        // 这里不掺和——它那边有行上下文，这里只有一条路径。
     });
     connect(core_, &relayer::app::CoreService::receiveFailed, this, [this](const QString& message) {
         // 常驻接收下的单次失败：会话还活着（id 不变），原地继续等。
         // 这不是操作结束，只记一条日志；操作结束（要重连、换 id）
         // 走 operationFinished 那条路。
+        //
+        // 取回批次里的这一项算失败并继续下一项，同样由 RelayTaskControl 处理。
         log_->appendLog(QStringLiteral("%1（会话保持，继续等待下一个文件）\n").arg(message));
         idleProgressLogged_ = false;
-
-        // 行级下载在等一份文件时失败：这一行算失败，继续下一行。
-        // 不推进的话队列会永远停在这一格，用户以为"卡住了"。
-        if (downloadWaiting_) {
-            log_->appendLog(QStringLiteral("[下载] 这一项没收到，继续下一项\n"));
-            finishDownloadStep();
-        }
     });
 }
 
@@ -987,126 +959,48 @@ void MainWindow::onRemoteCheckMetaFinished(bool ok, const QString& summary, cons
     issueNextCheckGroup();
 }
 
-// 对照表右键"下载到本地目录"：把每行在 peer:relDir 下的 name 取回来，
-// 落到该行的本地目录。是"发送到对端"的逆操作。
+// 下载（取回）的统一入口：拖拽、对照表右键都到这里。
 //
-// 与"检查远端"同构：本控件只给行数据，网络动作在这里逐行发起。差别是
-// 这里的每一步要等**文件落地**才算完（只等应答会被对端以"正忙"拒掉）。
+// 执行体在「传输任务」窗口（RelayTaskControl::startDownloads），不在这里：
+// 上传与下载必须是同一个界面、同一张表，否则用户遇到的就是"一个方向有窗口、
+// 另一个方向只有一行日志"。协议上的串行约束由那边保证（一次只允许一个取回
+// 在飞）。
 void MainWindow::onDownloadRequested(const relayer::app::RelayTaskItems& items)
 {
     if (!core_->busy()) {
+        // 下载搭的是常驻接收会话：没有它就没有可用的 id 去取文件。
         QMessageBox::warning(this, QStringLiteral("提示"),
                              QStringLiteral("请先连接中继——下载要靠常驻接收会话，"
                                             "新开连接会把本机 id 换掉。"));
         return;
     }
-    if (downloadIndex_ >= 0) {
-        log_->appendLog(QStringLiteral("[下载] 上一批还没跑完，请等它结束\n"));
+    if (taskControl_->isRunning()) {
+        QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("有任务正在进行，请等它结束"));
+        return;
+    }
+    if (items.isEmpty()) {
         return;
     }
 
-    const QString defaultPeer = connector_->currentPeerId();
-    downloads_.clear();
-    for (const auto& it : items) {
-        if (it.name.isEmpty()) {
-            continue;
-        }
-        const QString peer = it.peerId.isEmpty() ? defaultPeer : it.peerId;
-        if (peer.isEmpty()) {
-            log_->appendLog(QStringLiteral("[下载] %1：没有指定对端，跳过\n").arg(it.name));
-            continue;
-        }
-
-        DownloadJob job;
-        job.peer = peer;
-        job.name = it.name;
-        job.isDir = it.isDir;
-        // 目标路径与发送走同一份拼接规则（app/model/PathText.h）。
-        //
-        // 别再自己 `replace('\\','/')` 再 trim 首尾斜杠：老代码连开头的
-        // '/' 都剥掉，把绝对路径打成了相对的，落点从 `D:/photos/a.jpg`
-        // 变成"接收目录/photos/a.jpg"。
-        job.relPath = relayer::app::joinRemotePath(it.relDir, it.name);
-
-        // 落点：行里写了本地目录、且它确实存在 → 就落在那儿（v1 语义）。
-        // 不存在则退回全局接收目录——下落点由接收方决定，不能凭一行
-        // 手填的路径就去建一整套目录树。
-        if (!it.localDir.isEmpty()) {
-            const QFileInfo dirInfo(it.localDir);
-            if (dirInfo.isDir()) {
-                job.into = dirInfo.absoluteFilePath();
-            } else {
-                log_->appendLog(QStringLiteral("[下载] %1：本地目录不存在（%2），改落接收目录\n").arg(it.name, it.localDir));
-            }
-        }
-        downloads_.append(job);
-    }
-
-    if (downloads_.isEmpty()) {
-        return;
-    }
-    downloadIndex_ = 0;
-    downloadWaiting_ = false;
-    log_->appendLog(QStringLiteral("[下载] 开始 %1 项（逐项串行，等落地再发下一项）\n").arg(downloads_.size()));
-    nextDownload();
+    taskControl_->setWindowTitle(QStringLiteral("传输任务（取回）"));
+    taskControl_->startDownloads(items, connector_->currentPeerId());
+    // 与发送同一个唤起点：用户拖完就该看见那一批在跑。非模态，不挡主界面。
+    taskControl_->show();
+    taskControl_->raise();
+    taskControl_->activateWindow();
 }
 
-void MainWindow::nextDownload()
-{
-    while (downloadIndex_ >= 0 && downloadIndex_ < downloads_.size()) {
-        const auto& job = downloads_.at(downloadIndex_);
-        if (core_->pullFileFromPeer(job.peer, job.relPath, job.isDir, job.into)) {
-            return;   // 等 onRemotePullFinished
-        }
-        log_->appendLog(QStringLiteral("[下载] %1：当前无法发起取回（会话不可用或正忙）\n").arg(job.name));
-        ++downloadIndex_;
-    }
-
-    if (downloadIndex_ >= 0) {
-        downloadIndex_ = -1;
-        downloadWaiting_ = false;
-        downloads_.clear();
-        log_->appendLog(QStringLiteral("[下载] 结束\n"));
-    }
-}
-
-// 当前这一项有着落了（收到 / 解包完成 / 失败）：推进一格。
-void MainWindow::finishDownloadStep()
-{
-    if (downloadIndex_ < 0) {
-        return;
-    }
-    downloadWaiting_ = false;
-    ++downloadIndex_;
-    nextDownload();   // 结束时它会清队列并把 index 归 -1
-}
-
+// 取回的答复。批次里的那一项由 RelayTaskControl 认领并写进任务表；这里
+// 只处理**面板上的单次取回**（右键「传输（下载到接收目录）」），给它留一条
+// 日志——否则点完菜单什么也看不见。
 void MainWindow::onRemotePullFinished(bool ok, const QString& summary)
 {
-    // 队列在跑时，这条应答属于队首那一项——面板下载的应答不会混进来
-    // （同一时刻只允许一个取回请求在飞，队列占着它）。
-    if (downloadIndex_ >= 0 && downloadIndex_ < downloads_.size()) {
-        // 值拷贝：finishDownloadStep 可能清空队列，引用会悬空。
-        const auto job = downloads_.at(downloadIndex_);
-        if (ok) {
-            // 只是"对方接受了"，文件还在路上。此时发下一项会被对端以
-            // "正忙"拒掉，所以必须等 fileReceived / archiveExtracted。
-            downloadWaiting_ = true;
-            log_->appendLog(QStringLiteral("[下载] %1：对方已接受，等待接收…\n").arg(job.name));
-            return;
-        }
-        // summary 常常已经是一句以"对端…"开头的话（"对端没有这个文件"）。
-        // 再套一层"对端没能给出（…）"会读成两句互相嵌套的废话。
-        const QString why =
-            summary.startsWith(QStringLiteral("对端")) ? summary : QStringLiteral("对端没能给出（%1）").arg(summary);
-        log_->appendLog(QStringLiteral("[下载] %1：%2\n").arg(job.name, why));
-        finishDownloadStep();
-        return;
+    if (taskControl_->isRunning()) {
+        return;   // 正在跑批次：这一条是它的，别在日志里说两遍
     }
-
     if (ok) {
-        // 只是"对方接受了"。落点由接收路径报（[接收完成] 那一行），
-        // 这里别写文件名——它还不知道文件会不会被改名。
+        // 只是"对方接受了"。落点由接收路径报（[接收完成] 那一行），这里别写
+        // 文件名——它还不知道文件会不会被改名。
         log_->appendLog(QStringLiteral("[取回] %1，文件将落到接收目录\n").arg(summary));
     } else {
         log_->appendLog(QStringLiteral("[取回] 失败：%1\n").arg(summary));
@@ -1237,6 +1131,9 @@ void MainWindow::sendBatch(const relayer::app::RelayTaskItems& items, const rela
 {
     // 批次直接搭在常驻会话上发（不新建连接 → id 不变，接收也不中断），
     // 所以不再需要"接收让位"。
+    // 标题随方向变：取回那批会把标题改成「传输任务（取回）」，发送时要拨回来，
+    // 否则发完一批下载之后再发送，窗口标题还写着"取回"。
+    taskControl_->setWindowTitle(QStringLiteral("传输任务"));
     taskControl_->startTasks(items, conn, defaultPeerId);
 
     // 唤起任务窗口：它是独立对话框（v1 的形态），关掉之后不会自己再出现，
@@ -1459,6 +1356,44 @@ void MainWindow::promptOverwriteThenSend()
         return;
     }
     sendBatch(kept, preCheckConn_, preCheckDefaultPeer_);
+}
+
+void MainWindow::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+
+    // 首次显示时把"本地 | 远端"摆成等分。
+    //
+    // 为什么不在 buildLayout 里 setSizes：那一刻 splitter 的真实宽度还没算出来
+    // （布局要等 show），用假宽度算出的两半会在首次 resize 时按各自的 sizeHint
+    // 重新分配——两个面板的标题与内容宽度不同，结果还是歪的。
+    //
+    // 用 0ms 定时器而不是在这里直接摆：showEvent 里拿到的是顶层窗口的
+    // 初始几何，最大化/还原的最终尺寸在这一轮布局激活之后才定下来。
+    if (bottomSplitEvened_ || bottomSplitter_ == nullptr) {
+        return;
+    }
+    QTimer::singleShot(0, this, [this] { applyEvenBottomSplit(); });
+}
+
+void MainWindow::applyEvenBottomSplit(int attempt)
+{
+    if (bottomSplitEvened_ || bottomSplitter_ == nullptr) {
+        return;
+    }
+    const int total = bottomSplitter_->width();
+    if (total <= 0) {
+        // 布局还没算出宽度：隔一拍再试。限次而不是无限重排——真出问题时
+        // 留个明确的停止点，别在事件循环里排一条永远不结束的队。
+        if (attempt < 20) {
+            QTimer::singleShot(10, this, [this, attempt] { applyEvenBottomSplit(attempt + 1); });
+        }
+        return;
+    }
+    bottomSplitEvened_ = true;
+    const int usable = total - bottomSplitter_->handleWidth();
+    const int half = usable / 2;
+    bottomSplitter_->setSizes({half, usable - half});
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
