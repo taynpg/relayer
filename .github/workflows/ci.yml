@@ -12,10 +12,6 @@ on:
   push:
     tags:
       - "v*"
-    # TEMP-DIAG：临时让 main 也跑，只跑打包那一段，用来定位打包步骤失败的原因。
-    # 定位完连同下面"构建 + 测试"的 if 一起删掉（项目口径是"只在 tag 跑"）。
-    branches:
-      - main
   workflow_dispatch:
 
 # 同一 tag 不会被并发触发两次；手动触发时允许替换前一次
@@ -87,9 +83,6 @@ jobs:
           clang-format --dry-run --Werror "${files[@]}"
 
       - name: 构建 + 测试（Release，-WERROR）
-        # TEMP-DIAG：main 上的诊断轮跳过这一步（打包那次自己会全量构建一遍），
-        # 省掉几分钟。tag 上照旧跑。
-        if: github.ref_type == 'tag'
         run: |
           MSYS2_ROOT="$(cygpath -m /clang64)"
           echo "工具链根目录: $MSYS2_ROOT"
@@ -123,15 +116,6 @@ jobs:
       #
       # 这一步同时产出安装包（NSIS）与绿色版 zip，两者版本与 commit 标记一致。
       #
-      # TEMP-DIAG：把实际路径打成 warning，公开 API 就能读到（结论出来就删）。
-      - name: 环境自检（诊断用）
-        run: |
-          MSYS2_ROOT="$(cygpath -m /clang64)"
-          printf '::warning::msys2-root=%s\n' "$MSYS2_ROOT"
-          printf '::warning::which-python=%s\n' "$(cygpath -m "$(command -v python)")"
-          printf '::warning::cmake=%s\n' "$(ls /clang64/bin/cmake.exe 2>&1)"
-          printf '::warning::windeployqt=%s\n' "$(ls /clang64/bin/windeployqt.exe 2>&1)"
-
       # 输出同时落一份 pack.log：失败时下一步会把它转成 annotation。
       #
       # MSYS2_ROOT 用 cygpath 现算：这是脚本判断"工具链在哪"的唯一依据，
