@@ -50,11 +50,12 @@ jobs:
       run:
         shell: msys2 {0}
     env:
-      # 正斜杠：下面要拼成 "$MSYS2_ROOT/bin/python.exe" 交给 bash 执行，
-      # 反斜杠在 bash 里会被当转义。cmake 两种写法都认。
-      MSYS2_ROOT: C:/msys64/clang64
       # GUI 用例（gui_widgets）没有真实屏幕
       QT_QPA_PLATFORM: offscreen
+      # 注意：不要在这里写死 MSYS2 的 Windows 路径。runner 上 MSYS2 装在哪儿
+      # 由镜像决定，写死 C:\msys64\clang64 会在装到别处时静默指空目录——表现
+      # 是"工具链缺文件"（cmake/ninja/windeployqt 全都找不到），而它们就在
+      # /clang64/bin 里。每步用 cygpath 从运行环境实时算。
     steps:
       - uses: actions/checkout@v4
 
@@ -90,6 +91,8 @@ jobs:
         # 省掉几分钟。tag 上照旧跑。
         if: github.ref_type == 'tag'
         run: |
+          MSYS2_ROOT="$(cygpath -m /clang64)"
+          echo "工具链根目录: $MSYS2_ROOT"
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$MSYS2_ROOT" \
@@ -120,24 +123,24 @@ jobs:
       #
       # 这一步同时产出安装包（NSIS）与绿色版 zip，两者版本与 commit 标记一致。
       #
-      # TEMP-DIAG：确认 python 到底是哪一个（结论出来就删）。
+      # TEMP-DIAG：把实际路径打成 warning，公开 API 就能读到（结论出来就删）。
       - name: 环境自检（诊断用）
         run: |
-          printf '::warning::which-python=%s\n' "$(command -v python || echo none)"
-          "$MSYS2_ROOT/bin/python.exe" -c "import os,sys; print('os.name=', os.name, 'exe=', sys.executable)"
-          ls -l "$MSYS2_ROOT/bin/python.exe" "$MSYS2_ROOT/bin/cmake.exe" "$MSYS2_ROOT/bin/windeployqt.exe" || true
+          MSYS2_ROOT="$(cygpath -m /clang64)"
+          printf '::warning::msys2-root=%s\n' "$MSYS2_ROOT"
+          printf '::warning::which-python=%s\n' "$(cygpath -m "$(command -v python)")"
+          printf '::warning::cmake=%s\n' "$(ls /clang64/bin/cmake.exe 2>&1)"
+          printf '::warning::windeployqt=%s\n' "$(ls /clang64/bin/windeployqt.exe 2>&1)"
 
       # 输出同时落一份 pack.log：失败时下一步会把它转成 annotation。
       #
-      # 必须显式用 clang64 的 native python：msys2 的 /usr/bin/python 是 POSIX
-      # 语义，`Path("C:/msys64/clang64/bin/cmake.exe").is_file()` 在它眼里一律
-      # False（它把 C:/... 当相对路径），脚本就会报"工具链缺文件"，而
-      # cmake/ninja/windeployqt 明明都在。这个坑只在 CI 上出现——本机敲
-      # `python` 命中的通常就是 clang64 那个。
+      # MSYS2_ROOT 用 cygpath 现算：这是脚本判断"工具链在哪"的唯一依据，
+      # 写死一个猜测的 Windows 路径会让它去翻一个空目录。
       - name: 打包（安装包 + 绿色版 zip）
         run: |
           set -o pipefail
-          "$MSYS2_ROOT/bin/python.exe" -u Script/PackBuild.py --release --pack --yes --no-clean 2>&1 | tee pack.log
+          export MSYS2_ROOT="$(cygpath -m /clang64)"
+          python -u Script/PackBuild.py --release --pack --yes --no-clean 2>&1 | tee pack.log
 
       # 打包失败时把日志末尾转成 annotation：Actions 的完整日志要登录才能
       # 下载，annotation 走公开的 check-runs API 就能读到，够定位。
