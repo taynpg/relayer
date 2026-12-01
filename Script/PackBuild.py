@@ -26,10 +26,12 @@
         `Script/msys2_deps.py` 的等价实现——CI 上没有 msys2Pack）
       → 拷 licenses（本项目 LICENSE + Qt LGPL + third_party 里找得到的）
       → makensis 出安装包
+      → 把绿色目录压成 zip
 
 产物：
     build-pack-release/bin/      可独立分发的目录（整个拷走就能跑）
     build-pack-release/relayer-setup-x64-v<版本>-<release|dev>-<commit>.exe
+    build-pack-release/relayer-portable-x64-v<版本>-<release|dev>-<commit>.zip
 """
 
 import argparse
@@ -38,6 +40,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -453,8 +456,8 @@ def find_makensis() -> Path:
         "  或到 https://nsis.sourceforge.io/ 下载；装在非默认目录时用环境变量 MAKENSIS 指定。")
 
 
-def pack(build_dir: Path, tc: Toolchain, is_release: bool) -> Path:
-    print(f"[pack 1/5] 查找产物")
+def pack(build_dir: Path, tc: Toolchain, is_release: bool) -> tuple[Path, Path]:
+    print(f"[pack 1/6] 查找产物")
     exes = find_exes(build_dir)
     gui_exe = exes[GUI_EXE]
     bin_dir = gui_exe.parent
@@ -462,17 +465,17 @@ def pack(build_dir: Path, tc: Toolchain, is_release: bool) -> Path:
     for name, path in exes.items():
         print(f"    {name}: {path.stat().st_size if not DRY_RUN else 0} 字节")
 
-    print("[pack 2/5] windeployqt 部署 Qt 运行库")
+    print("[pack 2/6] windeployqt 部署 Qt 运行库")
     run([tc.windeployqt, "--release" if is_release else "--debug", gui_exe],
         "windeployqt", raw_console=True)
 
-    print("[pack 3/5] 收集 clang64 运行库")
+    print("[pack 3/6] 收集 clang64 运行库")
     collect_runtime_deps(tc, [exes[n] for n in (GUI_EXE, *(n for n in OTHER_EXES if n in exes))])
 
-    print("[pack 4/5] 拷贝 licenses")
+    print("[pack 4/6] 拷贝 licenses")
     copy_licenses(tc, bin_dir)
 
-    print("[pack 5/5] 生成安装包")
+    print("[pack 5/6] 生成安装包")
     version = parse_version()
     commit = git_commit()
     build_mark = "release" if is_release else "dev"
@@ -491,7 +494,40 @@ def pack(build_dir: Path, tc: Toolchain, is_release: bool) -> Path:
     ], "makensis", raw_console=True)
 
     setup = build_dir / f"relayer-setup-x64-v{version}-{build_mark}-{commit}.exe"
-    return setup
+
+    print("[pack 6/6] 生成绿色版 zip")
+    portable = make_portable_zip(bin_dir, build_dir, version, build_mark, commit)
+    return setup, portable
+
+
+def make_portable_zip(bin_dir: Path, build_dir: Path, version: str, build_mark: str, commit: str) -> Path:
+    """把绿色目录压成单个 zip。
+
+    顶层带一个版本目录（`relayer-v2.0.0/`）：解压出来是一整份，不会散在
+    下载目录里。压缩用 deflate 的默认档——Qt 的 DLL 压得动大半，再往上
+    提档只多花时间、体积几乎不变。
+    """
+    out = build_dir / f"relayer-portable-x64-v{version}-{build_mark}-{commit}.zip"
+    if DRY_RUN:
+        print(f"[DRY-RUN] zip {bin_dir} -> {out}")
+        return out
+
+    top = f"relayer-v{version}"
+    files = sorted(p for p in bin_dir.rglob("*") if p.is_file())
+    if not files:
+        die(f"{bin_dir} 是空的，没什么可压的")
+
+    if out.exists():
+        out.unlink()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for path in files:
+            # as_posix()：zip 内路径分隔符必须是正斜杠，Windows 的反斜杠
+            # 在部分解压工具里会被当成文件名字符。
+            zf.write(path, f"{top}/{path.relative_to(bin_dir).as_posix()}")
+
+    raw = sum(p.stat().st_size for p in files)
+    print(f"    {len(files)} 个文件  {raw / 1048576:.1f} MiB -> {out.stat().st_size / 1048576:.1f} MiB")
+    return out
 
 
 # ============================ 入口 ============================
@@ -545,8 +581,9 @@ def main(argv: list[str] | None = None) -> None:
     build_dir = build(tc, is_release, do_clean)
 
     if do_pack:
-        setup = pack(build_dir, tc, is_release)
-        print(f"\n安装包: {setup}")
+        setup, portable = pack(build_dir, tc, is_release)
+        print(f"\n安装包  : {setup}")
+        print(f"绿色版  : {portable}")
         print(f"绿色目录: {build_dir / 'bin'}")
     else:
         print(f"\n构建完成: {build_dir / 'bin'}")

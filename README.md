@@ -24,7 +24,8 @@
 
 CI 只在打 tag 时运行（`v*`），也支持手动触发。只有一条线：Windows / MSYS2
 clang64，跑格式检查、`-WERROR` 构建、全部 `ctest`，然后用
-`Script/PackBuild.py` 出安装包与绿色目录（作为 artifact 上传）。
+`Script/PackBuild.py` 出安装包与绿色版 zip，两者挂到该 tag 的 Release 上
+（手动触发没有 tag 可挂，只作为 artifact 上传）。
 
 ## 路线
 
@@ -132,7 +133,7 @@ Windows（MSYS2 clang64）下的完整依赖安装见 [`CONTRIBUTING.md`](CONTRI
 
 ### 打包（Windows / MSYS2 clang64）
 
-一键构建 + 打包，产物是可直接分发的绿色目录与 NSIS 安装包：
+一键构建 + 打包，产物是可直接分发的绿色目录、绿色版 zip 与 NSIS 安装包：
 
 ```bash
 python Script/PackBuild.py                            # 交互式，逐项问
@@ -142,6 +143,7 @@ python Script/PackBuild.py --release --pack --yes     # 无人值守（CI 走这
 | 产物 | 说明 |
 | --- | --- |
 | `build-pack-release/bin/` | 绿色目录，整个拷走就能跑 |
+| `build-pack-release/relayer-portable-x64-v<版本>-<release\|dev>-<commit>.zip` | 绿色目录压成的 zip，解压出 `relayer-v<版本>/` |
 | `build-pack-release/relayer-setup-x64-v<版本>-<release\|dev>-<commit>.exe` | 安装包 |
 
 依赖：MSYS2 clang64（默认 `C:\msys64\clang64`，可用 `--root` 或 `MSYS2_ROOT` 覆盖）、

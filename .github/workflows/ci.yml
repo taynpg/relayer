@@ -4,9 +4,10 @@ name: CI
 #
 # 理由：日常提交频繁，跑完整 CI（Qt 依赖安装 + 完整构建 + 端到端测试 + 打包）
 # 会消耗大量额度与时间，收益却低于本地跑一遍 ctest。tag 是对外的承诺，
-# 在承诺之前做全量验证才有意义。
+# 在承诺之前做全量验证才有意义；承诺的同时把产物发出去。
 #
-# 需要临时验证某个分支时用 workflow_dispatch 手动触发。
+# 需要临时验证某个分支时用 workflow_dispatch 手动触发——那种运行只上传
+# artifact，不创建 Release（没有 tag 可挂）。
 on:
   push:
     tags:
@@ -18,9 +19,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# 只读仓库：不推 commit、不发 Release
+# tag 运行要用它创建 Release 并上传附件。手动触发（无 tag）不会走到那一步，
+# 但权限是 workflow 级的、没法按事件分，所以这里统一给写。
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -64,13 +66,17 @@ jobs:
             mingw-w64-clang-x86_64-qt6-base
             mingw-w64-clang-x86_64-ntldd
 
+      # third_party/ 整目录入库，里面是上游原样代码（asio / catch2 / cereal /
+      # spdlog / xz …）。它们是别人的风格，我们不格式化、也不该因为它们的
+      # 换行方式让发布构建挂掉——所以格式检查只扫本项目的源码目录。
       - name: 格式检查
         run: |
-          mapfile -t files < <(git ls-files '*.cpp' '*.h' '*.hpp')
+          mapfile -t files < <(git ls-files '*.cpp' '*.h' '*.hpp' ':!third_party/**')
           if [ ${#files[@]} -eq 0 ]; then
             echo "没有 C++ 源文件，跳过"
             exit 0
           fi
+          echo "检查 ${#files[@]} 个文件"
           clang-format --dry-run --Werror "${files[@]}"
 
       - name: 构建 + 测试（Release，-WERROR）
@@ -83,22 +89,61 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
 
+      # windows-2022 预装 NSIS；万一镜像变了就装一个，别让发布卡在打包最后一步。
+      - name: 确认 makensis 可用
+        shell: pwsh
+        run: |
+          $candidates = @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($found) {
+            Write-Host "makensis: $found"
+            & $found /VERSION
+            exit 0
+          }
+          Write-Host "镜像里没有 NSIS，安装一个"
+          choco install nsis -y --no-progress
+          if (-not (Test-Path $candidates[0])) { throw "NSIS 安装失败：$($candidates[0]) 仍不存在" }
+          & $candidates[0] /VERSION
+
       # 打包用的构建目录与上面那份分开：安装包里不该出现测试可执行文件，
       # 所以打包那次是 -DRELAYER_BUILD_TESTS=OFF（脚本里写死）。宁可多编
       # 一遍，也不要靠"打包前删掉 *_test.exe"这种容易忘的清扫。
-      - name: 打包（绿色目录 + 安装包）
+      #
+      # 这一步同时产出安装包（NSIS）与绿色版 zip，两者版本与 commit 标记一致。
+      - name: 打包（安装包 + 绿色版 zip）
         run: python Script/PackBuild.py --release --pack --yes --no-clean
 
-      - name: 上传安装包
+      - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: relayer-setup-windows-x64
-          path: build-pack-release/relayer-setup-*.exe
+          name: relayer-windows-x64
+          path: |
+            build-pack-release/relayer-setup-*.exe
+            build-pack-release/relayer-portable-*.zip
           if-no-files-found: error
 
-      - name: 上传绿色目录
-        uses: actions/upload-artifact@v4
-        with:
-          name: relayer-portable-windows-x64
-          path: build-pack-release/bin/
-          if-no-files-found: error
+      # 发布说明按 tag 名取文件：.github/release-notes/<tag>.md。
+      # 找不到就失败——宁可让发布停在这里，也不要发一个正文是空的 Release。
+      - name: 发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = ".github/release-notes/$tag.md"
+          if (-not (Test-Path $notes)) { throw "缺少发布说明：$notes" }
+
+          $assets = @(Get-ChildItem "build-pack-release/relayer-setup-*.exe", "build-pack-release/relayer-portable-*.zip" |
+                      ForEach-Object { $_.FullName })
+          if ($assets.Count -ne 2) { throw "附件应为 2 个（安装包 + zip），实际 $($assets.Count) 个" }
+          $assets | ForEach-Object { Write-Host "附件: $_" }
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release 已存在，覆盖附件"
+            gh release upload $tag $assets --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag $assets --title "relayer $tag" --notes-file $notes --verify-tag --repo $env:GITHUB_REPOSITORY
+          }
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json url,assets
