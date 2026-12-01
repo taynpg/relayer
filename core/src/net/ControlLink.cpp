@@ -164,8 +164,9 @@ void ControlLink::Reply::send(Frame answer) const
     }
 
     // 投回 io 线程：调用方通常在工作线程上（打包/解压/哈希刚跑完）。
-    asio::post(link->ctx_, [link, peer = state_->peerId, index = state_->requestIndex,
-                            frame = std::move(answer)]() mutable { link->sendAnswer(peer, index, std::move(frame)); });
+    asio::post(link->ctx_, [link, peer = state_->peerId, index = state_->requestIndex, frame = std::move(answer)]() mutable {
+        link->sendAnswer(peer, index, std::move(frame));
+    });
 }
 
 bool ControlLink::Reply::answered() const noexcept

@@ -23,8 +23,8 @@ struct RemoteMeta {
     bool exists = false;
     bool isDir = false;
     std::uint64_t size = 0;
-    std::int64_t mtime = 0;        // Unix epoch 秒
-    std::string fingerprint;       // IFileStore::quickFingerprint；空 = 没算/读失败
+    std::int64_t mtime = 0;    // Unix epoch 秒
+    std::string fingerprint;   // IFileStore::quickFingerprint；空 = 没算/读失败
 };
 
 // 单次请求的路径数上限。
