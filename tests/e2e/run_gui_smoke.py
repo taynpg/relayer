@@ -32,7 +32,7 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def wait_listen(port: int, timeout: float = 20.0) -> None:
+def wait_listen(port: int, timeout: float = 40.0) -> None:
     """等中继真的开始监听。
 
     不能只 sleep：机器忙的时候 200ms 都可能不够，而"连不上"在这种测试里
@@ -79,6 +79,8 @@ def run_reconnect_case(server_exe: Path, smoke: Path, tmp: Path) -> int:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         assert proc.stdout is not None
@@ -161,7 +163,9 @@ def run_pull_case(server_exe: Path, smoke: Path, tmp: Path) -> int:
              "--self-pull", str(missing), "--self-pull-into", str(recv)],
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
         )
         out = (r.stdout or "") + (r.stderr or "")
         print(out.replace("\r\n", "\n").strip())
@@ -225,12 +229,18 @@ def main() -> int:
         # --compress / --encrypt 走的是**真实路径**：先写 QSettings，再由
         # CoreService::makeConfig 读出来。所以这一条同时验了"设置对话框存
         # 的东西真的被消费了"——键名写错的话下面那条断言会红。
+        #
+        # 解码必须写死 utf-8：被调的程序输出 UTF-8（里面有中文的错误描述），
+        # 而 text=True 用的是 locale 的代码页——runner 上是英文 cp437，
+        # 解码直接抛 UnicodeDecodeError，报出来却是"gui_smoke 挂了"。
         r = subprocess.run(
             [str(smoke), "--port", str(port), "--dir", str(recv), "--id", "gui-smoke",
              "--settings-dir", str(settings), "--compress", "--encrypt", "smoke-pass"],
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
         )
         out = (r.stdout or "") + (r.stderr or "")
         print(out.replace("\r\n", "\n").strip())

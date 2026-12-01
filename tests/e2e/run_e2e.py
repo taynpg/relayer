@@ -1146,7 +1146,8 @@ def pack_unpack(workdir: Path, bin_dir: Path) -> None:
     (src / "nested" / "b.bin").write_bytes(b"beta!")
 
     archive = workdir / "out.tar.xz"
-    packed = subprocess.run([str(exe), "pack", str(archive), str(src)], capture_output=True, text=True, timeout=60)
+    packed = subprocess.run([str(exe), "pack", str(archive), str(src)], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=60)
     expect_eq(packed.returncode, 0, f"pack 应当成功：{packed.stderr}")
     expect(archive.exists(), "没生成包文件")
 
@@ -1158,7 +1159,8 @@ def pack_unpack(workdir: Path, bin_dir: Path) -> None:
     expect("sub/empty" in names, f"空目录没进包：{names}")
 
     shutil.rmtree(src)
-    unpacked = subprocess.run([str(exe), "unpack", str(archive)], capture_output=True, text=True, timeout=60)
+    unpacked = subprocess.run([str(exe), "unpack", str(archive)], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60)
     expect_eq(unpacked.returncode, 0, f"unpack 应当成功：{unpacked.stderr}")
 
     expect((src / "a.txt").read_bytes() == b"alpha", "a.txt 内容不一致")
