@@ -389,7 +389,13 @@ TEST_CASE("pump respects maxReadInFlight", "[transfer][sender]")
     //
     // 注意"读完"不等于"腾出窗口"：块从 reading_ 移到 ready_ 之后仍然是
     // in-flight（等 ACK）。所以要先 ACK 掉这 4 块，窗口才真的有位置。
-    REQUIRE(drainUntil(sender, 4).size() == 4);
+    //
+    // 断言用 >= 而不是 ==：上面那次 pump 完全可能在两次调用之间已经读完
+    // 一块，于是补交了第 5 块，而 takeReadyChunks() 会把就绪的**全部**给出来
+    // ——drainUntil 就会收到 5 个。这条曾经写成 ==4，实测 15 轮红一次
+    // （读盘改成复用流、变快之后更容易撞上）。这里要锁的是"名额确实腾出来了、
+    // 能继续往下走"，具体是 4 还是 5 由线程时序决定，不是本用例的事。
+    REQUIRE(drainUntil(sender, 4).size() >= 4);
     (void)sender.pump(inlinePost());
     INFO("又提交一轮之后在跑的读盘任务 " << sender.pendingReads());
     REQUIRE(sender.pendingReads() <= 4);
