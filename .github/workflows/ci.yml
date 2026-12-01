@@ -12,6 +12,10 @@ on:
   push:
     tags:
       - "v*"
+    # TEMP-DIAG：临时让 main 也跑一次，用来定位打包步骤在 CI 上失败的原因。
+    # 定位完删掉这一段（项目口径是"只在 tag 跑"）。
+    branches:
+      - main
   workflow_dispatch:
 
 # 同一 tag 不会被并发触发两次；手动触发时允许替换前一次
@@ -110,8 +114,27 @@ jobs:
       # 一遍，也不要靠"打包前删掉 *_test.exe"这种容易忘的清扫。
       #
       # 这一步同时产出安装包（NSIS）与绿色版 zip，两者版本与 commit 标记一致。
+      #
+      # 输出同时落一份 pack.log：失败时下一步会把它转成 annotation。
       - name: 打包（安装包 + 绿色版 zip）
-        run: python Script/PackBuild.py --release --pack --yes --no-clean
+        run: |
+          set -o pipefail
+          python -u Script/PackBuild.py --release --pack --yes --no-clean 2>&1 | tee pack.log
+
+      # 打包失败时把日志末尾转成 annotation：Actions 的完整日志要登录才能
+      # 下载，annotation 走公开的 check-runs API 就能读到，够定位。
+      - name: 打包失败诊断
+        if: failure()
+        run: |
+          if [ -f pack.log ]; then
+            echo "===== pack.log 末尾 40 行 ====="
+            tail -40 pack.log
+            tail -40 pack.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          else
+            printf '::error::pack.log 不存在：脚本在启动阶段就退出了\n'
+          fi
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
