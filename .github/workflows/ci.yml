@@ -12,10 +12,6 @@ on:
   push:
     tags:
       - "v*"
-    # TEMP-DIAG：临时让 main 也跑一次，用来定位打包步骤在 CI 上失败的原因。
-    # 定位完删掉这一段（项目口径是"只在 tag 跑"）。
-    branches:
-      - main
   workflow_dispatch:
 
 # 同一 tag 不会被并发触发两次；手动触发时允许替换前一次

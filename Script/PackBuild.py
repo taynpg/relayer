@@ -560,10 +560,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def fix_console_encoding() -> None:
+    """让中文输出不因终端代码页而崩。
+
+    Windows 终端代码页决定 sys.stdout 的编码：中文系统是 cp936（编得了中文），
+    英文系统是 cp437/cp1252（编不了）。后者下本脚本第一句带中文的 print 就抛
+    UnicodeEncodeError——在 CI 上表现为"打包步骤莫名失败、日志停在一条分隔线
+    后面"，本地永远复现不了（本机是中文代码页）。
+
+    能编码中文就什么都不改（本地控制台照旧）；编不了才切 UTF-8，并让个别
+    编不了的字符转义而不是抛异常。MSYS2 的管道与终端都按 UTF-8 解释，
+    所以切过去日志反而读得懂。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        enc = getattr(stream, "encoding", None) or "ascii"
+        try:
+            "项目".encode(enc)
+            stream.reconfigure(errors="backslashreplace")
+        except UnicodeEncodeError:
+            try:
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (AttributeError, ValueError, OSError):
+                pass
+        except (AttributeError, ValueError, OSError, LookupError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> None:
     global DRY_RUN, COLOR
     args = parse_args(argv)
     DRY_RUN = args.dry_run
+    fix_console_encoding()
     if args.no_color or not sys.stdout.isatty():
         COLOR = False
 
