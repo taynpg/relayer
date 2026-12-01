@@ -586,11 +586,28 @@ def fix_console_encoding() -> None:
             pass
 
 
+def require_windows_python() -> None:
+    """挡住"用 MSYS2 的 POSIX python 跑"这种误用。
+
+    MSYS2 里有两个 python：clang64 的 native 版（`$MSYS2_ROOT/bin/python.exe`）
+    和 MSYS 的 POSIX 版（`/usr/bin/python`）。后者的 os.name 是 "posix"，
+    它把 `C:/msys64/...` 当相对路径，`Path.is_file()` 对任何 Windows 绝对
+    路径都返回假——表现是"工具链缺文件"，而 cmake 明明就在那个目录里，
+    很难第一时间往路径语义上想。
+    """
+    if os.name != "nt":
+        die("这个脚本要在 Windows 上用 clang64 的 native python 跑。\n"
+            "  当前是 MSYS2 的 POSIX python（os.name=posix），它认不出 C:/... 这样的\n"
+            "  Windows 绝对路径，会把工具链误判成缺文件。\n"
+            '  改用: "$MSYS2_ROOT/bin/python.exe" Script/PackBuild.py ...')
+
+
 def main(argv: list[str] | None = None) -> None:
     global DRY_RUN, COLOR
     args = parse_args(argv)
     DRY_RUN = args.dry_run
     fix_console_encoding()
+    require_windows_python()
     if args.no_color or not sys.stdout.isatty():
         COLOR = False
 

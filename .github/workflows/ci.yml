@@ -50,7 +50,9 @@ jobs:
       run:
         shell: msys2 {0}
     env:
-      MSYS2_ROOT: C:\msys64\clang64
+      # 正斜杠：下面要拼成 "$MSYS2_ROOT/bin/python.exe" 交给 bash 执行，
+      # 反斜杠在 bash 里会被当转义。cmake 两种写法都认。
+      MSYS2_ROOT: C:/msys64/clang64
       # GUI 用例（gui_widgets）没有真实屏幕
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -118,11 +120,24 @@ jobs:
       #
       # 这一步同时产出安装包（NSIS）与绿色版 zip，两者版本与 commit 标记一致。
       #
+      # TEMP-DIAG：确认 python 到底是哪一个（结论出来就删）。
+      - name: 环境自检（诊断用）
+        run: |
+          printf '::warning::which-python=%s\n' "$(command -v python || echo none)"
+          "$MSYS2_ROOT/bin/python.exe" -c "import os,sys; print('os.name=', os.name, 'exe=', sys.executable)"
+          ls -l "$MSYS2_ROOT/bin/python.exe" "$MSYS2_ROOT/bin/cmake.exe" "$MSYS2_ROOT/bin/windeployqt.exe" || true
+
       # 输出同时落一份 pack.log：失败时下一步会把它转成 annotation。
+      #
+      # 必须显式用 clang64 的 native python：msys2 的 /usr/bin/python 是 POSIX
+      # 语义，`Path("C:/msys64/clang64/bin/cmake.exe").is_file()` 在它眼里一律
+      # False（它把 C:/... 当相对路径），脚本就会报"工具链缺文件"，而
+      # cmake/ninja/windeployqt 明明都在。这个坑只在 CI 上出现——本机敲
+      # `python` 命中的通常就是 clang64 那个。
       - name: 打包（安装包 + 绿色版 zip）
         run: |
           set -o pipefail
-          python -u Script/PackBuild.py --release --pack --yes --no-clean 2>&1 | tee pack.log
+          "$MSYS2_ROOT/bin/python.exe" -u Script/PackBuild.py --release --pack --yes --no-clean 2>&1 | tee pack.log
 
       # 打包失败时把日志末尾转成 annotation：Actions 的完整日志要登录才能
       # 下载，annotation 走公开的 check-runs API 就能读到，够定位。
