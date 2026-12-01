@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "relayer/common/Status.h"
@@ -158,6 +160,18 @@ public:
         // 按原文算——根是对原始内容建的，压缩只是为了少占带宽。这也是它
         // 能随手开关的原因。
         bool compress = false;
+
+        // 复用读流时，隔多久确认一次"源文件还是那个文件"。
+        //
+        // 读盘任务**按线程复用一条已打开的流**（见 StreamEntry 的说明）：每块
+        // open 一次实测 0.21ms，而复用只需 0.002ms 的 seek。复用要防着"传输
+        // 期间文件被换成同名的另一个"，校验靠 stat——但 Windows 上一次 stat
+        // 要 0.9ms（内部四次元数据查询），比 open 还贵。所以校验节流：默认
+        // 500ms 一次，文件被换掉后最多半秒内发现。
+        //
+        // 0 表示每块都校验。给测试用：它把"读着读着文件没了/被换了"变成
+        // 确定性行为，生产里不必这么保守。
+        std::chrono::milliseconds streamRecheck{500};
     };
 
     // 不拥有任何东西；store 与 pool 的生命周期必须覆盖本对象。
@@ -348,6 +362,46 @@ private:
     // 而任务把回调 post 出去之后就把自己算完了。析构返回时队列里可能还躺着
     // 一个捕获 this 的闭包，它执行时对象已经没了——实测就是这么崩的。
     std::shared_ptr<LifetimeGate> gate_ = std::make_shared<LifetimeGate>();
+
+    // ---- 每线程复用一条读流 ----
+    //
+    // 每块都 openRead 一次，实测 open 占 0.21ms / 一次读盘任务 0.55ms，而
+    // seek 只要 0.002ms——也就是说四成的时间花在"把文件重新打开一遍"上，
+    // 真正读数据反而更便宜。文件在一次传输里不该变，所以按线程缓存一条流，
+    // 任务之间只 seek 不 open。
+    //
+    // 为什么按线程而不是共享一条：流的位置是共享状态，多线程各自 seek+read
+    // 会互相踩——读到的是别人的数据、长度还对，只有最终哈希能发现。每条线程
+    // 一条流就不需要任何锁。
+    //
+    // 为什么还要校验"还是那个文件"：同一个路径可能在传输期间被换成同名的新
+    // 文件。校验用 stat（比大小与 mtime），但**节流到每 500ms 一次**——实测
+    // Windows 上一次 stat 要 0.9ms（内部是四次元数据查询），比原来每块 open
+    // 的 0.2ms 还贵，每块都做等于把省下的开销加倍还回去。所以校验是个兜底：
+    // 文件被替换后最多半秒内发现。
+    //
+    // 句柄的寿命：传输对象活着期间源文件会一直被本进程只读打开（Windows 上
+    // 这会挡住删除/改名）。**只有析构一处关**——cancelAll 不能关，因为取消
+    // 拦不住已经在跑的那个读盘任务，它手里还握着裸指针。
+    struct StreamEntry {
+        std::thread::id thread;
+        std::uint64_t size = 0;
+        std::int64_t mtime = 0;
+        std::unique_ptr<filestore::IReadStream> stream;
+        // 上一次确认"文件还是那个文件"的时刻。校验要花钱（见下），不能每块都做。
+        std::chrono::steady_clock::time_point checkedAt;
+    };
+
+    // 取本线程可用的读流：命中缓存直接复用（**调用方负责 seek 到目标偏移**），
+    // 否则新建一条。返回裸指针，所有权在缓存里，统一由 closeCachedStreams 关。
+    // 失败返回 nullptr 并置 st。
+    [[nodiscard]] filestore::IReadStream* acquireReadStream(Status& st, bool& reused);
+
+    // 关掉所有缓存的流。只在析构里调用（取消时不能关：见上面句柄寿命那段）。
+    void closeCachedStreams();
+
+    std::mutex streamsMu_;
+    std::vector<StreamEntry> streams_;
 
     bool opened_ = false;
 };

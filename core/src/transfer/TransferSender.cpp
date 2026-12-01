@@ -31,6 +31,10 @@ struct ReadProf {
     std::uint64_t readNs = 0;
     // 从任务开始到结束的墙钟（含锁竞争），用来和上面三段之和对比。
     std::uint64_t totalNs = 0;
+    // 复用了线程缓存流 / 新开了一条流的次数。两者之比就是缓存省下的
+    // open 次数——全是 0 说明缓存在真实链路上没生效。
+    std::uint64_t reusedStreams = 0;
+    std::uint64_t openedStreams = 0;
 
     ~ReadProf()
     {
@@ -38,9 +42,10 @@ struct ReadProf {
             return;
         }
         const double n = static_cast<double>(tasks);
-        std::fprintf(stderr, "[prof] read: tasks=%.0f 每块均 open=%.3fms seek=%.3fms read=%.3fms total=%.3fms\n", n,
-                     static_cast<double>(openNs) / 1e6 / n, static_cast<double>(seekNs) / 1e6 / n,
-                     static_cast<double>(readNs) / 1e6 / n, static_cast<double>(totalNs) / 1e6 / n);
+        std::fprintf(
+            stderr, "[prof] read: tasks=%.0f 每块均 open=%.3fms seek=%.3fms read=%.3fms total=%.3fms 复用/新开=%.0f/%.0f\n", n,
+            static_cast<double>(openNs) / 1e6 / n, static_cast<double>(seekNs) / 1e6 / n, static_cast<double>(readNs) / 1e6 / n,
+            static_cast<double>(totalNs) / 1e6 / n, static_cast<double>(reusedStreams), static_cast<double>(openedStreams));
         std::fflush(stderr);
     }
 };
@@ -57,6 +62,82 @@ std::uint64_t since(ReadClock::time_point t0)
 }
 
 }   // namespace
+
+filestore::IReadStream* TransferSender::acquireReadStream(Status& st, bool& reused)
+{
+    reused = false;
+    const auto tid = std::this_thread::get_id();
+    const auto now = ReadClock::now();
+
+    // 文件有没有被换掉的确认间隔。0 表示每块都确认（测试用）。
+    const auto recheckInterval = config_.streamRecheck;
+
+    // 命中判断：本线程上次用的那条流还在，且（刚确认过或这次确认仍然）是同
+    // 一个文件，就直接复用。不校验等于假设"传输期间源文件不会被替换"——
+    // 用户完全可能在发送过程中把文件删了重下，那时接着读旧句柄会读到已经
+    // 不存在的旧内容。
+    {
+        std::lock_guard<std::mutex> lock(streamsMu_);
+        for (auto& e : streams_) {
+            if (e.thread != tid) {
+                continue;
+            }
+            if (e.stream) {
+                if (now - e.checkedAt < recheckInterval) {
+                    reused = true;
+                    st = Status::Ok();
+                    return e.stream.get();
+                }
+                const auto fs = store_.stat(sourcePath_);
+                if (fs.exists && !fs.isDir && fs.size == e.size && fs.mtime == e.mtime) {
+                    e.checkedAt = now;
+                    reused = true;
+                    st = Status::Ok();
+                    return e.stream.get();
+                }
+                // 文件变了：关掉旧句柄，走下面的重建。
+                e.stream.reset();
+            }
+            break;
+        }
+    }
+
+    // open 放在锁外：它要百微秒，持锁会让所有读盘线程排队。
+    auto stream = store_.openRead(sourcePath_, st);
+    if (!stream) {
+        return nullptr;
+    }
+
+    // stat 放在 open 之后：拿它当"这一版文件"的标记。取在 open 之前的话，
+    // 恰好在两者之间被替换的文件会带着旧标记进缓存，下一次命中判断就认错了。
+    const auto fs = store_.stat(sourcePath_);
+
+    std::lock_guard<std::mutex> lock(streamsMu_);
+    for (auto& e : streams_) {
+        if (e.thread == tid) {
+            e.size = fs.size;
+            e.mtime = fs.mtime;
+            e.stream = std::move(stream);
+            e.checkedAt = now;
+            return e.stream.get();
+        }
+    }
+
+    StreamEntry entry;
+    entry.thread = tid;
+    entry.size = fs.size;
+    entry.mtime = fs.mtime;
+    entry.stream = std::move(stream);
+    entry.checkedAt = now;
+    streams_.push_back(std::move(entry));
+    return streams_.back().stream.get();
+}
+
+void TransferSender::closeCachedStreams()
+{
+    std::lock_guard<std::mutex> lock(streamsMu_);
+    streams_.clear();
+}
 
 TransferSender::TransferSender(filestore::IFileStore& store, WorkerPool& pool) : TransferSender(store, pool, Config{})
 {
@@ -99,6 +180,14 @@ TransferSender::~TransferSender()
     // 这一项责任。
     std::unique_lock<std::mutex> lock(doneMu_);
     doneCv_.wait(lock, [this] { return runningTasks_.load(std::memory_order_acquire) == 0; });
+
+    // 关掉线程缓存的读流。到这里已经没有任务在跑了（上面刚等到 0），所以
+    // 不会有人还握着那条流的裸指针。放在析构里而不是 cancelAll：取消时
+    // 在跑的那个任务拦不住，它手里的指针会悬空。
+    //
+    // 不关的代价是 Windows 上源文件一直被本进程占着（挡删除/改名），
+    // 而传输对象的寿命就是一次传输，析构即释放。
+    closeCachedStreams();
 }
 
 Status TransferSender::open(std::string_view sourcePath, std::uint32_t chunkSize)
@@ -415,20 +504,27 @@ std::uint32_t TransferSender::pump(const PostFn& post)
 
             Status openStatus;
             const auto tOpen = ReadClock::now();
-            auto in = store_.openRead(sourcePath_, openStatus);
+            bool reused = false;
+            auto* in = acquireReadStream(openStatus, reused);
             if (rp.on) {
                 rp.openNs += since(tOpen);
+                if (reused) {
+                    ++rp.reusedStreams;
+                } else {
+                    ++rp.openedStreams;
+                }
             }
-            if (!in) {
+            if (in == nullptr) {
                 // 读完的块不投递，只把错误记到 readError_。上层在
                 // takeReadyChunks 之后检查 readError()。
                 fail(openStatus.ok() ? Status::Fail(ErrorCode::kIoError, "open source for read failed") : openStatus);
                 return;
             }
 
-            // 每个任务自己 seek。不能共用流位置：多个任务并发读同一个
-            // 文件时，共享的偏移会被彼此踩乱——读到的是别人的数据，
-            // 而且长度正确，只有最终哈希能发现。
+            // 每次都要 seek。即便复用的是本线程专属的流，它的位置也停在上一块
+            // 的末尾而不是这一块的起点；而多个线程各有一条流，所以这里不存在
+            // 互相踩位置的问题（共用一条流就会：读到别人的数据、长度还对，
+            // 只有最终哈希能发现）。
             const auto tSeek = ReadClock::now();
             std::uint64_t seekSpent = 0;
             const auto seekStatus = in->seek(offsetOf(idx));

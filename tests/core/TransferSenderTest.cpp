@@ -689,6 +689,87 @@ TEST_CASE("source vanishing after open is reported", "[transfer][sender]")
 }
 
 // ===========================================================================
+// 读流缓存
+// ===========================================================================
+//
+// 读盘任务按线程复用一条已打开的流（每块 open 一次实测 0.21ms，复用只要
+// 0.002ms 的 seek）。缓存省下的开销全在"不重复 open"上，代价是可能读到一个
+// 已经不指向当前文件的旧句柄——所以它有失效判定，这里把那几条挡板钉住。
+//
+// streamRecheck = 0 让判定每块都做：默认 500ms 的节流是为了省 stat 的钱
+// （Windows 上一次 stat 比 open 还贵），在测试里则会把"文件刚被换掉"藏进
+// 时间窗口，断言就不可复现了。
+
+TEST_CASE("读盘中源文件被换成另一个文件后不复用旧句柄", "[transfer][sender][stream-cache]")
+{
+    filestore::MemFileStore store;
+    const auto original = makeContent(4 * kChunk, 1);
+    store.putFile("/f.bin", original);
+
+    // windowChunks = 1 是关键：它让"第 0 块被确认之前不会开始读第 1 块"，
+    // 于是"换文件"这件事能确定地发生在第 1 块被读之前。窗口更大时 pump 会
+    // 预取下一块，用例的时序就取决于线程池快慢了。
+    WorkerPool pool(1, 16);
+    TransferSender::Config cfg;
+    cfg.windowChunks = 1;
+    cfg.maxReadInFlight = 1;
+    cfg.streamRecheck = 0ms;
+    TransferSender sender(store, pool, cfg);
+
+    REQUIRE(sender.open("/f.bin", kChunk).ok());
+
+    const auto first = drainUntil(sender, 1);
+    REQUIRE(first.size() == 1);
+    REQUIRE(std::string(first[0].data.begin(), first[0].data.end()) == original.substr(0, kChunk));
+
+    // 换成一个更大的新文件（大小变了，失效判定必然命中）。不用同样大小：
+    // 内存实现里连 mtime 都是 0，同样大小的替换判定本来就看不见。
+    const auto replaced = makeContent(5 * kChunk, 2);
+    store.putFile("/f.bin", replaced);
+
+    // 放开窗口：第 0 块收到了但还没确认，窗口只有一块时它占着位置。
+    std::vector<bool> received(sender.totalChunks(), false);
+    received[0] = true;
+    sender.applyAck(buildAck(received, sender.totalChunks()));
+
+    const auto rest = drainUntil(sender, 3, true);
+    REQUIRE(rest.size() == 3);
+
+    // 第 1 块必须来自新文件。读旧句柄的话这里会拿到 original 的第 1 块——
+    // 长度一样、内容不同，正是这个缓存最危险的失败方式。
+    REQUIRE(std::string(rest[0].data.begin(), rest[0].data.end()) == replaced.substr(kChunk, kChunk));
+}
+
+TEST_CASE("读盘中源文件被删掉后，后续块报错", "[transfer][sender][stream-cache]")
+{
+    // 已经缓存住一条流之后文件没了：不能因为"句柄还开着"就当作什么都没发生，
+    // 也不能静默地把后面几块读成空。
+    filestore::MemFileStore store;
+    store.putFile("/f.bin", makeContent(4 * kChunk, 3));
+
+    WorkerPool pool(1, 16);
+    TransferSender::Config cfg;
+    cfg.windowChunks = 1;
+    cfg.maxReadInFlight = 1;
+    cfg.streamRecheck = 0ms;
+    TransferSender sender(store, pool, cfg);
+
+    REQUIRE(sender.open("/f.bin", kChunk).ok());
+
+    const auto first = drainUntil(sender, 1);
+    REQUIRE(first.size() == 1);
+
+    REQUIRE(store.remove("/f.bin").ok());
+
+    std::vector<bool> received(sender.totalChunks(), false);
+    received[0] = true;
+    sender.applyAck(buildAck(received, sender.totalChunks()));
+
+    (void)sender.pump(inlinePost());
+    REQUIRE(waitUntil([&sender] { return !sender.readError().ok(); }));
+}
+
+// ===========================================================================
 // 生命周期：投递出去的回调比对象活得久
 // ===========================================================================
 
