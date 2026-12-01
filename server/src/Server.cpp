@@ -78,6 +78,15 @@ Status Server::start()
         return Status::Fail(ErrorCode::kIoError, "bind failed on port " + std::to_string(config_.port) + ": " + ec.message());
     }
 
+    // 监听 socket 上的收发缓冲必须在这里设，不能只靠 accepted socket：
+    // TCP 的窗口缩放因子在 SYN 阶段协商，那时还没有 accepted socket 可设。
+    // 只在接受后调大 SO_RCVBUF 的话，通告窗口的增长受已协商的缩放上限
+    // 约束，链路照样被卡在几十 KB 一档。
+    if (const auto bufSize = static_cast<int>(core::transport::kDefaultSocketBufferBytes); bufSize > 0) {
+        acceptor_.set_option(asio::socket_base::receive_buffer_size(bufSize), ec);
+        acceptor_.set_option(asio::socket_base::send_buffer_size(bufSize), ec);
+    }
+
     acceptor_.listen(asio::socket_base::max_listen_connections, ec);
     if (ec) {
         return Status::Fail(ErrorCode::kIoError, "listen failed: " + ec.message());

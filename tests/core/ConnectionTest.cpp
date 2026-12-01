@@ -229,6 +229,10 @@ TEST_CASE("a stalled write times out instead of hanging forever", "[transport][c
 
     ConnectionOptions opt;
     opt.writeTimeout = std::chrono::milliseconds(150);
+    // 必须关掉本层对 socket 缓冲的调优（默认会调到 4 MiB）：否则上面刚压
+    // 到 4 KiB 的缓冲又被抬回去，4 MiB 的帧反而写得完，等不到超时。
+    // 0 = "别动 socket 选项"，正是本用例需要的语义。
+    opt.socketBufferBytes = 0;
 
     // 只把 a 包成 Connection；b 保持裸 socket 且**不读**，制造背压。
     auto a = Connection::adopt(ctx, std::move(pair.a),

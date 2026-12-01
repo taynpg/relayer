@@ -77,6 +77,13 @@ struct ConnectionHandler {
     std::function<void(Status)> onClosed;
 };
 
+// 每条连接 socket 收发缓冲的默认值。
+//
+// 提到头文件里而不是埋在 Connection.cpp：服务端的监听 socket 也要用同一个
+// 值（accepted socket 继承监听 socket 的窗口参数），两处各写一个数字迟早
+// 会漂。理由见 ConnectionOptions::socketBufferBytes。
+inline constexpr std::size_t kDefaultSocketBufferBytes = 4u * 1024 * 1024;
+
 // 每连接的配置
 struct ConnectionOptions {
     // 单次读的字节数。**这是吞吐的一级旋钮。**
@@ -110,6 +117,28 @@ struct ConnectionOptions {
     //
     // 0 表示关闭这项检查（测试里偶尔需要一个永不超时的连接）。
     std::chrono::milliseconds writeTimeout{60000};
+
+    // 是否关闭 Nagle。
+    //
+    // 必须关：本层的每个帧都是"一个完整的应用层消息"，而我们逐帧 async_write。
+    // 开着 Nagle 时，一帧的尾部小段（不足 MSS）会等对端的 ACK 才被发出去，
+    // 而 ACK 帧本身只有几十字节、同样被 Nagle 卡住 —— 两个方向互相等，
+    // 实测把小控制帧（ACK/取消/收尾）的到达延迟从 <1ms 拉到 9~12ms，
+    // 窗口周转因此被钉死。
+    bool noDelay = true;
+
+    // socket 收发缓冲（SO_RCVBUF / SO_SNDBUF）。0 表示用系统默认。
+    //
+    // 系统默认在 Windows 上只有约 64 KiB，而这条链路上任何一次搬运都是
+    // 255 KiB 级别：缓冲区装不下一个块时，TCP 窗口就成了吞吐的天花板——
+    // 实测每个 async_read_some 只能取回 ~47 KiB、每 1.9 ms 一批，
+    // 端到端恒定在 24 MB/s，且**与块大小、窗口、线程数都无关**。
+    //
+    // 4 MiB 的理由：一次能装下 16 个默认块，足以让"读端偶尔慢一下"不
+    // 立刻变成对端的背压；再大对吞吐没有帮助，只是多占内存。
+    // 解析成实际值时系统可能取整（Linux 上限受 net.core.rmem_max 约束），
+    // 设不上不算失败——默认值仍然能工作，只是慢。
+    std::size_t socketBufferBytes = kDefaultSocketBufferBytes;
 };
 
 // 唯一所有权：由 Connection 自己管理生命周期，外部拿 shared_ptr。

@@ -4,6 +4,9 @@
 #include <asio/connect.hpp>
 #include <asio/post.hpp>
 #include <asio/write.hpp>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 namespace relayer::core::transport {
@@ -24,6 +27,77 @@ std::string_view toString(ConnectionState s) noexcept
 }
 
 namespace {
+
+// ---------------------------------------------------------------------------
+// 链路吞吐探针（临时诊断，RELAYER_PROF=1 打开）
+// ---------------------------------------------------------------------------
+//
+// 要回答的问题只有一个：链路上每 256 KiB 的 12 ms 到底花在哪一侧。
+// 拆成四段量：
+//   - 每次读拿到多少字节（是大缓冲被 RCVBUF 切成小段，还是真的一次 256K）
+//   - arm → 完成 的时长（内核里等数据的时间）
+//   - 相邻两次完成之间的间隔（应用层重新 arm 的间隙）
+//   - 写的完成间隔（发送端推得快不快）
+using IoClock = std::chrono::steady_clock;
+
+struct IoProf {
+    bool on = std::getenv("RELAYER_PROF") != nullptr;
+    std::uint64_t reads = 0;
+    std::uint64_t readBytes = 0;
+    std::uint64_t smallReads = 0;   // 单次读小于 128 KiB 的次数
+    std::uint64_t tinyReads = 0;    // 单次读小于 32 KiB 的次数
+    std::uint64_t readWaitNs = 0;   // arm → 完成
+    std::uint64_t readGapNs = 0;    // 相邻完成间隔
+    std::uint64_t readGapCount = 0;
+    std::uint64_t writes = 0;
+    std::uint64_t writeBytes = 0;
+    std::uint64_t writeGapNs = 0;
+    std::uint64_t writeGapCount = 0;
+    IoClock::time_point armed{};
+    IoClock::time_point lastReadDone{};
+    IoClock::time_point lastWriteDone{};
+
+    ~IoProf()
+    {
+        if (!on || (reads == 0 && writes == 0)) {
+            return;
+        }
+        const double n = static_cast<double>(reads == 0 ? 1 : reads);
+        std::fprintf(stderr, "[prof] conn 读: 次数=%.0f 均字节=%.0f 小读(<128K)=%.0f 极小(<32K)=%.0f\n",
+                     static_cast<double>(reads), static_cast<double>(readBytes) / n, static_cast<double>(smallReads),
+                     static_cast<double>(tinyReads));
+        std::fprintf(stderr, "[prof] conn 读: arm→完成均=%.3fms 相邻完成间隔均=%.3fms\n",
+                     static_cast<double>(readWaitNs) / 1e6 / n,
+                     readGapCount > 0 ? static_cast<double>(readGapNs) / 1e6 / static_cast<double>(readGapCount) : 0.0);
+        std::fprintf(stderr, "[prof] conn 写: 次数=%.0f 均字节=%.0f 完成间隔均=%.3fms\n", static_cast<double>(writes),
+                     static_cast<double>(writeBytes) / static_cast<double>(writes == 0 ? 1 : writes),
+                     writeGapCount > 0 ? static_cast<double>(writeGapNs) / 1e6 / static_cast<double>(writeGapCount) : 0.0);
+        std::fflush(stderr);
+    }
+};
+
+IoProf& ioProf()
+{
+    static IoProf p;
+    return p;
+}
+
+// 在 socket 上落连接级选项。
+//
+// 失败一律忽略：这些是"锦上添花"的调优，任何一个设不上都只是慢，不该让
+// 一条本来能用的连接连不上。系统拒绝（权限、不支持的取值）是正常现象。
+void tuneSocket(asio::ip::tcp::socket& sock, const ConnectionOptions& opt) noexcept
+{
+    asio::error_code ec;
+    if (opt.noDelay) {
+        sock.set_option(asio::ip::tcp::no_delay(true), ec);
+    }
+    if (opt.socketBufferBytes > 0) {
+        const auto size = static_cast<int>(std::min<std::size_t>(opt.socketBufferBytes, 1u << 30));
+        sock.set_option(asio::socket_base::receive_buffer_size(size), ec);
+        sock.set_option(asio::socket_base::send_buffer_size(size), ec);
+    }
+}
 
 std::string formatPeer(const asio::ip::tcp::socket& s)
 {
@@ -83,6 +157,7 @@ std::shared_ptr<Connection> Connection::connect(asio::io_context& ctx, const std
                                         }
                                         conn->peer_ = formatPeer(conn->socket_);
                                         conn->state_ = ConnectionState::kOpen;
+                                        tuneSocket(conn->socket_, conn->options_);
                                         conn->startRead();
                                         // 连接建立前 send() 排进队列的帧，
                                         // 这时候才能真的写出去
@@ -100,6 +175,7 @@ std::shared_ptr<Connection> Connection::adopt(asio::io_context& ctx, asio::ip::t
     auto conn = std::shared_ptr<Connection>(new Connection(ctx, std::move(socket), std::move(handler), options));
     conn->peer_ = formatPeer(conn->socket_);
     conn->state_ = ConnectionState::kOpen;
+    tuneSocket(conn->socket_, conn->options_);
 
     // startRead 会提交异步操作（持有 shared_from_this），所以对象在回到
     // 事件循环之前不会死。onEstablished 因此可以安全地投递到 strand 上，
@@ -136,6 +212,8 @@ void Connection::startRead()
         return;
     }
 
+    ioProf().armed = IoClock::now();
+
     socket_.async_read_some(asio::buffer(readBuffer_),
                             asio::bind_executor(strand_, [self = shared_from_this()](const asio::error_code& ec, std::size_t n) {
                                 if (ec) {
@@ -146,6 +224,26 @@ void Connection::startRead()
                                         self->doClose(Status::Fail(ErrorCode::kIoError, "read failed: " + ec.message()));
                                     }
                                     return;
+                                }
+
+                                if (auto& p = ioProf(); p.on) {
+                                    const auto now = IoClock::now();
+                                    ++p.reads;
+                                    p.readBytes += n;
+                                    if (n < 128u * 1024) {
+                                        ++p.smallReads;
+                                    }
+                                    if (n < 32u * 1024) {
+                                        ++p.tinyReads;
+                                    }
+                                    p.readWaitNs += static_cast<std::uint64_t>(
+                                        std::chrono::duration_cast<std::chrono::nanoseconds>(now - p.armed).count());
+                                    if (p.lastReadDone != IoClock::time_point{}) {
+                                        p.readGapNs += static_cast<std::uint64_t>(
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(now - p.lastReadDone).count());
+                                        ++p.readGapCount;
+                                    }
+                                    p.lastReadDone = now;
                                 }
 
                                 self->bytesReceived_ += n;
@@ -275,6 +373,17 @@ void Connection::startWrite()
             }
 
             self->bytesSent_ += n;
+            if (auto& p = ioProf(); p.on) {
+                const auto now = IoClock::now();
+                ++p.writes;
+                p.writeBytes += n;
+                if (p.lastWriteDone != IoClock::time_point{}) {
+                    p.writeGapNs += static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(now - p.lastWriteDone).count());
+                    ++p.writeGapCount;
+                }
+                p.lastWriteDone = now;
+            }
             // 用与发起时同一个 fromControl 选队列：这期间
             // 另一条队列可能已经被追加了新帧，但**队首**
             // 永远是发起那次写的那一帧。
