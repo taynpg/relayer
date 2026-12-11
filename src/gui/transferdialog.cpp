@@ -25,6 +25,17 @@ QString formatSize(quint64 bytes)
         return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024), 0, 'f', 1);
     return QStringLiteral("%1 GB").arg(bytes / (1024.0 * 1024 * 1024), 0, 'f', 2);
 }
+
+QString formatSpeed(double bytesPerSecond)
+{
+    if (bytesPerSecond <= 0)
+        return QStringLiteral("—");
+    if (bytesPerSecond < 1024.0)
+        return QStringLiteral("%1 B/s").arg(bytesPerSecond, 0, 'f', 0);
+    if (bytesPerSecond < 1024.0 * 1024)
+        return QStringLiteral("%1 KB/s").arg(bytesPerSecond / 1024.0, 0, 'f', 1);
+    return QStringLiteral("%1 MB/s").arg(bytesPerSecond / (1024.0 * 1024), 0, 'f', 2);
+}
 } // namespace
 
 TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incoming,
@@ -34,7 +45,7 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     , m_incoming(incoming)
 {
     setWindowTitle(QStringLiteral("传输任务 - %1").arg(peer));
-    resize(560, 340);
+    resize(760, 380);
     setModal(false);
 
     auto* layout = new QVBoxLayout(this);
@@ -50,16 +61,23 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     layout->addWidget(m_bar);
     layout->addWidget(m_detailLabel);
 
-    // Per-file detail: name / status / size, one row per transferred file.
-    m_files = new QTableWidget(0, 3, this);
+    // Per-file detail: name / status / size / average speed / instantaneous
+    // speed. Only the name stretches; the rest are fixed so status and size
+    // remain readable instead of being elided to "...".
+    m_files = new QTableWidget(0, 5, this);
     m_files->setHorizontalHeaderLabels({ QStringLiteral("文件"), QStringLiteral("状态"),
-                                         QStringLiteral("大小") });
+                                         QStringLiteral("大小"), QStringLiteral("平均速度"),
+                                         QStringLiteral("瞬时速度") });
     m_files->verticalHeader()->setVisible(false);
     m_files->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_files->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_files->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_files->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    m_files->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    for (int col = 1; col < 5; ++col)
+        m_files->horizontalHeader()->setSectionResizeMode(col, QHeaderView::Fixed);
+    m_files->setColumnWidth(1, 96);   // 状态：传输中 100%
+    m_files->setColumnWidth(2, 84);   // 大小：24.7 MB
+    m_files->setColumnWidth(3, 104);  // 平均速度：12.34 MB/s
+    m_files->setColumnWidth(4, 104);  // 瞬时速度
     layout->addWidget(m_files, 1);
 
     auto* controls = new QHBoxLayout();
@@ -89,6 +107,7 @@ void TransferDialog::setSummary(const core::TransferOffer& offer)
     quint64 total = 0;
     int files = 0;
     m_files->setRowCount(0);
+    m_fileSpeeds.clear();
     for (const core::TransferEntry& entry : offer.entries) {
         if (entry.isDir)
             continue;
@@ -102,6 +121,8 @@ void TransferDialog::setSummary(const core::TransferOffer& offer)
                            static_cast<int>(core::TransferFileStatus::Pending));
         m_files->setItem(row, 1, stateItem);
         m_files->setItem(row, 2, new QTableWidgetItem(formatSize(entry.size)));
+        m_files->setItem(row, 3, new QTableWidgetItem(QStringLiteral("—")));
+        m_files->setItem(row, 4, new QTableWidgetItem(QStringLiteral("—")));
     }
     m_fileLabel->setText(QStringLiteral("%1 个文件，共 %2；目标：%3")
                              .arg(files).arg(formatSize(total), offer.targetDir));
@@ -154,7 +175,12 @@ void TransferDialog::setFileRow(const QString& relativePath, int status,
             return;
 
         QString text;
-        switch (static_cast<core::TransferFileStatus>(status)) {
+        QString average = QStringLiteral("—");
+        QString instant = QStringLiteral("—");
+        const auto fileStatus = static_cast<core::TransferFileStatus>(status);
+        FileSpeed& speed = m_fileSpeeds[relativePath];
+
+        switch (fileStatus) {
         case core::TransferFileStatus::Pending:
             text = QStringLiteral("等待");
             break;
@@ -162,10 +188,30 @@ void TransferDialog::setFileRow(const QString& relativePath, int status,
             const int percent = fileTotal
                     ? static_cast<int>(fileDone * 100 / fileTotal) : 0;
             text = QStringLiteral("传输中 %1%").arg(percent);
+            if (!speed.timer.isValid()) {
+                // First byte report: start this file's own stopwatch.
+                speed.timer.restart();
+                speed.lastDone = fileDone;
+                speed.lastElapsed = 0;
+            } else {
+                const qint64 elapsed = speed.timer.elapsed(); // ms
+                const double seconds = std::max<qint64>(1, elapsed) / 1000.0;
+                average = formatSpeed(fileDone / seconds);
+                const qint64 deltaMs = elapsed - speed.lastElapsed;
+                if (deltaMs > 0 && fileDone >= speed.lastDone)
+                    instant = formatSpeed((fileDone - speed.lastDone)
+                                          / (deltaMs / 1000.0));
+                speed.lastDone = fileDone;
+                speed.lastElapsed = elapsed;
+            }
             break;
         }
         case core::TransferFileStatus::Done:
             text = QStringLiteral("完成");
+            if (speed.timer.isValid()) {
+                const double seconds = std::max<qint64>(1, speed.timer.elapsed()) / 1000.0;
+                average = formatSpeed(fileDone / seconds);
+            }
             break;
         case core::TransferFileStatus::Skipped:
             text = QStringLiteral("跳过");
@@ -176,6 +222,10 @@ void TransferDialog::setFileRow(const QString& relativePath, int status,
         }
         stateItem->setText(text);
         stateItem->setData(Qt::UserRole, status);
+        if (QTableWidgetItem* avgItem = m_files->item(row, 3))
+            avgItem->setText(average);
+        if (QTableWidgetItem* instItem = m_files->item(row, 4))
+            instItem->setText(instant);
         return;
     }
 }

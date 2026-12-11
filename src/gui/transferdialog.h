@@ -3,6 +3,8 @@
 #include "messages.h"
 
 #include <QDialog>
+#include <QElapsedTimer>
+#include <QHash>
 
 class QComboBox;
 class QLabel;
@@ -46,8 +48,18 @@ private:
     void setFileRow(const QString& relativePath, int status,
                     quint64 fileDone, quint64 fileTotal);
 
+    // Per-file speed tracking. Keyed by relative path so each row has its own
+    // timer and last-sample byte count (average from start, instantaneous from
+    // the last progress update).
+    struct FileSpeed {
+        QElapsedTimer timer;
+        quint64 lastDone = 0;
+        qint64 lastElapsed = 0;  // ms
+    };
+
     QUuid m_id;
     bool m_incoming;
+    QHash<QString, FileSpeed> m_fileSpeeds;
     QLabel* m_fileLabel = nullptr;
     QLabel* m_detailLabel = nullptr;
     QProgressBar* m_bar = nullptr;
