@@ -77,17 +77,12 @@ int main(int argc, char* argv[])
     parser.addOption({ QStringLiteral("id"), QStringLiteral("client id"),
                        QStringLiteral("id"),
                        QStringLiteral("cli-") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8) });
-    parser.addOption({ QStringLiteral("name"), QStringLiteral("display name"),
-                       QStringLiteral("name"), QString() });
-    parser.addOption({ QStringLiteral("token"), QStringLiteral("shared authentication token"),
+    parser.addOption({ QStringLiteral("token"),
+                       QStringLiteral("shared token (only needed when the server enables auth)"),
                        QStringLiteral("token"), QString() });
     parser.process(app);
 
     const QString token = parser.value(QStringLiteral("token"));
-    if (token.isEmpty()) {
-        QTextStream(stderr) << QStringLiteral("error: --token must not be empty\n");
-        return 2;
-    }
     bool portOk = false;
     const quint16 port = parser.value(QStringLiteral("port")).toUShort(&portOk);
     if (!portOk || port == 0) {
@@ -144,8 +139,8 @@ int main(int argc, char* argv[])
     QObject::connect(&client, &RelayClient::peerListChanged, [](const QList<PeerInfo>& peers) {
         printLog(QStringLiteral("online peers: %1").arg(peers.size()));
         for (const PeerInfo& peer : peers)
-            printLog(QStringLiteral("  %1 | %2 | %3 | data=%4")
-                         .arg(peer.id, peer.name, peer.address,
+            printLog(QStringLiteral("  %1 | %2 | data=%3")
+                         .arg(peer.id, peer.address,
                               peer.hasDataChannel ? QStringLiteral("yes") : QStringLiteral("no")));
     });
     QObject::connect(&client, &RelayClient::envelopeReceived,
@@ -166,8 +161,7 @@ int main(int argc, char* argv[])
                      &RelayClient::disconnectFromServer);
 
     client.connectToServer(parser.value(QStringLiteral("host")), port,
-                           parser.value(QStringLiteral("id")),
-                           parser.value(QStringLiteral("name")), token);
+                           parser.value(QStringLiteral("id")), token);
     printLog(QStringLiteral("relayer-cli %1 started (Ctrl+C to quit)").arg(applicationVersion()));
     return app.exec();
 }

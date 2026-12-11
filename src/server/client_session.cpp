@@ -21,7 +21,10 @@ ClientSession::ClientSession(QTcpSocket* socket, RelayServer* server, quint64 in
 
     m_lastActivity.start();
     m_challenge = randomNonce();
-    sendFrame(MessageType::S2cChallenge, msg::encode(Challenge { m_challenge }));
+    Challenge challenge;
+    challenge.nonce = m_challenge;
+    challenge.authRequired = !server->token().isEmpty();
+    sendFrame(MessageType::S2cChallenge, msg::encode(challenge));
 }
 
 QString ClientSession::address() const
@@ -37,10 +40,9 @@ qint64 ClientSession::idleMs() const
     return m_lastActivity.elapsed();
 }
 
-void ClientSession::setIdentity(const QString& id, const QString& name, Channel channel)
+void ClientSession::setIdentity(const QString& id, Channel channel)
 {
     m_id = id;
-    m_name = name;
     m_channel = channel;
 }
 
@@ -188,13 +190,17 @@ void ClientSession::handleRegister(const QByteArray& payload)
         return;
     }
 
-    const QByteArray expected = makeTokenHmac(m_challenge, m_server->token());
-    if (!constantTimeEquals(reg.hmac, expected)) {
-        closeWithError(ErrorCode::Unauthorized);
-        return;
+    // Token authentication is optional: an unconfigured server accepts any
+    // client, and only verifies the HMAC when it has a token of its own.
+    if (!m_server->token().isEmpty()) {
+        const QByteArray expected = makeTokenHmac(m_challenge, m_server->token());
+        if (!constantTimeEquals(reg.hmac, expected)) {
+            closeWithError(ErrorCode::Unauthorized);
+            return;
+        }
     }
 
-    setIdentity(id, reg.name.isEmpty() ? id : reg.name, reg.channel);
+    setIdentity(id, reg.channel);
     if (!m_server->registry().add(this)) {
         closeWithError(ErrorCode::DuplicateId);
         return;
@@ -214,8 +220,9 @@ void ClientSession::handleSend(const QByteArray& payload, quint64 sequence)
         sendError(ErrorCode::BadRequest, QStringLiteral("malformed envelope"), sequence);
         return;
     }
-    if (envelope.toId.isEmpty() || envelope.toId == m_id
-        || envelope.type == PeerMessageType::Invalid) {
+    // A client may address itself: the server loops the frame back on the same
+    // channel, which lets a peer browse its own files through the relay.
+    if (envelope.toId.isEmpty() || envelope.type == PeerMessageType::Invalid) {
         sendError(ErrorCode::BadRequest, QStringLiteral("invalid envelope target"), sequence);
         return;
     }

@@ -13,6 +13,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSettings>
@@ -43,6 +44,8 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_refreshButton, &QPushButton::clicked, this, &MainWindow::refreshPeers);
     connect(m_testButton, &QPushButton::clicked, this, &MainWindow::runLinkTest);
     connect(m_peerTable, &QTableWidget::cellClicked, this, &MainWindow::selectPeer);
+    connect(m_peerTable, &QTableWidget::customContextMenuRequested,
+            this, &MainWindow::showPeerContextMenu);
 
     connect(&m_client, &RelayClient::connected, this, &MainWindow::onConnected);
     connect(&m_client, &RelayClient::disconnected, this, &MainWindow::onDisconnected);
@@ -96,18 +99,17 @@ void MainWindow::buildUi()
     form->addRow(QStringLiteral("服务器"), serverRow);
 
     m_idEdit = new QLineEdit(connectionPanel);
-    m_nameEdit = new QLineEdit(connectionPanel);
     m_tokenEdit = new QLineEdit(connectionPanel);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
     form->addRow(QStringLiteral("ID"), m_idEdit);
-    form->addRow(QStringLiteral("名称"), m_nameEdit);
-    form->addRow(QStringLiteral("口令"), m_tokenEdit);
+    form->addRow(QStringLiteral("口令（可选）"), m_tokenEdit);
     connectionLayout->addLayout(form);
 
     auto* buttons = new QHBoxLayout();
     m_connectButton = new QPushButton(QStringLiteral("连接"), connectionPanel);
     m_disconnectButton = new QPushButton(QStringLiteral("断开"), connectionPanel);
     m_refreshButton = new QPushButton(QStringLiteral("刷新"), connectionPanel);
+    m_refreshButton->setToolTip(QStringLiteral("重新获取服务器的在线客户端列表（连接后可用）"));
     m_testButton = new QPushButton(QStringLiteral("链路测试"), connectionPanel);
     auto* settingsButton = new QPushButton(QStringLiteral("设置"), connectionPanel);
     auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
@@ -127,14 +129,14 @@ void MainWindow::buildUi()
     connectionLayout->addWidget(m_statusLabel);
     connectionLayout->addWidget(m_targetLabel);
 
-    m_peerTable = new QTableWidget(0, 3, connectionPanel);
-    m_peerTable->setHorizontalHeaderLabels({ QStringLiteral("ID"), QStringLiteral("名称"),
-                                             QStringLiteral("地址") });
+    m_peerTable = new QTableWidget(0, 2, connectionPanel);
+    m_peerTable->setHorizontalHeaderLabels({ QStringLiteral("ID"), QStringLiteral("地址") });
     m_peerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_peerTable->setSelectionMode(QAbstractItemView::SingleSelection);
     m_peerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_peerTable->horizontalHeader()->setStretchLastSection(true);
     m_peerTable->verticalHeader()->setVisible(false);
+    m_peerTable->setContextMenuPolicy(Qt::CustomContextMenu);
     connectionLayout->addWidget(m_peerTable);
 
     // --- log + future feature tabs ----------------------------------------
@@ -197,7 +199,6 @@ void MainWindow::loadSettings()
     m_serverCombo->addItems(history);
     m_portSpin->setValue(settings.value(QStringLiteral("port"), kDefaultPort).toInt());
     m_idEdit->setText(settings.value(QStringLiteral("id")).toString());
-    m_nameEdit->setText(settings.value(QStringLiteral("name")).toString());
 }
 
 void MainWindow::saveConnection()
@@ -213,7 +214,6 @@ void MainWindow::saveConnection()
     settings.setValue(QStringLiteral("connections"), history);
     settings.setValue(QStringLiteral("port"), m_portSpin->value());
     settings.setValue(QStringLiteral("id"), m_idEdit->text().trimmed());
-    settings.setValue(QStringLiteral("name"), m_nameEdit->text());
     if (m_serverCombo->findText(entry) < 0)
         m_serverCombo->insertItem(0, entry);
 }
@@ -226,8 +226,7 @@ void MainWindow::connectToServer()
         return;
     }
     m_client.connectToServer(host, static_cast<quint16>(m_portSpin->value()),
-                             m_idEdit->text().trimmed(), m_nameEdit->text(),
-                             m_tokenEdit->text());
+                             m_idEdit->text().trimmed(), m_tokenEdit->text());
     saveConnection();
 }
 
@@ -272,6 +271,33 @@ void MainWindow::selectPeer(int row, int)
     updateControls();
 }
 
+void MainWindow::showPeerContextMenu(const QPoint& point)
+{
+    QTableWidgetItem* item = m_peerTable->itemAt(point);
+    if (!item)
+        return;
+    m_peerTable->selectRow(item->row());
+
+    QMenu menu(m_peerTable);
+    QAction* communicate = menu.addAction(QStringLiteral("与它通信"));
+    if (menu.exec(m_peerTable->viewport()->mapToGlobal(point)) == communicate)
+        communicateWithCurrentPeer();
+}
+
+void MainWindow::communicateWithCurrentPeer()
+{
+    const int row = m_peerTable->currentRow();
+    auto* item = row >= 0 ? m_peerTable->item(row, 0) : nullptr;
+    if (!item) {
+        appendLog(QStringLiteral("请先在在线列表中选择一个客户端"));
+        return;
+    }
+    selectPeer(row, 0);
+    // Choosing a peer opens that peer's home directory by default.
+    m_remoteBrowser->goHome();
+    appendLog(QStringLiteral("开始与 %1 通信，已打开对方家目录").arg(m_targetId));
+}
+
 void MainWindow::onConnected()
 {
     appendLog(QStringLiteral("已连接 %1").arg(m_client.serverAddress()));
@@ -290,8 +316,7 @@ void MainWindow::onPeerListChanged(const QList<PeerInfo>& peers)
     for (int row = 0; row < peers.size(); ++row) {
         const PeerInfo& peer = peers.at(row);
         m_peerTable->setItem(row, 0, new QTableWidgetItem(peer.id));
-        m_peerTable->setItem(row, 1, new QTableWidgetItem(peer.name));
-        m_peerTable->setItem(row, 2, new QTableWidgetItem(peer.address));
+        m_peerTable->setItem(row, 1, new QTableWidgetItem(peer.address));
     }
     if (!m_targetId.isEmpty()) {
         bool stillOnline = false;

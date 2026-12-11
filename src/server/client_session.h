@@ -30,13 +30,12 @@ public:
 
     quint64 internalId() const { return m_internalId; }
     QString clientId() const { return m_id; }
-    QString displayName() const { return m_name; }
     Channel channel() const { return m_channel; }
     bool registered() const { return m_registered; }
     QString address() const;
     qint64 idleMs() const;
 
-    void setIdentity(const QString& id, const QString& name, Channel channel);
+    void setIdentity(const QString& id, Channel channel);
     void markRegistered();
     void sendFrame(MessageType type, const QByteArray& payload);
     void closeWithError(ErrorCode code, const QString& detail = {});
@@ -63,7 +62,6 @@ private:
     quint64 m_nextSequence = 1;
     QByteArray m_challenge;
     QString m_id;
-    QString m_name;
     Channel m_channel = Channel::Control;
     bool m_registered = false;
     bool m_closing = false;

@@ -24,6 +24,13 @@ quint64 totalSizeOf(const QList<TransferEntry>& entries)
     }
     return total;
 }
+
+// An empty remote path denotes the peer's home directory. Without this the
+// remote "home" button would resolve to the process working directory.
+QString resolveRemotePath(const QString& path)
+{
+    return path.isEmpty() ? QDir::homePath() : path;
+}
 } // namespace
 
 FileService::FileService(RelayClient* client, QObject* parent)
@@ -243,10 +250,11 @@ void FileService::requestFileInfo(const QString& peerId, const QString& path)
 
 void FileService::respondList(const QString& peerId, const ListDirRequest& request)
 {
+    const QString path = resolveRemotePath(request.path);
     QString error;
     ListDirResponse response;
-    response.path = request.path;
-    response.entries = listLocal(request.path, request.filter, &error);
+    response.path = request.path; // echo the caller's path, not the resolved one
+    response.entries = listLocal(path, request.filter, &error);
     response.ok = error.isEmpty();
     response.error = error;
     m_client->sendTo(peerId, PeerMessageType::ListDirResponse,

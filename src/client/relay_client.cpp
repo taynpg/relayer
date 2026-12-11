@@ -24,7 +24,7 @@ RelayClient::~RelayClient()
 }
 
 void RelayClient::connectToServer(const QString& host, quint16 port, const QString& id,
-                                  const QString& name, const QString& token)
+                                  const QString& token)
 {
     closeLinks({}, false);
     m_reconnectTimer.stop();
@@ -32,13 +32,12 @@ void RelayClient::connectToServer(const QString& host, quint16 port, const QStri
     m_host = host;
     m_port = port;
     m_id = id.trimmed();
-    m_name = name.isEmpty() ? m_id : name;
     m_token = token;
     m_lastError.clear();
-    m_desiredConnection = !m_id.isEmpty() && !m_token.isEmpty();
+    m_desiredConnection = !m_id.isEmpty();
 
     if (!m_desiredConnection) {
-        emit errorOccurred(QStringLiteral("id and token must not be empty"));
+        emit errorOccurred(QStringLiteral("client id must not be empty"));
         return;
     }
 
@@ -146,9 +145,10 @@ void RelayClient::handleFrame(Channel channel, const Frame& frame)
         Register reg;
         reg.channel = channel;
         reg.id = m_id;
-        reg.name = m_name;
         reg.clientVersion = applicationVersion();
-        reg.hmac = makeTokenHmac(challenge.nonce, m_token);
+        // Only authenticate when the server actually requires a token.
+        reg.hmac = challenge.authRequired ? makeTokenHmac(challenge.nonce, m_token)
+                                          : QByteArray();
         const QByteArray payload = msg::encode(reg);
         if (payload.isEmpty() || !sendFrame(channel, MessageType::C2sRegister, payload))
             fail(QStringLiteral("failed to send register"));
@@ -258,7 +258,7 @@ void RelayClient::onHeartbeat()
 void RelayClient::onReconnectTimer()
 {
     if (m_desiredConnection)
-        connectToServer(m_host, m_port, m_id, m_name, m_token);
+        connectToServer(m_host, m_port, m_id, m_token);
 }
 
 void RelayClient::fail(const QString& reason, bool allowReconnect)

@@ -33,7 +33,7 @@ public:
     ~RelayClient() override;
 
     void connectToServer(const QString& host, quint16 port, const QString& id,
-                         const QString& name, const QString& token);
+                         const QString& token);
     void disconnectFromServer();
 
     bool isConnected() const;
@@ -83,7 +83,6 @@ private:
     QString m_host;
     quint16 m_port = 0;
     QString m_id;
-    QString m_name;
     QString m_token;
     QString m_lastError;
     Link m_control;

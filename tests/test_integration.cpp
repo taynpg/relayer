@@ -27,6 +27,8 @@ private slots:
     void fileServiceListsPushAndPull();
     void remoteSha256Task();
     void localSha256Task();
+    void serverWithoutTokenAcceptsClients();
+    void clientCanRelayToItself();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -64,9 +66,9 @@ void TestIntegration::twoClientsCanRelayOnBothChannels()
     QSignalSpy connectedB(&clientB, &RelayClient::connected);
 
     clientA.connectToServer(QStringLiteral("127.0.0.1"), port, QStringLiteral("A"),
-                            QStringLiteral("Alpha"), QStringLiteral("correct-token"));
+                            QStringLiteral("correct-token"));
     clientB.connectToServer(QStringLiteral("127.0.0.1"), port, QStringLiteral("B"),
-                            QStringLiteral("Beta"), QStringLiteral("correct-token"));
+                            QStringLiteral("correct-token"));
 
     QVERIFY(waitFor(connectedA));
     QVERIFY(waitFor(connectedB));
@@ -131,7 +133,7 @@ void TestIntegration::rejectsWrongToken()
     RelayClient bad;
     QSignalSpy errors(&bad, &RelayClient::errorOccurred);
     bad.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
-                        QStringLiteral("BAD"), QStringLiteral("Bad"), QStringLiteral("wrong"));
+                        QStringLiteral("BAD"), QStringLiteral("wrong"));
     QVERIFY(waitFor(errors));
     QVERIFY(!bad.isConnected());
     QCOMPARE(bad.lastError(), QStringLiteral("token authentication failed"));
@@ -149,8 +151,8 @@ void TestIntegration::peerListUpdatesOnDisconnect()
     RelayClient b;
     QSignalSpy connectedA(&a, &RelayClient::connected);
     QSignalSpy connectedB(&b, &RelayClient::connected);
-    a.connectToServer(QStringLiteral("127.0.0.1"), port, "A", "A", "token");
-    b.connectToServer(QStringLiteral("127.0.0.1"), port, "B", "B", "token");
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "A", "token");
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "B", "token");
     QVERIFY(waitFor(connectedA));
     QVERIFY(waitFor(connectedB));
     QCOMPARE(a.peers().size(), 2);
@@ -172,8 +174,8 @@ void TestIntegration::fileServiceListsPushAndPull()
     RelayClient b;
     QSignalSpy connectedA(&a, &RelayClient::connected);
     QSignalSpy connectedB(&b, &RelayClient::connected);
-    a.connectToServer(QStringLiteral("127.0.0.1"), port, "A", "A", "token");
-    b.connectToServer(QStringLiteral("127.0.0.1"), port, "B", "B", "token");
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "A", "token");
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "B", "token");
     QVERIFY(waitFor(connectedA));
     QVERIFY(waitFor(connectedB));
 
@@ -271,9 +273,9 @@ void TestIntegration::remoteSha256Task()
     RelayClient a;
     RelayClient b;
     a.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("A"),
-                      QStringLiteral("Alpha"), QStringLiteral("correct-token"));
+                      QStringLiteral("correct-token"));
     b.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("B"),
-                      QStringLiteral("Beta"), QStringLiteral("correct-token"));
+                      QStringLiteral("correct-token"));
     QVERIFY(waitUntil([&]() { return a.isConnected() && b.isConnected(); }));
 
     TaskService taskA(&a);
@@ -337,6 +339,58 @@ void TestIntegration::localSha256Task()
     QVERIFY(result.peerId.isEmpty());
     QCOMPARE(result.result,
              QString::fromUtf8(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()));
+}
+
+void TestIntegration::serverWithoutTokenAcceptsClients()
+{
+    // No token configured on the server: clients connect without any token.
+    RelayServer server; // token intentionally left empty
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("no-token-client"), QString());
+    QVERIFY(waitFor(connected));
+    QVERIFY(client.isConnected());
+    QCOMPARE(client.peers().size(), 1); // sees itself
+}
+
+void TestIntegration::clientCanRelayToItself()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("self"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QFile file(dir.path() + QStringLiteral("/self.txt"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("self roundtrip"), qint64(14));
+    file.close();
+
+    bool listed = false;
+    QObject::connect(&service, &FileService::remoteListed,
+                     [&](const QString& peer, const QString&, bool ok, const QString&,
+                         const QList<FileEntry>& entries) {
+                         if (peer == QStringLiteral("self") && ok)
+                             for (const FileEntry& entry : entries)
+                                 if (entry.name == QStringLiteral("self.txt"))
+                                     listed = true;
+                     });
+    service.listRemote(QStringLiteral("self"), dir.path(), {});
+    QVERIFY(waitUntil([&]() { return listed; }));
 }
 
 QTEST_MAIN(TestIntegration)

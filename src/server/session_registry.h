@@ -15,7 +15,6 @@ class ClientSession;
 
 struct RegisteredClient {
     QString id;
-    QString name;
     QString address;
     ClientSession* control = nullptr;
     ClientSession* data = nullptr;

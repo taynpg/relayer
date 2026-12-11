@@ -141,15 +141,17 @@ void TestProtocol::tokenHmacMatchesKnownVector()
 
 void TestProtocol::messageRoundTrips()
 {
-    Challenge challenge { randomNonce() };
+    Challenge challenge;
+    challenge.nonce = randomNonce();
+    challenge.authRequired = true;
     Challenge decodedChallenge;
     QVERIFY(msg::decode(msg::encode(challenge), &decodedChallenge));
     QCOMPARE(decodedChallenge.nonce, challenge.nonce);
+    QVERIFY(decodedChallenge.authRequired);
 
     Register reg;
     reg.channel = Channel::Data;
     reg.id = QStringLiteral("客户端-1");
-    reg.name = QStringLiteral("书房 PC");
     reg.clientVersion = applicationVersion();
     reg.capabilities = 7;
     reg.hmac = QByteArray(32, char(0xA5));
@@ -157,7 +159,6 @@ void TestProtocol::messageRoundTrips()
     QVERIFY(msg::decode(msg::encode(reg), &decodedReg));
     QCOMPARE(decodedReg.channel, Channel::Data);
     QCOMPARE(decodedReg.id, reg.id);
-    QCOMPARE(decodedReg.name, reg.name);
     QCOMPARE(decodedReg.hmac, reg.hmac);
 
     RegisterAck ack { true, QString(), applicationVersion() };
@@ -166,12 +167,13 @@ void TestProtocol::messageRoundTrips()
     QVERIFY(decodedAck.ok);
 
     PeerList list;
-    list.peers.append({ QStringLiteral("c1"), QStringLiteral("甲"), QStringLiteral("192.168.1.2:51234"), true });
-    list.peers.append({ QStringLiteral("c2"), QStringLiteral("乙"), QStringLiteral("192.168.1.3:51235"), false });
+    list.peers.append({ QStringLiteral("c1"), QStringLiteral("192.168.1.2:51234"), true });
+    list.peers.append({ QStringLiteral("c2"), QStringLiteral("192.168.1.3:51235"), false });
     PeerList decodedList;
     QVERIFY(msg::decode(msg::encode(list), &decodedList));
     QCOMPARE(decodedList.peers.size(), 2);
-    QCOMPARE(decodedList.peers.at(0).name, QStringLiteral("甲"));
+    QCOMPARE(decodedList.peers.at(0).id, QStringLiteral("c1"));
+    QCOMPARE(decodedList.peers.at(0).address, QStringLiteral("192.168.1.2:51234"));
     QVERIFY(decodedList.peers.at(0).hasDataChannel);
 
     ErrorInfo error { ErrorCode::PeerOffline, QStringLiteral("对方离线"), 99 };

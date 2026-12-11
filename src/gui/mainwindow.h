@@ -46,6 +46,8 @@ private slots:
     void showAboutQt();
     void showSettings();
     void selectPeer(int row, int column);
+    void showPeerContextMenu(const QPoint& point);
+    void communicateWithCurrentPeer();
     void onConnected();
     void onDisconnected(const QString& reason);
     void onPeerListChanged(const QList<PeerInfo>& peers);
@@ -85,7 +87,6 @@ protected:
     QComboBox* m_serverCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;
     QLineEdit* m_idEdit = nullptr;
-    QLineEdit* m_nameEdit = nullptr;
     QLineEdit* m_tokenEdit = nullptr;
     QTableWidget* m_peerTable = nullptr;
     QLabel* m_statusLabel = nullptr;

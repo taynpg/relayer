@@ -137,9 +137,10 @@ QByteArray encode(const Challenge& value)
 {
     QByteArray bytes;
     Writer stream(&bytes);
+    stream.out << value.authRequired;
     if (!writeBlob(stream.out, value.nonce))
         return {};
-    return bytes;
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
 }
 
 bool decode(const QByteArray& bytes, Challenge* out)
@@ -147,7 +148,9 @@ bool decode(const QByteArray& bytes, Challenge* out)
     if (!out)
         return false;
     Reader stream(bytes);
-    return readBlob(stream.in, &out->nonce) && out->nonce.size() >= 16;
+    stream.in >> out->authRequired;
+    return readBlob(stream.in, &out->nonce) && out->nonce.size() >= 16
+            && stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const Register& value)
@@ -155,8 +158,7 @@ QByteArray encode(const Register& value)
     QByteArray bytes;
     Writer stream(&bytes);
     stream.out << static_cast<quint8>(value.channel);
-    if (!writeString(stream.out, value.id) || !writeString(stream.out, value.name)
-        || !writeString(stream.out, value.clientVersion))
+    if (!writeString(stream.out, value.id) || !writeString(stream.out, value.clientVersion))
         return {};
     stream.out << value.capabilities;
     if (!writeBlob(stream.out, value.hmac) || stream.out.status() != QDataStream::Ok)
@@ -175,8 +177,7 @@ bool decode(const QByteArray& bytes, Register* out)
         && channel != static_cast<quint8>(Channel::Data))
         return false;
     out->channel = static_cast<Channel>(channel);
-    if (!readString(stream.in, &out->id) || !readString(stream.in, &out->name)
-        || !readString(stream.in, &out->clientVersion))
+    if (!readString(stream.in, &out->id) || !readString(stream.in, &out->clientVersion))
         return false;
     stream.in >> out->capabilities;
     return readBlob(stream.in, &out->hmac) && stream.in.status() == QDataStream::Ok;
@@ -207,8 +208,7 @@ QByteArray encode(const PeerInfo& value)
 {
     QByteArray bytes;
     Writer stream(&bytes);
-    if (!writeString(stream.out, value.id) || !writeString(stream.out, value.name)
-        || !writeString(stream.out, value.address))
+    if (!writeString(stream.out, value.id) || !writeString(stream.out, value.address))
         return {};
     stream.out << value.hasDataChannel;
     return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
@@ -219,8 +219,7 @@ bool decode(const QByteArray& bytes, PeerInfo* out)
     if (!out)
         return false;
     Reader stream(bytes);
-    if (!readString(stream.in, &out->id) || !readString(stream.in, &out->name)
-        || !readString(stream.in, &out->address))
+    if (!readString(stream.in, &out->id) || !readString(stream.in, &out->address))
         return false;
     stream.in >> out->hasDataChannel;
     return stream.in.status() == QDataStream::Ok;

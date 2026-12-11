@@ -20,12 +20,12 @@ enum class ErrorCode : quint32 {
 
 struct Challenge {
     QByteArray nonce;
+    bool authRequired = false; // false when the server has no token configured
 };
 
 struct Register {
     Channel channel = Channel::Control;
     QString id;
-    QString name;
     QString clientVersion;
     quint32 capabilities = 0;
     QByteArray hmac;
@@ -39,7 +39,6 @@ struct RegisterAck {
 
 struct PeerInfo {
     QString id;
-    QString name;
     QString address;
     bool hasDataChannel = false;
 };

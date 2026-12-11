@@ -17,7 +17,6 @@ bool SessionRegistry::add(ClientSession* session)
     if (it == m_clients.end()) {
         RegisteredClient entry;
         entry.id = session->clientId();
-        entry.name = session->displayName();
         if (session->channel() == Channel::Control) {
             entry.address = session->address();
             entry.control = session;
@@ -33,7 +32,6 @@ bool SessionRegistry::add(ClientSession* session)
         if (it->control)
             return false;
         it->control = session;
-        it->name = session->displayName();
         it->address = session->address();
     } else {
         if (it->data)
@@ -83,7 +81,7 @@ PeerList SessionRegistry::peerList() const
 {
     PeerList result;
     for (const RegisteredClient& entry : m_clients) {
-        result.peers.append(PeerInfo { entry.id, entry.name, entry.address,
+        result.peers.append(PeerInfo { entry.id, entry.address,
                                        entry.data != nullptr });
     }
     return result;

@@ -63,15 +63,12 @@ int main(int argc, char* argv[])
                        QStringLiteral("addr"), QStringLiteral("0.0.0.0") });
     parser.addOption({ QStringLiteral("port"), QStringLiteral("listen port"),
                        QStringLiteral("port"), QString::number(kDefaultPort) });
-    parser.addOption({ QStringLiteral("token"), QStringLiteral("shared authentication token"),
+    parser.addOption({ QStringLiteral("token"),
+                       QStringLiteral("shared authentication token (omit to disable auth)"),
                        QStringLiteral("token"), QString() });
     parser.process(app);
 
     const QString token = parser.value(QStringLiteral("token"));
-    if (token.isEmpty()) {
-        QTextStream(stderr) << QStringLiteral("error: --token must not be empty\n");
-        return 2;
-    }
 
     bool portOk = false;
     const quint16 port = parser.value(QStringLiteral("port")).toUShort(&portOk);
