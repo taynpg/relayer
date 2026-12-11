@@ -4,6 +4,7 @@
 #include "client_id.h"
 #include "framecodec.h"
 #include "messages.h"
+#include "path_util.h"
 #include "protocol.h"
 
 using namespace relayer::core;
@@ -24,6 +25,7 @@ private slots:
     void fileMessagesRoundTrip();
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
+    void mappingPathsResolveName();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -340,6 +342,37 @@ void TestProtocol::generatedClientIdIsValid()
         seen.insert(id);
     }
     QVERIFY(seen.size() > 1);
+}
+
+void TestProtocol::mappingPathsResolveName()
+{
+    using namespace relayer::core;
+    QCOMPARE(fileNamePart(QStringLiteral("D:/data/report.txt")),
+             QStringLiteral("report.txt"));
+    QCOMPARE(parentPathPart(QStringLiteral("D:/data/report.txt")),
+             QStringLiteral("D:/data"));
+    QCOMPARE(joinPath(QStringLiteral("D:/data/"), QStringLiteral("report.txt")),
+             QStringLiteral("D:/data/report.txt"));
+
+    // 目录列 + 文件名列：传输时必须拼出完整路径。
+    QCOMPARE(resolvePathWithName(QStringLiteral("D:/out"), QStringLiteral("report.txt")),
+             QStringLiteral("D:/out/report.txt"));
+    QCOMPARE(pathDirectory(QStringLiteral("D:/out"), QStringLiteral("report.txt")),
+             QStringLiteral("D:/out"));
+
+    // 历史配置里目录列已是完整路径，不能重复拼接文件名。
+    QCOMPARE(resolvePathWithName(QStringLiteral("D:/out/report.txt"),
+                                 QStringLiteral("report.txt")),
+             QStringLiteral("D:/out/report.txt"));
+    QCOMPARE(pathDirectory(QStringLiteral("D:/out/report.txt"),
+                           QStringLiteral("report.txt")),
+             QStringLiteral("D:/out"));
+
+    // 目录行：名字与路径末段一致，同样不重复拼接。
+    QCOMPARE(resolvePathWithName(QStringLiteral("/srv/my.dir"), QStringLiteral("my.dir")),
+             QStringLiteral("/srv/my.dir"));
+    QCOMPARE(pathDirectory(QStringLiteral("/srv/my.dir"), QStringLiteral("my.dir")),
+             QStringLiteral("/srv"));
 }
 
 QTEST_MAIN(TestProtocol)

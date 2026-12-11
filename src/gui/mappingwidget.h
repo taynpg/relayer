@@ -1,14 +1,17 @@
 #pragma once
 
 #include "file_service.h"
+#include "path_util.h"
 
 #include <QList>
+#include <QSet>
 #include <QString>
 #include <QWidget>
 
 class QComboBox;
 class QMimeData;
 class QListWidget;
+class QListWidgetItem;
 class QPushButton;
 class QTableWidget;
 class QPoint;
@@ -46,10 +49,6 @@ public:
     void setFallbackPeerId(const QString& id) { m_fallbackPeerId = id; }
     void persist();
 
-    static QString fileNamePart(const QString& path);
-    static QString parentPathPart(const QString& path);
-    static QString joinRemote(const QString& dir, const QString& name);
-
 signals:
     void statusMessage(const QString& message);
     // Ask the main window to navigate a file browser to a path.
@@ -62,7 +61,8 @@ private slots:
     void duplicateProfile();
     void removeProfile();
     void saveProfile();
-    void onTagSelected();
+    void onTagToggled();
+    void onTagContextMenu(const QPoint& point);
     void addRow();
     void removeRow();
     void uploadSelected();
@@ -92,6 +92,7 @@ private:
 
     QComboBox* m_profileCombo = nullptr;
     QListWidget* m_tagList = nullptr;
+    QSet<QString> m_visibleTags; // empty means no tag filter
     QTableWidget* m_table = nullptr;
     QPushButton* m_saveButton = nullptr;
 };

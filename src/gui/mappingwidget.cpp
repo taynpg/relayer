@@ -14,7 +14,7 @@
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QFileInfo>
-#include <QGroupBox>
+#include <QFrame>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -96,7 +96,10 @@ protected:
         const QPoint pos = event->pos();
 #endif
         const int row = rowAt(pos.y());
-        const int column = columnAt(pos.x());
+        // Columns can be reordered by the user; convert the visual position to
+        // the logical column before treating it as 本地目录 / 远端目录.
+        const int visual = horizontalHeader()->visualIndexAt(pos.x());
+        const int column = horizontalHeader()->logicalIndex(visual);
         emit filesDropped(row, column, event->mimeData());
         event->acceptProposedAction();
     }
@@ -159,7 +162,7 @@ private:
             return;
         }
         for (const FileEntry& entry : entries) {
-            const QString childPath = MappingWidget::joinRemote(m_currentPath, entry.name);
+            const QString childPath = core::joinPath(m_currentPath, entry.name);
             const QString relative = m_currentPrefix.isEmpty()
                     ? entry.name
                     : m_currentPrefix + QStringLiteral("/") + entry.name;
@@ -205,12 +208,12 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     root->addLayout(profileRow);
 
     auto* body = new QHBoxLayout();
-    auto* tagGroup = new QGroupBox(QStringLiteral("标记筛选"), this);
-    auto* tagLayout = new QVBoxLayout(tagGroup);
-    m_tagList = new QListWidget(tagGroup);
-    tagLayout->addWidget(m_tagList);
-    tagGroup->setMaximumWidth(170);
-    body->addWidget(tagGroup);
+    // relayFile keeps the mark filter as a plain frameless checkable list.
+    m_tagList = new QListWidget(this);
+    m_tagList->setFrameShape(QFrame::NoFrame);
+    m_tagList->setMaximumWidth(170);
+    m_tagList->setContextMenuPolicy(Qt::CustomContextMenu);
+    body->addWidget(m_tagList);
 
     auto* dropTable = new MappingTable(this);
     m_table = dropTable;
@@ -219,14 +222,15 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
                                          QStringLiteral("标记"), QStringLiteral("本地目录"),
                                          QStringLiteral("远端目录"), QStringLiteral("远端ID") });
     m_table->verticalHeader()->setVisible(false);
-    // relayFile column policy: short columns are Fixed (not draggable), the
-    // two directory columns are Stretch so they share the remaining width and
-    // no horizontal scroll bar appears.
+    // relayFile column policy: short columns keep a fixed width, the two
+    // directory columns stretch to fill the rest. Column order, however, is
+    // user-draggable (QHeaderView::sectionsMovable defaults to true in relayFile).
     m_table->setColumnWidth(0, 130);   // 文件名
     m_table->setColumnWidth(1, 60);    // 类型
     m_table->setColumnWidth(2, 80);    // 标记
     m_table->setColumnWidth(5, 80);    // 远端ID
     auto* header = m_table->horizontalHeader();
+    header->setSectionsMovable(true);
     header->setSectionResizeMode(0, QHeaderView::Fixed);
     header->setSectionResizeMode(1, QHeaderView::Fixed);
     header->setSectionResizeMode(2, QHeaderView::Fixed);
@@ -254,8 +258,16 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     connect(duplicateButton, &QPushButton::clicked, this, &MappingWidget::duplicateProfile);
     connect(deleteProfileButton, &QPushButton::clicked, this, &MappingWidget::removeProfile);
     connect(m_saveButton, &QPushButton::clicked, this, &MappingWidget::saveProfile);
-    connect(m_tagList, &QListWidget::currentItemChanged,
-            this, &MappingWidget::onTagSelected);
+    connect(m_tagList, &QListWidget::itemChanged,
+            this, &MappingWidget::onTagToggled);
+    connect(m_tagList, &QListWidget::itemDoubleClicked, this,
+            [](QListWidgetItem* item) {
+                if (item)
+                    item->setCheckState(item->checkState() == Qt::Checked
+                                            ? Qt::Unchecked : Qt::Checked);
+            });
+    connect(m_tagList, &QListWidget::customContextMenuRequested,
+            this, &MappingWidget::onTagContextMenu);
     connect(addRowButton, &QPushButton::clicked, this, &MappingWidget::addRow);
     connect(removeRowButton, &QPushButton::clicked, this, &MappingWidget::removeRow);
     connect(uploadButton, &QPushButton::clicked, this, &MappingWidget::uploadSelected);
@@ -485,8 +497,8 @@ void MappingWidget::loadTable()
 
 void MappingWidget::rebuildTags()
 {
-    const QString previous = m_tagList->currentItem()
-            ? m_tagList->currentItem()->text() : QStringLiteral("全部");
+    const QSet<QString> previous = m_visibleTags;
+    const bool filtered = !previous.isEmpty();
     QSet<QString> tags;
     for (const MappingEntry& entry : tableEntries()) {
         for (const QString& tag : entry.tags.split(',', Qt::SkipEmptyParts))
@@ -494,27 +506,55 @@ void MappingWidget::rebuildTags()
     }
     m_tagList->blockSignals(true);
     m_tagList->clear();
-    m_tagList->addItem(QStringLiteral("全部"));
     const QStringList sorted = QStringList(tags.cbegin(), tags.cend());
-    for (const QString& tag : sorted)
-        m_tagList->addItem(tag);
-    for (int i = 0; i < m_tagList->count(); ++i) {
-        if (m_tagList->item(i)->text() == previous) {
-            m_tagList->setCurrentRow(i);
-            break;
-        }
+    for (const QString& tag : sorted) {
+        auto* item = new QListWidgetItem(tag, m_tagList);
+        item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsUserCheckable
+                       | Qt::ItemIsEnabled);
+        item->setCheckState(!filtered || previous.contains(tag)
+                                ? Qt::Checked : Qt::Unchecked);
     }
-    if (m_tagList->currentRow() < 0)
-        m_tagList->setCurrentRow(0);
     m_tagList->blockSignals(false);
+    onTagToggled();
+}
+
+void MappingWidget::onTagToggled()
+{
+    QSet<QString> visible;
+    bool allChecked = true;
+    for (int i = 0; i < m_tagList->count(); ++i) {
+        QListWidgetItem* item = m_tagList->item(i);
+        if (item->checkState() == Qt::Checked)
+            visible.insert(item->text());
+        else
+            allChecked = false;
+    }
+    // relayFile semantics: everything checked means "no filter". An empty
+    // set is also treated as unfiltered, so unchecked-all never blanks the view.
+    m_visibleTags = allChecked ? QSet<QString>() : visible;
+    applyFilter();
+}
+
+void MappingWidget::onTagContextMenu(const QPoint& point)
+{
+    QMenu menu(m_tagList);
+    QAction* all = menu.addAction(MenuIcons::selectAll(), QStringLiteral("全选"));
+    menu.addAction(MenuIcons::unselectAll(), QStringLiteral("取消全选"));
+    QAction* chosen = menu.exec(m_tagList->viewport()->mapToGlobal(point));
+    if (!chosen)
+        return;
+    const Qt::CheckState state = chosen == all ? Qt::Checked : Qt::Unchecked;
+    m_tagList->blockSignals(true);
+    for (int i = 0; i < m_tagList->count(); ++i)
+        m_tagList->item(i)->setCheckState(state);
+    m_tagList->blockSignals(false);
+    onTagToggled();
 }
 
 void MappingWidget::applyFilter()
 {
-    QListWidgetItem* current = m_tagList->currentItem();
-    const QString tag = current ? current->text() : QStringLiteral("全部");
     for (int row = 0; row < m_table->rowCount(); ++row) {
-        if (tag == QStringLiteral("全部")) {
+        if (m_visibleTags.isEmpty()) {
             m_table->setRowHidden(row, false);
             continue;
         }
@@ -523,18 +563,13 @@ void MappingWidget::applyFilter()
                                          : QStringList();
         bool matched = false;
         for (const QString& value : rowTags) {
-            if (value.trimmed() == tag) {
+            if (m_visibleTags.contains(value.trimmed())) {
                 matched = true;
                 break;
             }
         }
         m_table->setRowHidden(row, !matched);
     }
-}
-
-void MappingWidget::onTagSelected()
-{
-    applyFilter();
 }
 
 void MappingWidget::onCellChanged(int, int)
@@ -577,8 +612,8 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
         while (row >= m_table->rowCount())
             m_table->insertRow(m_table->rowCount());
 
-        const QString name = fileNamePart(sourcePath);
-        const QString dirPart = isDir ? sourcePath : parentPathPart(sourcePath);
+        const QString name = core::fileNamePart(sourcePath);
+        const QString dirPart = isDir ? sourcePath : core::parentPathPart(sourcePath);
         const QString mark = isDir ? QStringLiteral("Dir") :
                               (QFileInfo(name).suffix().isEmpty()
                                    ? QStringLiteral("File")
@@ -648,34 +683,6 @@ void MappingWidget::removeRow()
     rebuildTags();
 }
 
-QString MappingWidget::fileNamePart(const QString& path)
-{
-    QString trimmed = path;
-    while (trimmed.endsWith('/') || trimmed.endsWith('\\'))
-        trimmed.chop(1);
-    const int slash = std::max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-    return slash < 0 ? trimmed : trimmed.mid(slash + 1);
-}
-
-QString MappingWidget::parentPathPart(const QString& path)
-{
-    QString trimmed = path;
-    while (trimmed.endsWith('/') || trimmed.endsWith('\\'))
-        trimmed.chop(1);
-    const int slash = std::max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-    return slash < 0 ? QString() : trimmed.left(slash);
-}
-
-QString MappingWidget::joinRemote(const QString& dir, const QString& name)
-{
-    if (dir.isEmpty())
-        return name;
-    if (dir.endsWith('/') || dir.endsWith('\\'))
-        return dir + name;
-    const QChar separator = dir.contains('\\') && !dir.contains('/') ? QChar('\\') : QChar('/');
-    return dir + separator + name;
-}
-
 void MappingWidget::uploadSelected()
 {
     const int row = m_table->currentRow();
@@ -689,22 +696,28 @@ void MappingWidget::uploadSelected()
         emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
         return;
     }
-    if (!QFileInfo::exists(entry.localPath)) {
-        emit statusMessage(QStringLiteral("本地路径不存在：%1").arg(entry.localPath));
+    // The name column carries the file/folder name; the directory columns only
+    // carry the parent directory. Older profiles stored a full path there, so
+    // resolve both forms before building the transfer entries.
+    const QString name = core::fileNamePart(entry.name);
+    const QString localPath = core::resolvePathWithName(entry.localPath, name);
+    if (localPath.isEmpty() || !QFileInfo::exists(localPath)) {
+        emit statusMessage(QStringLiteral("本地路径不存在：%1").arg(localPath));
         return;
     }
-    const QString remoteDir = parentPathPart(entry.remotePath);
-    const QString remoteName = fileNamePart(entry.remotePath);
+    const QString remotePath = core::resolvePathWithName(entry.remotePath, name);
+    const QString remoteDir = core::pathDirectory(entry.remotePath, name);
+    const QString remoteName = core::fileNamePart(remotePath);
     if (remoteDir.isEmpty() || remoteName.isEmpty()) {
-        emit statusMessage(QStringLiteral("远端路径不完整：%1").arg(entry.remotePath));
+        emit statusMessage(QStringLiteral("远端路径不完整：%1").arg(remotePath));
         return;
     }
 
     const bool isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
             || entry.type.contains(QStringLiteral("目录"));
     if (isDir) {
-        QList<TransferEntry> entries = FileService::expandLocalPaths({ entry.localPath });
-        const QString localName = fileNamePart(entry.localPath);
+        QList<TransferEntry> entries = FileService::expandLocalPaths({ localPath });
+        const QString localName = core::fileNamePart(localPath);
         for (TransferEntry& item : entries) {
             if (item.relativePath == localName) {
                 item.relativePath = remoteName;
@@ -715,13 +728,13 @@ void MappingWidget::uploadSelected()
         }
         m_service->pushEntries(peer, entries, remoteDir, ConflictPolicy::Overwrite);
     } else {
-        const QFileInfo info(entry.localPath);
+        const QFileInfo info(localPath);
         const QList<TransferEntry> entries { { info.absoluteFilePath(), remoteName, false,
                                                static_cast<quint64>(info.size()) } };
         m_service->pushEntries(peer, entries, remoteDir, ConflictPolicy::Overwrite);
     }
     emit statusMessage(QStringLiteral("已发起上传：%1 → %2@%3")
-                           .arg(entry.localPath, entry.remotePath, peer));
+                           .arg(localPath, remotePath, peer));
 }
 
 void MappingWidget::downloadSelected()
@@ -737,27 +750,30 @@ void MappingWidget::downloadSelected()
         emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
         return;
     }
-    if (entry.remotePath.isEmpty()) {
+    const QString name = core::fileNamePart(entry.name);
+    const QString remotePath = core::resolvePathWithName(entry.remotePath, name);
+    if (remotePath.isEmpty()) {
         emit statusMessage(QStringLiteral("远端路径为空"));
         return;
     }
-    const QString localDir = parentPathPart(entry.localPath);
-    const QString localName = fileNamePart(entry.localPath);
+    const QString localPath = core::resolvePathWithName(entry.localPath, name);
+    const QString localDir = core::pathDirectory(entry.localPath, name);
+    const QString localName = core::fileNamePart(localPath);
     if (localDir.isEmpty() || localName.isEmpty()) {
-        emit statusMessage(QStringLiteral("本地路径不完整：%1").arg(entry.localPath));
+        emit statusMessage(QStringLiteral("本地路径不完整：%1").arg(localPath));
         return;
     }
 
     const bool isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
             || entry.type.contains(QStringLiteral("目录"));
     if (isDir) {
-        collectRemoteTree(peer, entry.remotePath, localName, localDir);
+        collectRemoteTree(peer, remotePath, localName, localDir);
     } else {
-        const QList<TransferEntry> entries { { entry.remotePath, localName, false, 0 } };
+        const QList<TransferEntry> entries { { remotePath, localName, false, 0 } };
         m_service->pullFiles(peer, entries, localDir, ConflictPolicy::Overwrite);
     }
     emit statusMessage(QStringLiteral("已发起下载：%2@%1 → %3")
-                           .arg(peer, entry.remotePath, entry.localPath));
+                           .arg(peer, remotePath, localPath));
 }
 
 void MappingWidget::collectRemoteTree(const QString& peerId, const QString& remotePath,
