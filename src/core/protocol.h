@@ -67,6 +67,14 @@ enum class PeerMessageType : quint16 {
 
     ListDirRequest = 10,
     ListDirResponse = 11,
+    CreateDirRequest = 12,
+    CreateDirResponse = 13,
+    RenameRequest = 14,
+    RenameResponse = 15,
+    DeleteRequest = 16,
+    DeleteResponse = 17,
+    FileInfoRequest = 18,
+    FileInfoResponse = 19,
 
     FileOffer = 20,
     FileAccept = 21,

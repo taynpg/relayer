@@ -1,0 +1,664 @@
+#include "file_service.h"
+
+#include "protocol.h"
+
+#include <QtCore/QDateTime>
+#include <QtCore/QDir>
+#include <QtCore/QDirIterator>
+#include <QtCore/QFileInfo>
+#include <QtCore/QMetaObject>
+
+#include <algorithm>
+
+using namespace relayer::core;
+
+namespace relayer::client {
+
+namespace {
+quint64 totalSizeOf(const QList<TransferEntry>& entries)
+{
+    quint64 total = 0;
+    for (const TransferEntry& entry : entries) {
+        if (!entry.isDir)
+            total += entry.size;
+    }
+    return total;
+}
+} // namespace
+
+FileService::FileService(RelayClient* client, QObject* parent)
+    : QObject(parent)
+    , m_client(client)
+{
+}
+
+FileService::~FileService()
+{
+    for (TransferState& state : m_transfers)
+        closeFile(state);
+}
+
+QList<FileEntry> FileService::listLocal(const QString& path, const QString& filter,
+                                        QString* error)
+{
+    QDir directory(path);
+    if (!directory.exists()) {
+        if (error)
+            *error = QStringLiteral("目录不存在：%1").arg(path);
+        return {};
+    }
+
+    QStringList nameFilters;
+    const QString trimmed = filter.trimmed();
+    if (!trimmed.isEmpty()) {
+        if (trimmed.contains('*') || trimmed.contains('?'))
+            nameFilters << trimmed;
+        else
+            nameFilters << QStringLiteral("*%1*").arg(trimmed);
+    }
+
+    const QFileInfoList infos = directory.entryInfoList(
+        nameFilters,
+        QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable,
+        QDir::Name | QDir::DirsFirst);
+
+    QList<FileEntry> result;
+    result.reserve(infos.size());
+    for (const QFileInfo& info : infos)
+        result.append(localEntry(info.absoluteFilePath(), nullptr));
+    return result;
+}
+
+FileEntry FileService::localEntry(const QString& path, bool* ok)
+{
+    const QFileInfo info(path);
+    if (ok)
+        *ok = info.exists();
+    FileEntry entry;
+    entry.name = info.fileName();
+    entry.isDir = info.isDir();
+    entry.size = info.isDir() ? 0 : static_cast<quint64>(info.size());
+    entry.modifiedMs = info.exists() ? info.lastModified().toMSecsSinceEpoch() : 0;
+    return entry;
+}
+
+QList<TransferEntry> FileService::expandLocalPaths(const QStringList& paths)
+{
+    QList<TransferEntry> result;
+    for (const QString& path : paths) {
+        const QFileInfo info(path);
+        if (!info.exists())
+            continue;
+
+        if (!info.isDir()) {
+            result.append({ info.absoluteFilePath(), info.fileName(), false,
+                            static_cast<quint64>(info.size()) });
+            continue;
+        }
+
+        result.append({ info.absoluteFilePath(), info.fileName(), true, 0 });
+        QDirIterator iterator(info.absoluteFilePath(),
+                              QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable,
+                              QDirIterator::Subdirectories);
+        while (iterator.hasNext()) {
+            iterator.next();
+            const QFileInfo child = iterator.fileInfo();
+            const QString relative = info.fileName() + QStringLiteral("/")
+                    + QDir(info.absoluteFilePath()).relativeFilePath(child.absoluteFilePath());
+            result.append({ child.absoluteFilePath(), relative, child.isDir(),
+                            child.isDir() ? 0 : static_cast<quint64>(child.size()) });
+        }
+    }
+
+    std::stable_sort(result.begin(), result.end(),
+                     [](const TransferEntry& lhs, const TransferEntry& rhs) {
+                         return lhs.isDir && !rhs.isDir;
+                     });
+    return result;
+}
+
+void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
+{
+    Q_UNUSED(channel)
+    switch (envelope.type) {
+    case PeerMessageType::ListDirRequest: {
+        ListDirRequest request;
+        if (msg::decode(envelope.body, &request))
+            respondList(envelope.fromId, request);
+        break;
+    }
+    case PeerMessageType::CreateDirRequest:
+    case PeerMessageType::DeleteRequest: {
+        PathRequest request;
+        if (msg::decode(envelope.body, &request))
+            respondPath(envelope.fromId, envelope.type, request.path);
+        break;
+    }
+    case PeerMessageType::RenameRequest: {
+        RenameRequest request;
+        if (msg::decode(envelope.body, &request))
+            respondRename(envelope.fromId, request);
+        break;
+    }
+    case PeerMessageType::FileInfoRequest: {
+        PathRequest request;
+        if (msg::decode(envelope.body, &request))
+            respondInfo(envelope.fromId, request.path);
+        break;
+    }
+    case PeerMessageType::FileOffer: {
+        TransferOffer offer;
+        if (msg::decode(envelope.body, &offer))
+            handleOffer(envelope.fromId, offer);
+        break;
+    }
+    case PeerMessageType::FileAccept: {
+        TransferAccept accept;
+        if (msg::decode(envelope.body, &accept))
+            handleAccept(envelope.fromId, accept);
+        break;
+    }
+    case PeerMessageType::FileData: {
+        TransferData data;
+        if (msg::decode(envelope.body, &data))
+            handleData(envelope.fromId, data);
+        break;
+    }
+    case PeerMessageType::FileEnd: {
+        TransferEnd end;
+        if (msg::decode(envelope.body, &end))
+            handleEnd(envelope.fromId, end);
+        break;
+    }
+    case PeerMessageType::FileCancel: {
+        TransferCancel cancel;
+        if (msg::decode(envelope.body, &cancel))
+            handleCancel(envelope.fromId, cancel);
+        break;
+    }
+    case PeerMessageType::ListDirResponse: {
+        ListDirResponse response;
+        if (msg::decode(envelope.body, &response)) {
+            emit remoteListed(envelope.fromId, response.path, response.ok,
+                              response.error, response.entries);
+        } else {
+            emit log(QStringLiteral("malformed ListDirResponse"));
+        }
+        break;
+    }
+    case PeerMessageType::CreateDirResponse:
+    case PeerMessageType::DeleteResponse:
+    case PeerMessageType::RenameResponse: {
+        PathResponse response;
+        if (msg::decode(envelope.body, &response)) {
+            emit pathOperationDone(envelope.fromId, envelope.type, response.ok,
+                                   response.error, response.path);
+        }
+        break;
+    }
+    case PeerMessageType::FileInfoResponse: {
+        FileInfoResponse response;
+        if (msg::decode(envelope.body, &response)) {
+            emit fileInfoReceived(envelope.fromId, response.ok, response.error,
+                                  response.entry);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void FileService::listRemote(const QString& peerId, const QString& path, const QString& filter)
+{
+    if (peerId.isEmpty())
+        return;
+    m_client->sendTo(peerId, PeerMessageType::ListDirRequest,
+                     msg::encode(ListDirRequest { path, filter }), Channel::Control);
+}
+
+void FileService::createRemoteDir(const QString& peerId, const QString& path)
+{
+    m_client->sendTo(peerId, PeerMessageType::CreateDirRequest,
+                     msg::encode(PathRequest { path }), Channel::Control);
+}
+
+void FileService::renameRemote(const QString& peerId, const QString& from, const QString& to)
+{
+    m_client->sendTo(peerId, PeerMessageType::RenameRequest,
+                     msg::encode(RenameRequest { from, to }), Channel::Control);
+}
+
+void FileService::deleteRemote(const QString& peerId, const QString& path)
+{
+    m_client->sendTo(peerId, PeerMessageType::DeleteRequest,
+                     msg::encode(PathRequest { path }), Channel::Control);
+}
+
+void FileService::requestFileInfo(const QString& peerId, const QString& path)
+{
+    m_client->sendTo(peerId, PeerMessageType::FileInfoRequest,
+                     msg::encode(PathRequest { path }), Channel::Control);
+}
+
+void FileService::respondList(const QString& peerId, const ListDirRequest& request)
+{
+    QString error;
+    ListDirResponse response;
+    response.path = request.path;
+    response.entries = listLocal(request.path, request.filter, &error);
+    response.ok = error.isEmpty();
+    response.error = error;
+    m_client->sendTo(peerId, PeerMessageType::ListDirResponse,
+                     msg::encode(response), Channel::Control);
+}
+
+void FileService::respondPath(const QString& peerId, PeerMessageType type, const QString& path)
+{
+    const bool isCreate = type == PeerMessageType::CreateDirRequest;
+    PathResponse response;
+    response.path = path;
+    if (isCreate) {
+        response.ok = QDir().mkpath(path);
+        if (!response.ok)
+            response.error = QStringLiteral("无法创建目录：%1").arg(path);
+    } else {
+        const QFileInfo info(path);
+        response.ok = info.isDir() ? QDir(path).removeRecursively() : QFile::remove(path);
+        if (!response.ok)
+            response.error = QStringLiteral("无法删除：%1").arg(path);
+    }
+    m_client->sendTo(peerId,
+                     isCreate ? PeerMessageType::CreateDirResponse
+                              : PeerMessageType::DeleteResponse,
+                     msg::encode(response), Channel::Control);
+}
+
+void FileService::respondRename(const QString& peerId, const RenameRequest& request)
+{
+    PathResponse response;
+    response.path = request.to;
+    response.ok = QFile::rename(request.from, request.to);
+    if (!response.ok)
+        response.error = QStringLiteral("重命名失败：%1").arg(request.from);
+    m_client->sendTo(peerId, PeerMessageType::RenameResponse,
+                     msg::encode(response), Channel::Control);
+}
+
+void FileService::respondInfo(const QString& peerId, const QString& path)
+{
+    bool ok = false;
+    FileInfoResponse response;
+    response.path = path;
+    response.entry = localEntry(path, &ok);
+    response.ok = ok;
+    if (!ok)
+        response.error = QStringLiteral("路径不存在：%1").arg(path);
+    m_client->sendTo(peerId, PeerMessageType::FileInfoResponse,
+                     msg::encode(response), Channel::Control);
+}
+
+QUuid FileService::pushFiles(const QString& peerId, const QStringList& sourcePaths,
+                             const QString& targetDir, ConflictPolicy policy)
+{
+    TransferOffer offer;
+    offer.id = QUuid::createUuid();
+    offer.role = TransferRole::Push;
+    offer.targetDir = targetDir;
+    offer.conflict = policy;
+    offer.entries = expandLocalPaths(sourcePaths);
+    if (offer.entries.isEmpty()) {
+        emit log(QStringLiteral("没有可上传的文件"));
+        return {};
+    }
+
+    TransferState state;
+    state.id = offer.id;
+    state.peerId = peerId;
+    state.targetDir = targetDir;
+    state.entries = offer.entries;
+    state.weAreSender = true;
+    state.outgoing = true;
+    state.awaitingAccept = true;
+    state.conflict = policy;
+    state.totalBytes = totalSizeOf(offer.entries);
+    state.timer.start();
+    m_transfers.insert(offer.id, state);
+
+    m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
+    emit transferCreated(offer.id, offer, true);
+    return offer.id;
+}
+
+QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& entries,
+                             const QString& targetDir, ConflictPolicy policy)
+{
+    if (entries.isEmpty())
+        return {};
+
+    TransferOffer offer;
+    offer.id = QUuid::createUuid();
+    offer.role = TransferRole::Pull;
+    offer.targetDir = targetDir;
+    offer.conflict = policy;
+    offer.entries = entries;
+
+    TransferState state;
+    state.id = offer.id;
+    state.peerId = peerId;
+    state.targetDir = targetDir;
+    state.entries = entries;
+    state.weAreSender = false;
+    state.outgoing = true;
+    state.awaitingAccept = true;
+    state.conflict = policy;
+    state.totalBytes = totalSizeOf(entries);
+    state.timer.start();
+    m_transfers.insert(offer.id, state);
+
+    m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
+    emit transferCreated(offer.id, offer, true);
+    return offer.id;
+}
+
+void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
+{
+    if (m_transfers.contains(offer.id))
+        return;
+
+    TransferState state;
+    state.id = offer.id;
+    state.peerId = peerId;
+    state.entries = offer.entries;
+    state.targetDir = offer.role == TransferRole::Push ? offer.targetDir : QString();
+    state.weAreSender = offer.role == TransferRole::Pull;
+    state.outgoing = false;
+    state.awaitingOfferResponse = true;
+    state.conflict = offer.conflict;
+    state.totalBytes = totalSizeOf(offer.entries);
+    state.timer.start();
+    m_transfers.insert(offer.id, state);
+
+    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节")
+                 .arg(peerId)
+                 .arg(offer.entries.size())
+                 .arg(state.totalBytes));
+    emit transferCreated(offer.id, offer, false);
+}
+
+void FileService::respondToOffer(const QUuid& id, bool accepted, ConflictPolicy policy)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || !it->awaitingOfferResponse)
+        return;
+
+    TransferAccept response;
+    response.id = id;
+    response.accepted = accepted;
+    response.conflict = policy;
+    response.reason = accepted ? QString() : QStringLiteral("对方拒绝传输");
+    m_client->sendTo(it->peerId, PeerMessageType::FileAccept,
+                     msg::encode(response), Channel::Control);
+
+    it->awaitingOfferResponse = false;
+    it->conflict = policy;
+    emit transferAccepted(id, accepted, response.reason);
+    if (!accepted) {
+        finishTransfer(id, false, response.reason);
+    } else if (it->weAreSender) {
+        startSending(id);
+    } else {
+        createDirectories(*it);
+    }
+}
+
+void FileService::handleAccept(const QString& peerId, const TransferAccept& accept)
+{
+    Q_UNUSED(peerId)
+    auto it = m_transfers.find(accept.id);
+    if (it == m_transfers.end() || !it->awaitingAccept)
+        return;
+
+    it->awaitingAccept = false;
+    it->conflict = accept.conflict;
+    emit transferAccepted(accept.id, accept.accepted, accept.reason);
+    if (!accept.accepted) {
+        finishTransfer(accept.id, false,
+                       accept.reason.isEmpty() ? QStringLiteral("对方拒绝传输") : accept.reason);
+    } else if (it->weAreSender) {
+        startSending(accept.id);
+    } else {
+        createDirectories(*it);
+    }
+}
+
+void FileService::startSending(const QUuid& id)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end())
+        return;
+    it->currentIndex = 0;
+    it->fileOffset = 0;
+    closeFile(*it);
+    QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
+}
+
+void FileService::sendNextChunk(const QUuid& id)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || it->cancelled)
+        return;
+    TransferState& state = *it;
+
+    if (!state.file || !state.file->isOpen()) {
+        closeFile(state);
+        while (state.currentIndex < state.entries.size()) {
+            const TransferEntry& entry = state.entries.at(state.currentIndex);
+            if (entry.isDir) {
+                ++state.currentIndex;
+                continue;
+            }
+            auto* file = new QFile(entry.sourcePath);
+            if (!file->open(QIODevice::ReadOnly)) {
+                emit log(QStringLiteral("无法读取文件：%1").arg(entry.sourcePath));
+                delete file;
+                ++state.currentIndex;
+                continue;
+            }
+            state.file = file;
+            state.fileOffset = 0;
+            state.currentRelativePath = entry.relativePath;
+            break;
+        }
+
+        if (!state.file) {
+            TransferEnd end;
+            end.id = id;
+            end.ok = true;
+            end.bytes = state.transferredBytes;
+            // End must travel on the same socket as the data chunks: separate
+            // TCP connections do not preserve ordering relative to each other.
+            m_client->sendTo(state.peerId, PeerMessageType::FileEnd,
+                             msg::encode(end), Channel::Data);
+            finishTransfer(id, true, {});
+            return;
+        }
+    }
+
+    const TransferEntry& entry = state.entries.at(state.currentIndex);
+    const QByteArray chunk = state.file->read(core::kChunkSize);
+    if (chunk.isEmpty()) {
+        closeFile(state);
+        ++state.currentIndex;
+        state.currentRelativePath.clear();
+        QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
+        return;
+    }
+
+    TransferData data;
+    data.id = id;
+    data.relativePath = state.currentRelativePath;
+    data.offset = state.fileOffset;
+    data.totalSize = entry.size;
+    data.data = chunk;
+    if (!m_client->sendTo(state.peerId, PeerMessageType::FileData,
+                          msg::encode(data), Channel::Data)) {
+        finishTransfer(id, false, QStringLiteral("数据通道发送失败"));
+        return;
+    }
+
+    state.fileOffset += static_cast<quint64>(chunk.size());
+    state.transferredBytes += static_cast<quint64>(chunk.size());
+    emitProgress(state);
+    QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
+}
+
+void FileService::prepareOutputFile(TransferState& state, const QString& relativePath,
+                                    quint64 offset)
+{
+    QString relative = relativePath;
+    relative.replace('\\', '/');
+    while (relative.startsWith('/'))
+        relative.remove(0, 1);
+    if (relative.isEmpty() || relative.contains(QStringLiteral(".."))) {
+        emit log(QStringLiteral("拒绝非法相对路径：%1").arg(relativePath));
+        return;
+    }
+
+    const QString base = QDir::cleanPath(state.targetDir);
+    const QString target = QDir::cleanPath(base + QStringLiteral("/") + relative);
+    if (!target.startsWith(base, Qt::CaseInsensitive)) {
+        emit log(QStringLiteral("拒绝越界路径：%1").arg(relativePath));
+        return;
+    }
+
+    if (state.conflict == ConflictPolicy::Skip && QFileInfo::exists(target))
+        return;
+
+    QString finalTarget = target;
+    if (state.conflict == ConflictPolicy::Rename && QFileInfo::exists(target)) {
+        const QFileInfo info(target);
+        for (int i = 1; i < 10000; ++i) {
+            const QString candidate = info.absolutePath() + QStringLiteral("/")
+                    + info.completeBaseName() + QStringLiteral("_") + QString::number(i)
+                    + (info.suffix().isEmpty() ? QString() : QStringLiteral(".") + info.suffix());
+            if (!QFileInfo::exists(candidate)) {
+                finalTarget = candidate;
+                break;
+            }
+        }
+    }
+
+    QDir().mkpath(QFileInfo(finalTarget).absolutePath());
+    auto* file = new QFile(finalTarget);
+    const QIODevice::OpenMode mode = offset == 0 ? QIODevice::WriteOnly : QIODevice::Append;
+    if (!file->open(mode)) {
+        emit log(QStringLiteral("无法写入文件：%1").arg(finalTarget));
+        delete file;
+        return;
+    }
+    state.file = file;
+    state.currentRelativePath = relativePath;
+}
+
+void FileService::createDirectories(const TransferState& state)
+{
+    if (state.targetDir.isEmpty())
+        return;
+    for (const TransferEntry& entry : state.entries) {
+        if (entry.isDir)
+            QDir().mkpath(QDir(state.targetDir).filePath(entry.relativePath));
+    }
+}
+
+void FileService::handleData(const QString& peerId, const TransferData& data)
+{
+    Q_UNUSED(peerId)
+    auto it = m_transfers.find(data.id);
+    if (it == m_transfers.end() || it->weAreSender || it->cancelled)
+        return;
+    TransferState& state = *it;
+
+    if (!state.file || state.currentRelativePath != data.relativePath) {
+        closeFile(state);
+        prepareOutputFile(state, data.relativePath, data.offset);
+        if (!state.file) {
+            state.skippedFiles.insert(data.relativePath);
+            return;
+        }
+    }
+
+    if (!state.file->seek(static_cast<qint64>(data.offset))
+        || state.file->write(data.data) != data.data.size()) {
+        finishTransfer(data.id, false, QStringLiteral("写入文件失败"));
+        return;
+    }
+    state.transferredBytes += static_cast<quint64>(data.data.size());
+    emitProgress(state);
+}
+
+void FileService::handleEnd(const QString& peerId, const TransferEnd& end)
+{
+    Q_UNUSED(peerId)
+    auto it = m_transfers.find(end.id);
+    if (it == m_transfers.end())
+        return;
+    finishTransfer(end.id, end.ok, end.error);
+}
+
+void FileService::handleCancel(const QString& peerId, const TransferCancel& cancel)
+{
+    Q_UNUSED(peerId)
+    auto it = m_transfers.find(cancel.id);
+    if (it == m_transfers.end())
+        return;
+    it->cancelled = true;
+    finishTransfer(cancel.id, false,
+                   cancel.reason.isEmpty() ? QStringLiteral("传输已取消") : cancel.reason);
+}
+
+void FileService::cancelTransfer(const QUuid& id, const QString& reason)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end())
+        return;
+    TransferCancel cancel;
+    cancel.id = id;
+    cancel.reason = reason.isEmpty() ? QStringLiteral("用户取消传输") : reason;
+    m_client->sendTo(it->peerId, PeerMessageType::FileCancel,
+                     msg::encode(cancel), Channel::Control);
+    it->cancelled = true;
+    finishTransfer(id, false, cancel.reason);
+}
+
+void FileService::closeFile(TransferState& state)
+{
+    if (!state.file)
+        return;
+    state.file->flush();
+    state.file->close();
+    delete state.file;
+    state.file = nullptr;
+}
+
+void FileService::emitProgress(const TransferState& state)
+{
+    const double elapsed = std::max<qint64>(1, state.timer.elapsed()) / 1000.0;
+    emit transferProgress(state.id, state.currentRelativePath, state.transferredBytes,
+                          state.totalBytes, state.transferredBytes / elapsed);
+}
+
+void FileService::finishTransfer(const QUuid& id, bool ok, const QString& error)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end())
+        return;
+    closeFile(*it);
+    m_transfers.remove(id);
+    emit transferFinished(id, ok, error);
+    emit log(QStringLiteral("传输%1：%2")
+                 .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"),
+                      error.isEmpty() ? QStringLiteral("成功") : error));
+}
+
+} // namespace relayer::client

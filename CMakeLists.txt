@@ -41,7 +41,8 @@ target_link_libraries(relayerd PRIVATE relayer_core)
 # ---------------------------------------------------------------------------
 add_executable(relayer-cli
     src/cli/main.cpp
-    src/client/relay_client.cpp)
+    src/client/relay_client.cpp
+    src/client/file_service.cpp)
 target_include_directories(relayer-cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/client")
 target_link_libraries(relayer-cli PRIVATE relayer_core)
 
@@ -51,7 +52,10 @@ target_link_libraries(relayer-cli PRIVATE relayer_core)
 add_executable(relayer WIN32
     src/gui/main.cpp
     src/gui/mainwindow.cpp
-    src/client/relay_client.cpp)
+    src/gui/filebrowserwidget.cpp
+    src/gui/transferdialog.cpp
+    src/client/relay_client.cpp
+    src/client/file_service.cpp)
 target_include_directories(relayer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gui")
@@ -69,6 +73,7 @@ add_test(NAME protocol COMMAND test_protocol)
 
 add_executable(test_integration tests/test_integration.cpp
     src/client/relay_client.cpp
+    src/client/file_service.cpp
     src/server/client_session.cpp
     src/server/session_registry.cpp
     src/server/relay_server.cpp)

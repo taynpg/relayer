@@ -20,6 +20,7 @@ private slots:
     void tokenHmacMatchesKnownVector();
     void messageRoundTrips();
     void envelopeKeepsBinaryBody();
+    void fileMessagesRoundTrip();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -209,6 +210,82 @@ void TestProtocol::envelopeKeepsBinaryBody()
     QVERIFY(msg::decode(msg::encode(echo), &decodedEcho));
     QCOMPARE(decodedEcho.timestamp, quint64(7));
     QCOMPARE(decodedEcho.data, echo.data);
+}
+
+void TestProtocol::fileMessagesRoundTrip()
+{
+    ListDirRequest listReq { QStringLiteral("/tmp/中文 目录"), QStringLiteral("*.txt") };
+    ListDirRequest decodedListReq;
+    QVERIFY(msg::decode(msg::encode(listReq), &decodedListReq));
+    QCOMPARE(decodedListReq.path, listReq.path);
+    QCOMPARE(decodedListReq.filter, listReq.filter);
+
+    FileEntry file { QStringLiteral("报告.txt"), false, 12345, 1700000000000LL };
+    FileEntry dir { QStringLiteral("子目录"), true, 0, 1700000000001LL };
+    ListDirResponse listResp { true, {}, listReq.path, { file, dir } };
+    ListDirResponse decodedListResp;
+    QVERIFY(msg::decode(msg::encode(listResp), &decodedListResp));
+    QCOMPARE(decodedListResp.entries.size(), 2);
+    QCOMPARE(decodedListResp.entries.at(0).name, file.name);
+    QCOMPARE(decodedListResp.entries.at(0).size, quint64(12345));
+    QVERIFY(decodedListResp.entries.at(1).isDir);
+
+    PathRequest mkdirReq { QStringLiteral("/tmp/new") };
+    PathRequest decodedPathReq;
+    QVERIFY(msg::decode(msg::encode(mkdirReq), &decodedPathReq));
+    QCOMPARE(decodedPathReq.path, mkdirReq.path);
+
+    PathResponse pathResp { false, QStringLiteral("already exists"), mkdirReq.path };
+    PathResponse decodedPathResp;
+    QVERIFY(msg::decode(msg::encode(pathResp), &decodedPathResp));
+    QCOMPARE(decodedPathResp.error, pathResp.error);
+
+    RenameRequest renameReq { QStringLiteral("/a"), QStringLiteral("/b") };
+    RenameRequest decodedRename;
+    QVERIFY(msg::decode(msg::encode(renameReq), &decodedRename));
+    QCOMPARE(decodedRename.to, renameReq.to);
+
+    FileInfoResponse infoResp { true, {}, file.name, file };
+    FileInfoResponse decodedInfo;
+    QVERIFY(msg::decode(msg::encode(infoResp), &decodedInfo));
+    QCOMPARE(decodedInfo.entry.modifiedMs, file.modifiedMs);
+
+    TransferOffer offer;
+    offer.id = QUuid::createUuid();
+    offer.role = TransferRole::Pull;
+    offer.targetDir = QStringLiteral("D:/downloads");
+    offer.conflict = ConflictPolicy::Rename;
+    offer.entries.append({ QStringLiteral("/remote/a.bin"), QStringLiteral("a.bin"), false, 99 });
+    TransferOffer decodedOffer;
+    QVERIFY(msg::decode(msg::encode(offer), &decodedOffer));
+    QCOMPARE(decodedOffer.id, offer.id);
+    QCOMPARE(decodedOffer.role, TransferRole::Pull);
+    QCOMPARE(decodedOffer.targetDir, offer.targetDir);
+    QCOMPARE(decodedOffer.entries.at(0).relativePath, QStringLiteral("a.bin"));
+
+    TransferAccept accept { offer.id, true, {}, ConflictPolicy::Overwrite };
+    TransferAccept decodedAccept;
+    QVERIFY(msg::decode(msg::encode(accept), &decodedAccept));
+    QVERIFY(decodedAccept.accepted);
+    QCOMPARE(decodedAccept.conflict, ConflictPolicy::Overwrite);
+
+    TransferData data { offer.id, QStringLiteral("a.bin"), 4096, 8192,
+                        QByteArray::fromHex("000102ff00") };
+    TransferData decodedData;
+    QVERIFY(msg::decode(msg::encode(data), &decodedData));
+    QCOMPARE(decodedData.id, offer.id);
+    QCOMPARE(decodedData.offset, quint64(4096));
+    QCOMPARE(decodedData.data, data.data);
+
+    TransferEnd end { offer.id, false, QStringLiteral("cancelled"), 4096 };
+    TransferEnd decodedEnd;
+    QVERIFY(msg::decode(msg::encode(end), &decodedEnd));
+    QCOMPARE(decodedEnd.error, end.error);
+
+    TransferCancel cancel { offer.id, QStringLiteral("user cancelled") };
+    TransferCancel decodedCancel;
+    QVERIFY(msg::decode(msg::encode(cancel), &decodedCancel));
+    QCOMPARE(decodedCancel.reason, cancel.reason);
 }
 
 QTEST_MAIN(TestProtocol)

@@ -1,0 +1,158 @@
+#include "transferdialog.h"
+
+#include <QComboBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <climits>
+
+namespace relayer::gui {
+
+namespace {
+QString formatSize(quint64 bytes)
+{
+    if (bytes < 1024)
+        return QStringLiteral("%1 B").arg(bytes);
+    if (bytes < 1024ULL * 1024)
+        return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
+    if (bytes < 1024ULL * 1024 * 1024)
+        return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024), 0, 'f', 1);
+    return QStringLiteral("%1 GB").arg(bytes / (1024.0 * 1024 * 1024), 0, 'f', 2);
+}
+} // namespace
+
+TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incoming,
+                               QWidget* parent)
+    : QDialog(parent)
+    , m_id(id)
+    , m_incoming(incoming)
+{
+    setWindowTitle(QStringLiteral("传输任务 - %1").arg(peer));
+    resize(520, 220);
+    setModal(false);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->addWidget(new QLabel(QStringLiteral("通信对象：%1").arg(peer), this));
+
+    m_fileLabel = new QLabel(QStringLiteral("准备中…"), this);
+    m_detailLabel = new QLabel(QStringLiteral("等待对方确认"), this);
+    m_bar = new QProgressBar(this);
+    m_bar->setRange(0, 100);
+    m_bar->setValue(0);
+    layout->addWidget(m_fileLabel);
+    layout->addWidget(m_bar);
+    layout->addWidget(m_detailLabel);
+
+    auto* controls = new QHBoxLayout();
+    m_policy = new QComboBox(this);
+    m_policy->addItem(QStringLiteral("覆盖同名"), static_cast<int>(core::ConflictPolicy::Overwrite));
+    m_policy->addItem(QStringLiteral("跳过同名"), static_cast<int>(core::ConflictPolicy::Skip));
+    m_policy->addItem(QStringLiteral("自动重命名"), static_cast<int>(core::ConflictPolicy::Rename));
+    m_policy->addItem(QStringLiteral("询问"), static_cast<int>(core::ConflictPolicy::Ask));
+    controls->addWidget(new QLabel(QStringLiteral("同名策略"), this));
+    controls->addWidget(m_policy);
+
+    if (m_incoming) {
+        m_accept = new QPushButton(QStringLiteral("接受"), this);
+        m_reject = new QPushButton(QStringLiteral("拒绝"), this);
+        connect(m_accept, &QPushButton::clicked, this, &TransferDialog::onAccept);
+        connect(m_reject, &QPushButton::clicked, this, &TransferDialog::onReject);
+        controls->addWidget(m_accept);
+        controls->addWidget(m_reject);
+    }
+
+    m_cancel = new QPushButton(QStringLiteral("取消"), this);
+    m_close = new QPushButton(QStringLiteral("关闭"), this);
+    m_close->setEnabled(false);
+    connect(m_cancel, &QPushButton::clicked, this, &TransferDialog::onCancel);
+    connect(m_close, &QPushButton::clicked, this, &QDialog::close);
+    controls->addStretch(1);
+    controls->addWidget(m_cancel);
+    controls->addWidget(m_close);
+    layout->addLayout(controls);
+}
+
+void TransferDialog::setSummary(const core::TransferOffer& offer)
+{
+    quint64 total = 0;
+    int files = 0;
+    for (const core::TransferEntry& entry : offer.entries) {
+        if (!entry.isDir) {
+            total += entry.size;
+            ++files;
+        }
+    }
+    m_fileLabel->setText(QStringLiteral("%1 个文件，共 %2；目标：%3")
+                             .arg(files).arg(formatSize(total), offer.targetDir));
+    m_detailLabel->setText(m_incoming ? QStringLiteral("等待接受") : QStringLiteral("等待对方接受"));
+}
+
+void TransferDialog::setAccepted(bool accepted, const QString& reason)
+{
+    m_detailLabel->setText(accepted ? QStringLiteral("已接受，开始传输")
+                                    : QStringLiteral("已拒绝：") + reason);
+    if (m_accept)
+        m_accept->setEnabled(false);
+    if (m_reject)
+        m_reject->setEnabled(false);
+}
+
+void TransferDialog::updateProgress(const QString& file, quint64 done, quint64 total,
+                                    double speed)
+{
+    if (!file.isEmpty())
+        m_fileLabel->setText(QStringLiteral("正在传输：%1").arg(file));
+    const quint64 maximum = std::max<quint64>(1, total);
+    m_bar->setRange(0, static_cast<int>(std::min<quint64>(maximum, INT_MAX)));
+    m_bar->setValue(static_cast<int>(std::min<quint64>(done, maximum)));
+    m_detailLabel->setText(QStringLiteral("%1 / %2 · %3 MB/s")
+                               .arg(formatSize(done), formatSize(total))
+                               .arg(speed / (1024.0 * 1024), 0, 'f', 2));
+}
+
+void TransferDialog::finish(bool ok, const QString& error)
+{
+    m_detailLabel->setText(ok ? QStringLiteral("传输完成") : QStringLiteral("传输失败：") + error);
+    m_cancel->setEnabled(false);
+    if (m_accept)
+        m_accept->setEnabled(false);
+    if (m_reject)
+        m_reject->setEnabled(false);
+    m_close->setEnabled(true);
+    setWindowTitle(QStringLiteral("传输%1").arg(ok ? QStringLiteral("完成") : QStringLiteral("失败")));
+}
+
+void TransferDialog::onAccept()
+{
+    emit offerResponded(m_id, true, selectedPolicy());
+    if (m_accept)
+        m_accept->setEnabled(false);
+    if (m_reject)
+        m_reject->setEnabled(false);
+}
+
+void TransferDialog::onReject()
+{
+    emit offerResponded(m_id, false, selectedPolicy());
+    if (m_accept)
+        m_accept->setEnabled(false);
+    if (m_reject)
+        m_reject->setEnabled(false);
+}
+
+void TransferDialog::onCancel()
+{
+    emit cancelled(m_id);
+    m_cancel->setEnabled(false);
+}
+
+core::ConflictPolicy TransferDialog::selectedPolicy() const
+{
+    return static_cast<core::ConflictPolicy>(m_policy->currentData().toInt());
+}
+
+} // namespace relayer::gui

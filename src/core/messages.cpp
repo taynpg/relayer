@@ -7,6 +7,7 @@ namespace relayer::core {
 namespace {
 
 constexpr quint32 kMaxPeers = 4096;
+constexpr quint32 kMaxEntries = 100000;
 
 // QDataStream is non-copyable, so these small holders create it in place.
 struct Reader {
@@ -67,6 +68,49 @@ bool readBlob(QDataStream& in, QByteArray* out)
     out->resize(static_cast<qsizetype>(length));
     if (length > 0 && in.readRawData(out->data(), static_cast<int>(length)) != static_cast<int>(length))
         return false;
+    return in.status() == QDataStream::Ok;
+}
+
+template <typename T>
+bool writeEntryList(QDataStream& out, const QList<T>& entries)
+{
+    if (entries.size() > static_cast<qsizetype>(kMaxEntries))
+        return false;
+    out << static_cast<quint32>(entries.size());
+    for (const T& entry : entries) {
+        const QByteArray encoded = msg::encode(entry);
+        if (encoded.isEmpty())
+            return false;
+        out << static_cast<quint32>(encoded.size());
+        out.writeRawData(encoded.constData(), encoded.size());
+    }
+    return out.status() == QDataStream::Ok;
+}
+
+template <typename T>
+bool readEntryList(QDataStream& in, QList<T>* out)
+{
+    quint32 count = 0;
+    in >> count;
+    if (count > kMaxEntries)
+        return false;
+    out->clear();
+    out->reserve(count);
+    for (quint32 i = 0; i < count; ++i) {
+        quint32 length = 0;
+        in >> length;
+        if (length > kMaxStringBytes * 8)
+            return false;
+        QByteArray encoded;
+        encoded.resize(static_cast<qsizetype>(length));
+        if (length > 0
+            && in.readRawData(encoded.data(), static_cast<int>(length)) != static_cast<int>(length))
+            return false;
+        T entry;
+        if (!msg::decode(encoded, &entry))
+            return false;
+        out->append(std::move(entry));
+    }
     return in.status() == QDataStream::Ok;
 }
 
@@ -328,6 +372,293 @@ bool decode(const QByteArray& bytes, EchoPayload* out)
     Reader stream(bytes);
     stream.in >> out->timestamp;
     return readBlob(stream.in, &out->data) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const FileEntry& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.name))
+        return {};
+    stream.out << value.isDir << value.size << value.modifiedMs;
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decode(const QByteArray& bytes, FileEntry* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->name))
+        return false;
+    stream.in >> out->isDir >> out->size >> out->modifiedMs;
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const ListDirRequest& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.path) || !writeString(stream.out, value.filter))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, ListDirRequest* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    return readString(stream.in, &out->path) && readString(stream.in, &out->filter)
+        && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const ListDirResponse& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.ok;
+    if (!writeString(stream.out, value.error) || !writeString(stream.out, value.path)
+        || !writeEntryList(stream.out, value.entries))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, ListDirResponse* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->ok;
+    return readString(stream.in, &out->error) && readString(stream.in, &out->path)
+        && readEntryList(stream.in, &out->entries) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const PathRequest& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.path))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, PathRequest* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    return readString(stream.in, &out->path) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const PathResponse& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.ok;
+    if (!writeString(stream.out, value.error) || !writeString(stream.out, value.path))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, PathResponse* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->ok;
+    return readString(stream.in, &out->error) && readString(stream.in, &out->path)
+        && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const RenameRequest& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.from) || !writeString(stream.out, value.to))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, RenameRequest* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    return readString(stream.in, &out->from) && readString(stream.in, &out->to)
+        && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const FileInfoResponse& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.ok;
+    if (!writeString(stream.out, value.error) || !writeString(stream.out, value.path))
+        return {};
+    const QByteArray entry = encode(value.entry);
+    if (entry.isEmpty())
+        return {};
+    stream.out << static_cast<quint32>(entry.size());
+    stream.out.writeRawData(entry.constData(), entry.size());
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decode(const QByteArray& bytes, FileInfoResponse* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->ok;
+    if (!readString(stream.in, &out->error) || !readString(stream.in, &out->path))
+        return false;
+    quint32 length = 0;
+    stream.in >> length;
+    if (length > kMaxStringBytes)
+        return false;
+    QByteArray encoded;
+    encoded.resize(static_cast<qsizetype>(length));
+    if (length > 0 && stream.in.readRawData(encoded.data(), static_cast<int>(length)) != static_cast<int>(length))
+        return false;
+    return decode(encoded, &out->entry) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferEntry& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.sourcePath) || !writeString(stream.out, value.relativePath))
+        return {};
+    stream.out << value.isDir << value.size;
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decode(const QByteArray& bytes, TransferEntry* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->sourcePath) || !readString(stream.in, &out->relativePath))
+        return false;
+    stream.in >> out->isDir >> out->size;
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferOffer& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << static_cast<quint8>(value.role);
+    if (!writeString(stream.out, value.targetDir)) {
+        return {};
+    }
+    stream.out << static_cast<quint8>(value.conflict);
+    if (!writeEntryList(stream.out, value.entries))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferOffer* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint8 role = 0;
+    quint8 conflict = 0;
+    stream.in >> out->id >> role;
+    if (role != static_cast<quint8>(TransferRole::Push)
+        && role != static_cast<quint8>(TransferRole::Pull))
+        return false;
+    out->role = static_cast<TransferRole>(role);
+    if (!readString(stream.in, &out->targetDir))
+        return false;
+    stream.in >> conflict;
+    out->conflict = static_cast<ConflictPolicy>(conflict);
+    return readEntryList(stream.in, &out->entries) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferAccept& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << value.accepted << static_cast<quint8>(value.conflict);
+    if (!writeString(stream.out, value.reason))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferAccept* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint8 conflict = 0;
+    stream.in >> out->id >> out->accepted >> conflict;
+    out->conflict = static_cast<ConflictPolicy>(conflict);
+    return readString(stream.in, &out->reason) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferData& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id;
+    if (!writeString(stream.out, value.relativePath))
+        return {};
+    stream.out << value.offset << value.totalSize;
+    if (!writeBlob(stream.out, value.data))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferData* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id;
+    if (!readString(stream.in, &out->relativePath))
+        return false;
+    stream.in >> out->offset >> out->totalSize;
+    return readBlob(stream.in, &out->data) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferEnd& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << value.ok << value.bytes;
+    if (!writeString(stream.out, value.error))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferEnd* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id >> out->ok >> out->bytes;
+    return readString(stream.in, &out->error) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferCancel& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id;
+    if (!writeString(stream.out, value.reason))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferCancel* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id;
+    return readString(stream.in, &out->reason) && stream.in.status() == QDataStream::Ok;
 }
 
 } // namespace msg

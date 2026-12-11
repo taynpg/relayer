@@ -1,0 +1,118 @@
+#pragma once
+
+#include "relay_client.h"
+
+#include <QElapsedTimer>
+#include <QFile>
+#include <QHash>
+#include <QObject>
+#include <QSet>
+#include <QStringList>
+#include <QUuid>
+
+namespace relayer::client {
+
+using core::Channel;
+using core::ConflictPolicy;
+using core::Envelope;
+using core::FileEntry;
+using core::PeerMessageType;
+using core::TransferEntry;
+using core::TransferOffer;
+using core::TransferRole;
+
+// Shared by the GUI and relayer-cli. Handles inbound file-system requests and
+// drives push/pull transfers. Large files are sent as bounded chunks on the
+// data channel; all negotiation stays on the control channel.
+class FileService : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit FileService(RelayClient* client, QObject* parent = nullptr);
+    ~FileService() override;
+
+    void listRemote(const QString& peerId, const QString& path, const QString& filter = {});
+    void createRemoteDir(const QString& peerId, const QString& path);
+    void renameRemote(const QString& peerId, const QString& from, const QString& to);
+    void deleteRemote(const QString& peerId, const QString& path);
+    void requestFileInfo(const QString& peerId, const QString& path);
+
+    QUuid pushFiles(const QString& peerId, const QStringList& sourcePaths,
+                    const QString& targetDir,
+                    ConflictPolicy policy = ConflictPolicy::Ask);
+    QUuid pullFiles(const QString& peerId, const QList<TransferEntry>& entries,
+                    const QString& targetDir,
+                    ConflictPolicy policy = ConflictPolicy::Ask);
+    void respondToOffer(const QUuid& id, bool accepted,
+                        ConflictPolicy policy = ConflictPolicy::Overwrite);
+    void cancelTransfer(const QUuid& id, const QString& reason = {});
+
+    static QList<FileEntry> listLocal(const QString& path, const QString& filter,
+                                      QString* error = nullptr);
+    static FileEntry localEntry(const QString& path, bool* ok = nullptr);
+    static QList<TransferEntry> expandLocalPaths(const QStringList& paths);
+
+public slots:
+    void onEnvelopeReceived(const Envelope& envelope, Channel channel);
+
+signals:
+    void remoteListed(const QString& peerId, const QString& path, bool ok,
+                      const QString& error, const QList<FileEntry>& entries);
+    void pathOperationDone(const QString& peerId, PeerMessageType type, bool ok,
+                           const QString& error, const QString& path);
+    void fileInfoReceived(const QString& peerId, bool ok, const QString& error,
+                          const FileEntry& entry);
+    void transferCreated(const QUuid& id, const TransferOffer& offer, bool outgoing);
+    void transferAccepted(const QUuid& id, bool accepted, const QString& reason);
+    void transferProgress(const QUuid& id, const QString& relativePath,
+                          quint64 done, quint64 total, double bytesPerSecond);
+    void transferFinished(const QUuid& id, bool ok, const QString& error);
+    void log(const QString& message);
+
+private:
+    struct TransferState {
+        QUuid id;
+        QString peerId;
+        QString targetDir;
+        QList<TransferEntry> entries;
+        int currentIndex = 0;
+        quint64 fileOffset = 0;
+        quint64 totalBytes = 0;
+        quint64 transferredBytes = 0;
+        bool weAreSender = false;
+        bool outgoing = false;
+        bool awaitingOfferResponse = false;
+        bool awaitingAccept = false;
+        bool cancelled = false;
+        ConflictPolicy conflict = ConflictPolicy::Ask;
+        QFile* file = nullptr;
+        QString currentRelativePath;
+        QSet<QString> skippedFiles;
+        QElapsedTimer timer;
+    };
+
+    void respondList(const QString& peerId, const core::ListDirRequest& request);
+    void respondPath(const QString& peerId, PeerMessageType type, const QString& path);
+    void respondRename(const QString& peerId, const core::RenameRequest& request);
+    void respondInfo(const QString& peerId, const QString& path);
+
+    void handleOffer(const QString& peerId, const core::TransferOffer& offer);
+    void handleAccept(const QString& peerId, const core::TransferAccept& accept);
+    void handleData(const QString& peerId, const core::TransferData& data);
+    void handleEnd(const QString& peerId, const core::TransferEnd& end);
+    void handleCancel(const QString& peerId, const core::TransferCancel& cancel);
+
+    void startSending(const QUuid& id);
+    void sendNextChunk(const QUuid& id);
+    void prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
+    void createDirectories(const TransferState& state);
+    void emitProgress(const TransferState& state);
+    void finishTransfer(const QUuid& id, bool ok, const QString& error);
+    void closeFile(TransferState& state);
+
+    RelayClient* m_client;
+    QHash<QUuid, TransferState> m_transfers;
+};
+
+} // namespace relayer::client

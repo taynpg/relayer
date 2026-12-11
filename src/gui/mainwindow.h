@@ -1,8 +1,13 @@
 #pragma once
 
+#include "file_service.h"
+#include "filebrowserwidget.h"
 #include "relay_client.h"
+#include "transferdialog.h"
 
+#include <QHash>
 #include <QMainWindow>
+#include <QUuid>
 
 class QComboBox;
 class QLabel;
@@ -16,11 +21,13 @@ namespace relayer::gui {
 
 using core::Channel;
 using core::Envelope;
+using core::ConflictPolicy;
 using core::PeerInfo;
+using core::TransferEntry;
+using core::TransferOffer;
 
-// Phase 1 shell: connection controls, online peer list, log and link test.
-// Later phases plug the file browsers, mapping table and task view into the
-// tab widget and bottom splitter without changing the client core.
+// Connection panel + log/tabs on top; exactly two instances of the same
+// FileBrowserWidget class at the bottom (Local and Remote).
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -43,6 +50,14 @@ private slots:
     void onLog(const QString& message);
     void runLinkTest();
     void updateControls();
+    void onUploadRequested(const QStringList& sourcePaths);
+    void onDownloadRequested(const QList<TransferEntry>& entries);
+    void onStatusMessage(const QString& message);
+    void onTransferCreated(const QUuid& id, const TransferOffer& offer, bool outgoing);
+    void onTransferAccepted(const QUuid& id, bool accepted, const QString& reason);
+    void onTransferProgress(const QUuid& id, const QString& file, quint64 done,
+                            quint64 total, double speed);
+    void onTransferFinished(const QUuid& id, bool ok, const QString& error);
 
 private:
     void buildUi();
@@ -51,7 +66,11 @@ private:
     void appendLog(const QString& message);
 
     client::RelayClient m_client;
+    client::FileService m_service;
     QString m_targetId;
+    FileBrowserWidget* m_localBrowser = nullptr;
+    FileBrowserWidget* m_remoteBrowser = nullptr;
+    QHash<QUuid, TransferDialog*> m_dialogs;
 
     QComboBox* m_serverCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;

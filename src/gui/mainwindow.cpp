@@ -30,6 +30,7 @@ namespace relayer::gui {
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
+    , m_service(&m_client)
 {
     setWindowTitle(QStringLiteral("relayer %1").arg(applicationVersion()));
     resize(1150, 760);
@@ -48,6 +49,18 @@ MainWindow::MainWindow(QWidget* parent)
     connect(&m_client, &RelayClient::envelopeReceived, this, &MainWindow::onEnvelopeReceived);
     connect(&m_client, &RelayClient::errorOccurred, this, &MainWindow::onError);
     connect(&m_client, &RelayClient::log, this, &MainWindow::onLog);
+
+    connect(&m_client, &RelayClient::envelopeReceived,
+            &m_service, &FileService::onEnvelopeReceived);
+    connect(&m_service, &FileService::log, this, &MainWindow::onLog);
+    connect(&m_service, &FileService::transferCreated,
+            this, &MainWindow::onTransferCreated);
+    connect(&m_service, &FileService::transferAccepted,
+            this, &MainWindow::onTransferAccepted);
+    connect(&m_service, &FileService::transferProgress,
+            this, &MainWindow::onTransferProgress);
+    connect(&m_service, &FileService::transferFinished,
+            this, &MainWindow::onTransferFinished);
 
     updateControls();
 }
@@ -125,7 +138,7 @@ void MainWindow::buildUi()
     m_logView = new QTextEdit(tabs);
     m_logView->setReadOnly(true);
     tabs->addTab(m_logView, QStringLiteral("日志"));
-    tabs->addTab(new QLabel(QStringLiteral("本地文件浏览（下一阶段）"), tabs),
+    tabs->addTab(new QLabel(QStringLiteral("文件浏览控件位于窗口下半部分（本地 / 远端）"), tabs),
                  QStringLiteral("文件浏览"));
     tabs->addTab(new QLabel(QStringLiteral("路径对照表（下一阶段）"), tabs),
                  QStringLiteral("对照"));
@@ -137,11 +150,24 @@ void MainWindow::buildUi()
     topSplit->setStretchFactor(0, 1);
     topSplit->setStretchFactor(1, 2);
 
-    auto* bottom = new QGroupBox(QStringLiteral("文件浏览（下一阶段加入本地 / 远端两个实例）"), central);
-    auto* bottomLayout = new QHBoxLayout(bottom);
-    bottomLayout->addWidget(new QLabel(QStringLiteral("本地"), bottom));
-    bottomLayout->addWidget(new QLabel(QStringLiteral("远端"), bottom));
-    rootLayout->addWidget(bottom, 2);
+    // Two instances of the same widget class; only the data source differs.
+    auto* bottomSplit = new QSplitter(Qt::Horizontal, central);
+    m_localBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Local, &m_service, bottomSplit);
+    m_remoteBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Remote, &m_service, bottomSplit);
+    bottomSplit->addWidget(m_localBrowser);
+    bottomSplit->addWidget(m_remoteBrowser);
+    bottomSplit->setStretchFactor(0, 1);
+    bottomSplit->setStretchFactor(1, 1);
+    rootLayout->addWidget(bottomSplit, 2);
+
+    connect(m_localBrowser, &FileBrowserWidget::statusMessage,
+            this, &MainWindow::onStatusMessage);
+    connect(m_remoteBrowser, &FileBrowserWidget::statusMessage,
+            this, &MainWindow::onStatusMessage);
+    connect(m_localBrowser, &FileBrowserWidget::uploadRequested,
+            this, &MainWindow::onUploadRequested);
+    connect(m_remoteBrowser, &FileBrowserWidget::downloadRequested,
+            this, &MainWindow::onDownloadRequested);
 }
 
 void MainWindow::loadSettings()
@@ -222,6 +248,7 @@ void MainWindow::selectPeer(int row, int)
         return;
     m_targetId = item->text();
     m_targetLabel->setText(QStringLiteral("当前通信对象：%1").arg(m_targetId));
+    m_remoteBrowser->setPeerId(m_targetId);
     updateControls();
 }
 
@@ -257,6 +284,7 @@ void MainWindow::onPeerListChanged(const QList<PeerInfo>& peers)
         if (!stillOnline) {
             m_targetId.clear();
             m_targetLabel->setText(QStringLiteral("当前通信对象：未选择"));
+            m_remoteBrowser->setPeerId({});
         }
     }
     appendLog(QStringLiteral("在线客户端 %1 个").arg(peers.size()));
@@ -324,6 +352,64 @@ void MainWindow::updateControls()
     m_testButton->setEnabled(online && !m_targetId.isEmpty());
     m_statusLabel->setText(online ? QStringLiteral("已连接 %1").arg(m_client.serverAddress())
                                   : QStringLiteral("未连接"));
+}
+
+void MainWindow::onUploadRequested(const QStringList& sourcePaths)
+{
+    if (m_targetId.isEmpty()) {
+        appendLog(QStringLiteral("请先选择通信对象"));
+        return;
+    }
+    m_service.pushFiles(m_targetId, sourcePaths, m_remoteBrowser->currentPath(),
+                        ConflictPolicy::Overwrite);
+}
+
+void MainWindow::onDownloadRequested(const QList<TransferEntry>& entries)
+{
+    if (m_targetId.isEmpty()) {
+        appendLog(QStringLiteral("请先选择通信对象"));
+        return;
+    }
+    m_service.pullFiles(m_targetId, entries, m_localBrowser->currentPath(),
+                        ConflictPolicy::Overwrite);
+}
+
+void MainWindow::onStatusMessage(const QString& message)
+{
+    appendLog(message);
+}
+
+void MainWindow::onTransferCreated(const QUuid& id, const TransferOffer& offer, bool outgoing)
+{
+    auto* dialog = new TransferDialog(id, m_targetId.isEmpty() ? offer.targetDir : m_targetId,
+                                      !outgoing, this);
+    dialog->setSummary(offer);
+    connect(dialog, &TransferDialog::offerResponded, &m_service,
+            &FileService::respondToOffer);
+    connect(dialog, &TransferDialog::cancelled, this,
+            [this](const QUuid& id) { m_service.cancelTransfer(id); });
+    connect(dialog, &QDialog::finished, this, [this, id]() { m_dialogs.remove(id); });
+    m_dialogs.insert(id, dialog);
+    dialog->show();
+}
+
+void MainWindow::onTransferAccepted(const QUuid& id, bool accepted, const QString& reason)
+{
+    if (TransferDialog* dialog = m_dialogs.value(id))
+        dialog->setAccepted(accepted, reason);
+}
+
+void MainWindow::onTransferProgress(const QUuid& id, const QString& file, quint64 done,
+                                    quint64 total, double speed)
+{
+    if (TransferDialog* dialog = m_dialogs.value(id))
+        dialog->updateProgress(file, done, total, speed);
+}
+
+void MainWindow::onTransferFinished(const QUuid& id, bool ok, const QString& error)
+{
+    if (TransferDialog* dialog = m_dialogs.value(id))
+        dialog->finish(ok, error);
 }
 
 void MainWindow::appendLog(const QString& message)

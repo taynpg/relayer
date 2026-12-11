@@ -3,6 +3,7 @@
 #include "protocol.h"
 
 #include <QtCore/QList>
+#include <QtCore/QUuid>
 
 namespace relayer::core {
 
@@ -70,6 +71,101 @@ struct EchoPayload {
     QByteArray data;
 };
 
+struct FileEntry {
+    QString name;
+    bool isDir = false;
+    quint64 size = 0;
+    qint64 modifiedMs = 0;
+};
+
+struct ListDirRequest {
+    QString path;
+    QString filter;
+};
+
+struct ListDirResponse {
+    bool ok = false;
+    QString error;
+    QString path;
+    QList<FileEntry> entries;
+};
+
+struct PathRequest {
+    QString path;
+};
+
+struct PathResponse {
+    bool ok = false;
+    QString error;
+    QString path;
+};
+
+struct RenameRequest {
+    QString from;
+    QString to;
+};
+
+struct FileInfoResponse {
+    bool ok = false;
+    QString error;
+    QString path;
+    FileEntry entry;
+};
+
+enum class TransferRole : quint8 {
+    Push = 1,  // initiator sends the bytes
+    Pull = 2,  // recipient sends the bytes back to the initiator
+};
+
+enum class ConflictPolicy : quint8 {
+    Ask = 0,
+    Overwrite = 1,
+    Skip = 2,
+    Rename = 3,
+};
+
+struct TransferEntry {
+    QString sourcePath;
+    QString relativePath;
+    bool isDir = false;
+    quint64 size = 0;
+};
+
+struct TransferOffer {
+    QUuid id;
+    TransferRole role = TransferRole::Push;
+    QString targetDir;
+    QList<TransferEntry> entries;
+    ConflictPolicy conflict = ConflictPolicy::Ask;
+};
+
+struct TransferAccept {
+    QUuid id;
+    bool accepted = false;
+    QString reason;
+    ConflictPolicy conflict = ConflictPolicy::Ask;
+};
+
+struct TransferData {
+    QUuid id;
+    QString relativePath;
+    quint64 offset = 0;
+    quint64 totalSize = 0;
+    QByteArray data;
+};
+
+struct TransferEnd {
+    QUuid id;
+    bool ok = false;
+    QString error;
+    quint64 bytes = 0;
+};
+
+struct TransferCancel {
+    QUuid id;
+    QString reason;
+};
+
 QString errorText(ErrorCode code);
 
 // Every encode() returns an empty QByteArray when a value violates a protocol
@@ -105,6 +201,45 @@ bool decode(const QByteArray& bytes, HelloPayload* out);
 
 QByteArray encode(const EchoPayload& value);
 bool decode(const QByteArray& bytes, EchoPayload* out);
+
+QByteArray encode(const FileEntry& value);
+bool decode(const QByteArray& bytes, FileEntry* out);
+
+QByteArray encode(const ListDirRequest& value);
+bool decode(const QByteArray& bytes, ListDirRequest* out);
+
+QByteArray encode(const ListDirResponse& value);
+bool decode(const QByteArray& bytes, ListDirResponse* out);
+
+QByteArray encode(const PathRequest& value);
+bool decode(const QByteArray& bytes, PathRequest* out);
+
+QByteArray encode(const PathResponse& value);
+bool decode(const QByteArray& bytes, PathResponse* out);
+
+QByteArray encode(const RenameRequest& value);
+bool decode(const QByteArray& bytes, RenameRequest* out);
+
+QByteArray encode(const FileInfoResponse& value);
+bool decode(const QByteArray& bytes, FileInfoResponse* out);
+
+QByteArray encode(const TransferEntry& value);
+bool decode(const QByteArray& bytes, TransferEntry* out);
+
+QByteArray encode(const TransferOffer& value);
+bool decode(const QByteArray& bytes, TransferOffer* out);
+
+QByteArray encode(const TransferAccept& value);
+bool decode(const QByteArray& bytes, TransferAccept* out);
+
+QByteArray encode(const TransferData& value);
+bool decode(const QByteArray& bytes, TransferData* out);
+
+QByteArray encode(const TransferEnd& value);
+bool decode(const QByteArray& bytes, TransferEnd* out);
+
+QByteArray encode(const TransferCancel& value);
+bool decode(const QByteArray& bytes, TransferCancel* out);
 
 } // namespace msg
 } // namespace relayer::core

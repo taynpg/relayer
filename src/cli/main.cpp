@@ -1,3 +1,4 @@
+#include "file_service.h"
 #include "platform.h"
 #include "protocol.h"
 #include "relay_client.h"
@@ -94,7 +95,33 @@ int main(int argc, char* argv[])
     }
 
     RelayClient client;
+    FileService fileService(&client);
     QObject::connect(&client, &RelayClient::log, &printLog);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &fileService, &FileService::onEnvelopeReceived);
+    QObject::connect(&fileService, &FileService::log, &printLog);
+    QObject::connect(&fileService, &FileService::transferCreated,
+                     [&fileService](const QUuid& id, const TransferOffer& offer, bool outgoing) {
+                         printLog(QStringLiteral("传输任务 %1：%2，%3 个条目，目标 %4")
+                                      .arg(id.toString(), outgoing ? QStringLiteral("发起")
+                                                                   : QStringLiteral("接收"),
+                                           QString::number(offer.entries.size()),
+                                           offer.targetDir));
+                         if (!outgoing)
+                             fileService.respondToOffer(id, true, ConflictPolicy::Overwrite);
+                     });
+    QObject::connect(&fileService, &FileService::transferFinished,
+                     [](const QUuid& id, bool ok, const QString& error) {
+                         printLog(QStringLiteral("传输 %1 %2：%3")
+                                      .arg(id.toString(), ok ? QStringLiteral("完成")
+                                                             : QStringLiteral("失败"), error));
+                     });
+    QObject::connect(&fileService, &FileService::remoteListed,
+                     [](const QString& peer, const QString& path, bool ok,
+                        const QString& error, const QList<FileEntry>&) {
+                         printLog(QStringLiteral("%1 列目录 %2：%3")
+                                      .arg(peer, path, ok ? QStringLiteral("成功") : error));
+                     });
     QObject::connect(&client, &RelayClient::errorOccurred, [](const QString& message) {
         QTextStream(stderr) << QStringLiteral("error: %1\n").arg(message);
     });

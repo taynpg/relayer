@@ -1,10 +1,14 @@
 #include <QtTest/QtTest>
 
+#include "file_service.h"
 #include "relay_client.h"
 #include "relay_server.h"
 
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QHostAddress>
+#include <QTemporaryDir>
 
 using namespace relayer::client;
 using namespace relayer::core;
@@ -18,15 +22,26 @@ private slots:
     void twoClientsCanRelayOnBothChannels();
     void rejectsWrongToken();
     void peerListUpdatesOnDisconnect();
+    void fileServiceListsPushAndPull();
 
 private:
-    static bool waitFor(QSignalSpy& spy, int timeoutMs = 3000)
+    static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
     {
         QElapsedTimer timer;
         timer.start();
         while (spy.isEmpty() && timer.elapsed() < timeoutMs)
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         return !spy.isEmpty();
+    }
+
+    template <typename Predicate>
+    static bool waitUntil(Predicate predicate, int timeoutMs = 5000)
+    {
+        QElapsedTimer timer;
+        timer.start();
+        while (!predicate() && timer.elapsed() < timeoutMs)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        return predicate();
     }
 };
 
@@ -139,6 +154,107 @@ void TestIntegration::peerListUpdatesOnDisconnect()
     b.disconnectFromServer();
     QTRY_VERIFY_WITH_TIMEOUT(a.peers().size() == 1, 3000);
     QCOMPARE(a.peers().first().id, QStringLiteral("A"));
+}
+
+void TestIntegration::fileServiceListsPushAndPull()
+{
+    RelayServer server;
+    server.setToken(QStringLiteral("token"));
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "A", "A", "token");
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "B", "B", "token");
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+    auto autoAccept = [](FileService* service) {
+        QObject::connect(service, &FileService::transferCreated,
+                         [service](const QUuid& id, const TransferOffer&, bool outgoing) {
+                             if (!outgoing)
+                                 service->respondToOffer(id, true, ConflictPolicy::Overwrite);
+                         });
+    };
+    autoAccept(&fsA);
+    autoAccept(&fsB);
+
+    QTemporaryDir sourceA;
+    QTemporaryDir targetB;
+    QTemporaryDir sourceB;
+    QTemporaryDir targetA;
+    QVERIFY(sourceA.isValid() && targetB.isValid() && sourceB.isValid() && targetA.isValid());
+
+    QVERIFY(QDir().mkpath(sourceA.path() + QStringLiteral("/sub")));
+    const QByteArray payload(300 * 1024, char('P'));
+    QFile uploaded(sourceA.path() + QStringLiteral("/sub/report.txt"));
+    QVERIFY(uploaded.open(QIODevice::WriteOnly));
+    QCOMPARE(uploaded.write(payload), qint64(payload.size()));
+    uploaded.close();
+
+    QSignalSpy finishedA(&fsA, &FileService::transferFinished);
+    QSignalSpy finishedB(&fsB, &FileService::transferFinished);
+    const QUuid pushId = fsA.pushFiles(QStringLiteral("B"),
+                                       { sourceA.path() + QStringLiteral("/sub/report.txt") },
+                                       targetB.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!pushId.isNull());
+    QVERIFY(waitFor(finishedA));
+    QVERIFY2(finishedA.at(0).at(1).toBool(),
+             qPrintable(finishedA.at(0).at(2).toString()));
+    QVERIFY(waitFor(finishedB));
+    QVERIFY2(finishedB.at(0).at(1).toBool(),
+             qPrintable(finishedB.at(0).at(2).toString()));
+    QFile uploadedCopy(targetB.path() + QStringLiteral("/report.txt"));
+    QVERIFY(uploadedCopy.open(QIODevice::ReadOnly));
+    QCOMPARE(uploadedCopy.readAll(), payload);
+
+    const QByteArray pulled = QByteArray(150 * 1024, char('Q'));
+    QFile sourceFile(sourceB.path() + QStringLiteral("/pull.bin"));
+    QVERIFY(sourceFile.open(QIODevice::WriteOnly));
+    QCOMPARE(sourceFile.write(pulled), qint64(pulled.size()));
+    sourceFile.close();
+
+    QSignalSpy finishedPull(&fsA, &FileService::transferFinished);
+    const QUuid pullId = fsA.pullFiles(
+        QStringLiteral("B"),
+        { { sourceB.path() + QStringLiteral("/pull.bin"), QStringLiteral("pull.bin"), false,
+            static_cast<quint64>(pulled.size()) } },
+        targetA.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!pullId.isNull());
+    QVERIFY(waitFor(finishedPull));
+    QFile downloaded(targetA.path() + QStringLiteral("/pull.bin"));
+    QVERIFY(downloaded.open(QIODevice::ReadOnly));
+    QCOMPARE(downloaded.readAll(), pulled);
+
+    bool listed = false;
+    QString listDetail;
+    QObject::connect(&fsA, &FileService::remoteListed,
+                     [&](const QString&, const QString& path, bool ok, const QString& error,
+                         const QList<FileEntry>& entries) {
+                         listDetail = QStringLiteral("path=%1 ok=%2 error=%3 count=%4")
+                                          .arg(path).arg(ok).arg(error)
+                                          .arg(entries.size());
+                         if (ok) {
+                             for (const FileEntry& entry : entries) {
+                                 listDetail += QStringLiteral(" [%1]").arg(entry.name);
+                                 if (entry.name == QStringLiteral("pull.bin"))
+                                     listed = true;
+                             }
+                         }
+                     });
+    fsA.listRemote(QStringLiteral("B"), sourceB.path(), QStringLiteral("*.bin"));
+    QVERIFY2(waitUntil([&]() { return listed; }), qPrintable(listDetail));
+
+    a.disconnectFromServer();
+    b.disconnectFromServer();
 }
 
 QTEST_MAIN(TestIntegration)

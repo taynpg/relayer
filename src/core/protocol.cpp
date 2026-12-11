@@ -53,6 +53,14 @@ QString typeName(PeerMessageType type)
     case PeerMessageType::EchoResponse: return QStringLiteral("ECHO_RESP");
     case PeerMessageType::ListDirRequest: return QStringLiteral("LIST_DIR_REQ");
     case PeerMessageType::ListDirResponse: return QStringLiteral("LIST_DIR_RESP");
+    case PeerMessageType::CreateDirRequest: return QStringLiteral("MKDIR_REQ");
+    case PeerMessageType::CreateDirResponse: return QStringLiteral("MKDIR_RESP");
+    case PeerMessageType::RenameRequest: return QStringLiteral("RENAME_REQ");
+    case PeerMessageType::RenameResponse: return QStringLiteral("RENAME_RESP");
+    case PeerMessageType::DeleteRequest: return QStringLiteral("DELETE_REQ");
+    case PeerMessageType::DeleteResponse: return QStringLiteral("DELETE_RESP");
+    case PeerMessageType::FileInfoRequest: return QStringLiteral("FILE_INFO_REQ");
+    case PeerMessageType::FileInfoResponse: return QStringLiteral("FILE_INFO_RESP");
     case PeerMessageType::FileOffer: return QStringLiteral("FILE_OFFER");
     case PeerMessageType::FileAccept: return QStringLiteral("FILE_ACCEPT");
     case PeerMessageType::FileData: return QStringLiteral("FILE_DATA");
