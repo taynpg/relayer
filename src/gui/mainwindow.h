@@ -99,7 +99,6 @@ protected:
     QPushButton* m_connectButton = nullptr;
     QPushButton* m_disconnectButton = nullptr;
     QPushButton* m_refreshButton = nullptr;
-    QPushButton* m_testButton = nullptr;
 };
 
 } // namespace relayer::gui

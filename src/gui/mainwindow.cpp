@@ -43,7 +43,6 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_connectButton, &QPushButton::clicked, this, &MainWindow::connectToServer);
     connect(m_disconnectButton, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
     connect(m_refreshButton, &QPushButton::clicked, this, &MainWindow::refreshPeers);
-    connect(m_testButton, &QPushButton::clicked, this, &MainWindow::runLinkTest);
     connect(m_peerTable, &QTableWidget::cellClicked, this, &MainWindow::selectPeer);
     connect(m_peerTable, &QTableWidget::customContextMenuRequested,
             this, &MainWindow::showPeerContextMenu);
@@ -91,7 +90,9 @@ void MainWindow::buildUi()
     m_topSplit = topSplit;
 
     // --- connection panel -------------------------------------------------
-    auto* connectionPanel = new QGroupBox(QStringLiteral("连接"), topSplit);
+    // Plain QWidget (no "连接" frame); kept at its minimum width by a zero
+    // stretch factor on the left pane of topSplit.
+    auto* connectionPanel = new QWidget(topSplit);
     auto* connectionLayout = new QVBoxLayout(connectionPanel);
 
     // Plain HBox rows, flush left. QFormLayout's label gutter was the blank
@@ -108,22 +109,19 @@ void MainWindow::buildUi()
     serverRow->addWidget(m_portSpin, 1);
     connectionLayout->addLayout(serverRow);
 
-    // ID / 口令 / 链路测试 / 关于 Qt share one flush-left row.
+    // ID + 口令 share one flush-left row. The token field expands to fill the
+    // available width; 关于 Qt is pinned to the far right.
     m_idEdit = new QLineEdit(connectionPanel);
     m_idEdit->setFixedWidth(110);
     m_tokenEdit = new QLineEdit(connectionPanel);
-    m_tokenEdit->setFixedWidth(100);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
-    m_testButton = new QPushButton(QStringLiteral("链路测试"), connectionPanel);
     auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
     auto* credRow = new QHBoxLayout();
     credRow->addWidget(new QLabel(QStringLiteral("ID"), connectionPanel));
     credRow->addWidget(m_idEdit);
     credRow->addWidget(new QLabel(QStringLiteral("口令"), connectionPanel));
-    credRow->addWidget(m_tokenEdit);
-    credRow->addWidget(m_testButton);
+    credRow->addWidget(m_tokenEdit, 1);
     credRow->addWidget(aboutButton);
-    credRow->addStretch(1);
     connectionLayout->addLayout(credRow);
     connect(aboutButton, &QPushButton::clicked, this, &MainWindow::showAboutQt);
 
@@ -175,8 +173,9 @@ void MainWindow::buildUi()
 
     topSplit->addWidget(connectionPanel);
     topSplit->addWidget(tabs);
-    topSplit->setStretchFactor(0, 1);
-    topSplit->setStretchFactor(1, 2);
+    // Connection panel takes only its minimum width; tabs get the rest.
+    topSplit->setStretchFactor(0, 0);
+    topSplit->setStretchFactor(1, 1);
 
     // Two instances of the same widget class; only the data source differs.
     auto* bottomSplit = new QSplitter(Qt::Horizontal, m_rootSplit);
@@ -191,8 +190,9 @@ void MainWindow::buildUi()
 
     m_rootSplit->addWidget(topSplit);
     m_rootSplit->addWidget(bottomSplit);
-    m_rootSplit->setStretchFactor(0, 2);
-    m_rootSplit->setStretchFactor(1, 3);
+    // Bottom file browsers take 2/3 of the height; top takes 1/3.
+    m_rootSplit->setStretchFactor(0, 1);
+    m_rootSplit->setStretchFactor(1, 2);
 
     connect(m_localBrowser, &FileBrowserWidget::statusMessage,
             this, &MainWindow::onStatusMessage);
@@ -243,9 +243,9 @@ void MainWindow::restoreWindowGeometry()
     resize(w, h);
     move(avail.x() + (avail.width() - w) / 2, avail.y() + (avail.height() - h) / 2);
 
-    // Explicit 2:3 split, independent of stretch factors.
-    m_rootSplit->setSizes({ static_cast<int>(height() * 2.0 / 5),
-                            static_cast<int>(height() * 3.0 / 5) });
+    // Explicit 1:2 split (bottom takes 2/3), independent of stretch factors.
+    m_rootSplit->setSizes({ static_cast<int>(height() / 3.0),
+                            static_cast<int>(height() * 2.0 / 3) });
 }
 
 void MainWindow::saveConnection()
@@ -300,6 +300,14 @@ void MainWindow::showSettings()
     layout->addWidget(new QLabel(QStringLiteral("relayer %1\n协议版本 %2\n配置文件：relayer.ini\n"
                                               "口令不会写入配置文件。")
                                      .arg(applicationVersion()).arg(kProtocolVersion), &dialog));
+
+    // Link test lives here rather than cluttering the connection panel.
+    auto* testButton = new QPushButton(QStringLiteral("链路测试"), &dialog);
+    testButton->setEnabled(m_client.isConnected() && !m_targetId.isEmpty());
+    testButton->setToolTip(QStringLiteral("向当前通信对象发送控制/数据双通道探测"));
+    connect(testButton, &QPushButton::clicked, this, &MainWindow::runLinkTest);
+    layout->addWidget(testButton);
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
@@ -442,7 +450,6 @@ void MainWindow::updateControls()
     m_connectButton->setEnabled(!online);
     m_disconnectButton->setEnabled(online);
     m_refreshButton->setEnabled(online);
-    m_testButton->setEnabled(online && !m_targetId.isEmpty());
 }
 
 void MainWindow::onUploadRequested(const QStringList& sourcePaths)
