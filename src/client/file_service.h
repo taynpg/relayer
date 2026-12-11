@@ -105,6 +105,8 @@ private:
 
     void handleOffer(const QString& peerId, const core::TransferOffer& offer);
     void handleAccept(const QString& peerId, const core::TransferAccept& accept);
+    void acceptTransferLocally(const QUuid& id);
+    void scheduleAcceptFallback(const QUuid& id);
     void handleData(const QString& peerId, const core::TransferData& data);
     void handleEnd(const QString& peerId, const core::TransferEnd& end);
     void handleCancel(const QString& peerId, const core::TransferCancel& cancel);

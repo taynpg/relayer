@@ -40,7 +40,7 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
 
     m_fileLabel = new QLabel(QStringLiteral("准备中…"), this);
     m_detailLabel = new QLabel(m_incoming ? QStringLiteral("自动接收中")
-                                          : QStringLiteral("等待对方接受"), this);
+                                          : QStringLiteral("正在传输"), this);
     m_bar = new QProgressBar(this);
     m_bar->setRange(0, 100);
     m_bar->setValue(0);
@@ -83,7 +83,7 @@ void TransferDialog::setSummary(const core::TransferOffer& offer)
     m_fileLabel->setText(QStringLiteral("%1 个文件，共 %2；目标：%3")
                              .arg(files).arg(formatSize(total), offer.targetDir));
     if (!m_incoming)
-        m_detailLabel->setText(QStringLiteral("等待对方接受"));
+        m_detailLabel->setText(QStringLiteral("正在传输"));
 }
 
 void TransferDialog::setAccepted(bool accepted, const QString& reason)

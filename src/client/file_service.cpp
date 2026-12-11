@@ -7,6 +7,7 @@
 #include <QtCore/QDirIterator>
 #include <QtCore/QFileInfo>
 #include <QtCore/QMetaObject>
+#include <QtCore/QTimer>
 
 #include <algorithm>
 
@@ -343,6 +344,7 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
 
     m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
     emit transferCreated(offer.id, offer, true);
+    scheduleAcceptFallback(offer.id);
     return offer.id;
 }
 
@@ -374,13 +376,45 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
 
     m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
     emit transferCreated(offer.id, offer, true);
+    scheduleAcceptFallback(offer.id);
     return offer.id;
+}
+
+// Unattended transfers must never stall waiting for a confirmation packet.
+// The peer auto-accepts on receipt; this timer also covers a lost FileAccept
+// (or a self-transfer, where the offer loops back to this same service).
+void FileService::scheduleAcceptFallback(const QUuid& id)
+{
+    QTimer::singleShot(500, this, [this, id]() {
+        auto it = m_transfers.find(id);
+        if (it != m_transfers.end() && it->awaitingAccept)
+            acceptTransferLocally(id);
+    });
+}
+
+// Drive the accepting side of a transfer using the state we already hold,
+// equivalent to handleAccept() with accepted=true.
+void FileService::acceptTransferLocally(const QUuid& id)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || !it->awaitingAccept)
+        return;
+    it->awaitingAccept = false;
+    emit transferAccepted(id, true, {});
+    if (it->weAreSender)
+        startSending(id);
+    else
+        createDirectories(*it);
 }
 
 void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
 {
-    if (m_transfers.contains(offer.id))
+    if (m_transfers.contains(offer.id)) {
+        // Self-transfer: our own offer looped back through the server. Accept
+        // it locally so the outgoing transfer does not stall waiting.
+        acceptTransferLocally(offer.id);
         return;
+    }
 
     TransferState state;
     state.id = offer.id;
