@@ -38,6 +38,11 @@ endif()
 find_package(Qt6 6.2 REQUIRED COMPONENTS Core Network Widgets)
 qt_standard_project_setup()
 
+# relayer.qrc supplies the runtime window/taskbar icon (:/Resource/Gui.ico).
+# AUTORCC is not enabled by qt_standard_project_setup() here, so opt in
+# explicitly; otherwise the .qrc is silently ignored by the build.
+set(CMAKE_AUTORCC ON)
+
 # Windows exe icons + version info (cmake/ExeInfo.cmake). RC is Windows-only.
 if(WIN32)
     enable_language(RC)
