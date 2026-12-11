@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QDrag>
 #include <QDragEnterEvent>
+#include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -90,18 +91,40 @@ void FileTableView::startDrag(Qt::DropActions)
     mime->setText(QString::fromUtf8(bytes));
     QDrag drag(this);
     drag.setMimeData(mime);
-    drag.exec(Qt::CopyAction);
+    // Offer both actions like the reference client; the target picks Copy.
+    drag.exec(Qt::CopyAction | Qt::MoveAction);
 }
+
+namespace {
+// A drop is acceptable when it carries our internal payload, or (onto a remote
+// view) external files from the desktop. Shared by enter/move so the cursor
+// stays valid for the whole drag instead of turning into the "forbidden" icon.
+bool isAcceptableDrop(const QMimeData* mime, FileBrowserWidget* browser)
+{
+    if (mime->hasFormat(QString::fromLatin1(kMimeType)))
+        return true;
+    return mime->hasUrls() && browser
+            && browser->mode() == FileBrowserWidget::Mode::Remote;
+}
+} // namespace
 
 void FileTableView::dragEnterEvent(QDragEnterEvent* event)
 {
-    const QMimeData* mime = event->mimeData();
-    const bool externalFiles = mime->hasUrls()
-            && m_browser && m_browser->mode() == FileBrowserWidget::Mode::Remote;
-    if (mime->hasFormat(QString::fromLatin1(kMimeType)) || externalFiles)
+    if (isAcceptableDrop(event->mimeData(), m_browser))
         event->acceptProposedAction();
     else
         QTableView::dragEnterEvent(event);
+}
+
+void FileTableView::dragMoveEvent(QDragMoveEvent* event)
+{
+    // QAbstractItemView's default dragMoveEvent only accepts mime types its
+    // model understands, so our custom type is rejected mid-drag. Accept it
+    // explicitly (same as relayFile) to keep the drag alive until drop.
+    if (isAcceptableDrop(event->mimeData(), m_browser))
+        event->acceptProposedAction();
+    else
+        QTableView::dragMoveEvent(event);
 }
 
 void FileTableView::dropEvent(QDropEvent* event)
