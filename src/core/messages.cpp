@@ -1,0 +1,334 @@
+#include "messages.h"
+
+#include <QtCore/QDataStream>
+#include <QtCore/QIODevice>
+
+namespace relayer::core {
+namespace {
+
+constexpr quint32 kMaxPeers = 4096;
+
+// QDataStream is non-copyable, so these small holders create it in place.
+struct Reader {
+    explicit Reader(const QByteArray& bytes) : in(bytes)
+    {
+        in.setByteOrder(QDataStream::BigEndian);
+    }
+    QDataStream in;
+};
+
+struct Writer {
+    explicit Writer(QByteArray* bytes) : out(bytes, QIODevice::WriteOnly)
+    {
+        out.setByteOrder(QDataStream::BigEndian);
+    }
+    QDataStream out;
+};
+
+bool writeString(QDataStream& out, const QString& value)
+{
+    const QByteArray bytes = value.toUtf8();
+    if (static_cast<quint32>(bytes.size()) > kMaxStringBytes)
+        return false;
+    out << static_cast<quint32>(bytes.size());
+    if (!bytes.isEmpty())
+        out.writeRawData(bytes.constData(), bytes.size());
+    return out.status() == QDataStream::Ok;
+}
+
+bool readString(QDataStream& in, QString* out)
+{
+    quint32 length = 0;
+    in >> length;
+    if (length > kMaxStringBytes)
+        return false;
+    QByteArray bytes;
+    bytes.resize(static_cast<qsizetype>(length));
+    if (length > 0 && in.readRawData(bytes.data(), static_cast<int>(length)) != static_cast<int>(length))
+        return false;
+    *out = QString::fromUtf8(bytes);
+    return in.status() == QDataStream::Ok;
+}
+
+bool writeBlob(QDataStream& out, const QByteArray& value)
+{
+    out << static_cast<quint32>(value.size());
+    if (!value.isEmpty())
+        out.writeRawData(value.constData(), value.size());
+    return out.status() == QDataStream::Ok;
+}
+
+bool readBlob(QDataStream& in, QByteArray* out)
+{
+    quint32 length = 0;
+    in >> length;
+    if (length > kMaxPayloadSize)
+        return false;
+    out->resize(static_cast<qsizetype>(length));
+    if (length > 0 && in.readRawData(out->data(), static_cast<int>(length)) != static_cast<int>(length))
+        return false;
+    return in.status() == QDataStream::Ok;
+}
+
+} // namespace
+
+QString errorText(ErrorCode code)
+{
+    switch (code) {
+    case ErrorCode::BadRequest: return QStringLiteral("bad request");
+    case ErrorCode::Unauthorized: return QStringLiteral("token authentication failed");
+    case ErrorCode::DuplicateId: return QStringLiteral("client id already in use");
+    case ErrorCode::PeerOffline: return QStringLiteral("target client is offline");
+    case ErrorCode::PeerHasNoDataChannel: return QStringLiteral("target client has no data channel");
+    case ErrorCode::InvalidChannel: return QStringLiteral("message not allowed on this channel");
+    case ErrorCode::ProtocolError: return QStringLiteral("protocol error");
+    case ErrorCode::ServerShuttingDown: return QStringLiteral("server is shutting down");
+    }
+    return QStringLiteral("unknown error");
+}
+
+namespace msg {
+
+QByteArray encode(const Challenge& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeBlob(stream.out, value.nonce))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, Challenge* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    return readBlob(stream.in, &out->nonce) && out->nonce.size() >= 16;
+}
+
+QByteArray encode(const Register& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << static_cast<quint8>(value.channel);
+    if (!writeString(stream.out, value.id) || !writeString(stream.out, value.name)
+        || !writeString(stream.out, value.clientVersion))
+        return {};
+    stream.out << value.capabilities;
+    if (!writeBlob(stream.out, value.hmac) || stream.out.status() != QDataStream::Ok)
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, Register* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint8 channel = 0;
+    stream.in >> channel;
+    if (channel != static_cast<quint8>(Channel::Control)
+        && channel != static_cast<quint8>(Channel::Data))
+        return false;
+    out->channel = static_cast<Channel>(channel);
+    if (!readString(stream.in, &out->id) || !readString(stream.in, &out->name)
+        || !readString(stream.in, &out->clientVersion))
+        return false;
+    stream.in >> out->capabilities;
+    return readBlob(stream.in, &out->hmac) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const RegisterAck& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.ok;
+    if (!writeString(stream.out, value.error) || !writeString(stream.out, value.serverVersion)
+        || stream.out.status() != QDataStream::Ok)
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, RegisterAck* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->ok;
+    return readString(stream.in, &out->error) && readString(stream.in, &out->serverVersion)
+        && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const PeerInfo& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.id) || !writeString(stream.out, value.name)
+        || !writeString(stream.out, value.address))
+        return {};
+    stream.out << value.hasDataChannel;
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decode(const QByteArray& bytes, PeerInfo* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->id) || !readString(stream.in, &out->name)
+        || !readString(stream.in, &out->address))
+        return false;
+    stream.in >> out->hasDataChannel;
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const PeerList& value)
+{
+    if (value.peers.size() > static_cast<qsizetype>(kMaxPeers))
+        return {};
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << static_cast<quint32>(value.peers.size());
+    for (const PeerInfo& peer : value.peers) {
+        const QByteArray encoded = encode(peer);
+        if (encoded.isEmpty())
+            return {};
+        stream.out << static_cast<quint32>(encoded.size());
+        stream.out.writeRawData(encoded.constData(), encoded.size());
+    }
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decode(const QByteArray& bytes, PeerList* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint32 count = 0;
+    stream.in >> count;
+    if (count > kMaxPeers)
+        return false;
+    out->peers.clear();
+    out->peers.reserve(count);
+    for (quint32 i = 0; i < count; ++i) {
+        quint32 length = 0;
+        stream.in >> length;
+        if (length > kMaxStringBytes * 4)
+            return false;
+        QByteArray encoded;
+        encoded.resize(static_cast<qsizetype>(length));
+        if (length > 0
+            && stream.in.readRawData(encoded.data(), static_cast<int>(length)) != static_cast<int>(length))
+            return false;
+        PeerInfo peer;
+        if (!decode(encoded, &peer))
+            return false;
+        out->peers.append(std::move(peer));
+    }
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const Envelope& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.fromId) || !writeString(stream.out, value.toId))
+        return {};
+    if (value.type == PeerMessageType::Invalid)
+        return {};
+    stream.out << static_cast<quint16>(value.type);
+    if (!writeBlob(stream.out, value.body) || stream.out.status() != QDataStream::Ok)
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, Envelope* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->fromId) || !readString(stream.in, &out->toId))
+        return false;
+    quint16 type = 0;
+    stream.in >> type;
+    out->type = static_cast<PeerMessageType>(type);
+    return readBlob(stream.in, &out->body) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const ErrorInfo& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << static_cast<quint32>(value.code) << value.relatedSequence;
+    if (!writeString(stream.out, value.text) || stream.out.status() != QDataStream::Ok)
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, ErrorInfo* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint32 code = 0;
+    stream.in >> code >> out->relatedSequence;
+    out->code = static_cast<ErrorCode>(code);
+    return readString(stream.in, &out->text) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encodeTimestamp(quint64 value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value;
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decodeTimestamp(const QByteArray& bytes, quint64* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> *out;
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const HelloPayload& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.name) || !writeString(stream.out, value.version))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, HelloPayload* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    return readString(stream.in, &out->name) && readString(stream.in, &out->version)
+        && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const EchoPayload& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.timestamp;
+    if (!writeBlob(stream.out, value.data) || stream.out.status() != QDataStream::Ok)
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, EchoPayload* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->timestamp;
+    return readBlob(stream.in, &out->data) && stream.in.status() == QDataStream::Ok;
+}
+
+} // namespace msg
+} // namespace relayer::core

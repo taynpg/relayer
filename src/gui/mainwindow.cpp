@@ -1,0 +1,336 @@
+#include "mainwindow.h"
+
+#include "protocol.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSettings>
+#include <QSplitter>
+#include <QSpinBox>
+#include <QTabWidget>
+#include <QTableWidget>
+#include <QTextEdit>
+#include <QVBoxLayout>
+
+using namespace relayer::core;
+using namespace relayer::client;
+
+namespace relayer::gui {
+
+MainWindow::MainWindow(QWidget* parent)
+    : QMainWindow(parent)
+{
+    setWindowTitle(QStringLiteral("relayer %1").arg(applicationVersion()));
+    resize(1150, 760);
+    buildUi();
+    loadSettings();
+
+    connect(m_connectButton, &QPushButton::clicked, this, &MainWindow::connectToServer);
+    connect(m_disconnectButton, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
+    connect(m_refreshButton, &QPushButton::clicked, this, &MainWindow::refreshPeers);
+    connect(m_testButton, &QPushButton::clicked, this, &MainWindow::runLinkTest);
+    connect(m_peerTable, &QTableWidget::cellClicked, this, &MainWindow::selectPeer);
+
+    connect(&m_client, &RelayClient::connected, this, &MainWindow::onConnected);
+    connect(&m_client, &RelayClient::disconnected, this, &MainWindow::onDisconnected);
+    connect(&m_client, &RelayClient::peerListChanged, this, &MainWindow::onPeerListChanged);
+    connect(&m_client, &RelayClient::envelopeReceived, this, &MainWindow::onEnvelopeReceived);
+    connect(&m_client, &RelayClient::errorOccurred, this, &MainWindow::onError);
+    connect(&m_client, &RelayClient::log, this, &MainWindow::onLog);
+
+    updateControls();
+}
+
+void MainWindow::buildUi()
+{
+    auto* central = new QWidget(this);
+    setCentralWidget(central);
+    auto* rootLayout = new QVBoxLayout(central);
+
+    auto* topSplit = new QSplitter(Qt::Horizontal, central);
+    rootLayout->addWidget(topSplit, 3);
+
+    // --- connection panel -------------------------------------------------
+    auto* connectionPanel = new QGroupBox(QStringLiteral("连接"), topSplit);
+    auto* connectionLayout = new QVBoxLayout(connectionPanel);
+
+    auto* form = new QFormLayout();
+    auto* serverRow = new QWidget(connectionPanel);
+    auto* serverRowLayout = new QHBoxLayout(serverRow);
+    serverRowLayout->setContentsMargins(0, 0, 0, 0);
+    m_serverCombo = new QComboBox(serverRow);
+    m_serverCombo->setEditable(true);
+    m_portSpin = new QSpinBox(serverRow);
+    m_portSpin->setRange(1, 65535);
+    m_portSpin->setValue(kDefaultPort);
+    serverRowLayout->addWidget(m_serverCombo, 3);
+    serverRowLayout->addWidget(m_portSpin, 1);
+    form->addRow(QStringLiteral("服务器"), serverRow);
+
+    m_idEdit = new QLineEdit(connectionPanel);
+    m_nameEdit = new QLineEdit(connectionPanel);
+    m_tokenEdit = new QLineEdit(connectionPanel);
+    m_tokenEdit->setEchoMode(QLineEdit::Password);
+    form->addRow(QStringLiteral("ID"), m_idEdit);
+    form->addRow(QStringLiteral("名称"), m_nameEdit);
+    form->addRow(QStringLiteral("口令"), m_tokenEdit);
+    connectionLayout->addLayout(form);
+
+    auto* buttons = new QHBoxLayout();
+    m_connectButton = new QPushButton(QStringLiteral("连接"), connectionPanel);
+    m_disconnectButton = new QPushButton(QStringLiteral("断开"), connectionPanel);
+    m_refreshButton = new QPushButton(QStringLiteral("刷新"), connectionPanel);
+    m_testButton = new QPushButton(QStringLiteral("链路测试"), connectionPanel);
+    auto* settingsButton = new QPushButton(QStringLiteral("设置"), connectionPanel);
+    auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
+    buttons->addWidget(m_connectButton);
+    buttons->addWidget(m_disconnectButton);
+    buttons->addWidget(m_refreshButton);
+    buttons->addWidget(m_testButton);
+    buttons->addStretch(1);
+    buttons->addWidget(settingsButton);
+    buttons->addWidget(aboutButton);
+    connectionLayout->addLayout(buttons);
+    connect(settingsButton, &QPushButton::clicked, this, &MainWindow::showSettings);
+    connect(aboutButton, &QPushButton::clicked, this, &MainWindow::showAboutQt);
+
+    m_statusLabel = new QLabel(QStringLiteral("未连接"), connectionPanel);
+    m_targetLabel = new QLabel(QStringLiteral("当前通信对象：未选择"), connectionPanel);
+    connectionLayout->addWidget(m_statusLabel);
+    connectionLayout->addWidget(m_targetLabel);
+
+    m_peerTable = new QTableWidget(0, 3, connectionPanel);
+    m_peerTable->setHorizontalHeaderLabels({ QStringLiteral("ID"), QStringLiteral("名称"),
+                                             QStringLiteral("地址") });
+    m_peerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_peerTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_peerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_peerTable->horizontalHeader()->setStretchLastSection(true);
+    m_peerTable->verticalHeader()->setVisible(false);
+    connectionLayout->addWidget(m_peerTable);
+
+    // --- log + future feature tabs ----------------------------------------
+    auto* tabs = new QTabWidget(topSplit);
+    m_logView = new QTextEdit(tabs);
+    m_logView->setReadOnly(true);
+    tabs->addTab(m_logView, QStringLiteral("日志"));
+    tabs->addTab(new QLabel(QStringLiteral("本地文件浏览（下一阶段）"), tabs),
+                 QStringLiteral("文件浏览"));
+    tabs->addTab(new QLabel(QStringLiteral("路径对照表（下一阶段）"), tabs),
+                 QStringLiteral("对照"));
+    tabs->addTab(new QLabel(QStringLiteral("后台任务（下一阶段）"), tabs),
+                 QStringLiteral("后台任务"));
+
+    topSplit->addWidget(connectionPanel);
+    topSplit->addWidget(tabs);
+    topSplit->setStretchFactor(0, 1);
+    topSplit->setStretchFactor(1, 2);
+
+    auto* bottom = new QGroupBox(QStringLiteral("文件浏览（下一阶段加入本地 / 远端两个实例）"), central);
+    auto* bottomLayout = new QHBoxLayout(bottom);
+    bottomLayout->addWidget(new QLabel(QStringLiteral("本地"), bottom));
+    bottomLayout->addWidget(new QLabel(QStringLiteral("远端"), bottom));
+    rootLayout->addWidget(bottom, 2);
+}
+
+void MainWindow::loadSettings()
+{
+    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
+    QSettings settings(iniPath, QSettings::IniFormat);
+    const QStringList history = settings.value(QStringLiteral("connections")).toStringList();
+    m_serverCombo->addItems(history);
+    m_portSpin->setValue(settings.value(QStringLiteral("port"), kDefaultPort).toInt());
+    m_idEdit->setText(settings.value(QStringLiteral("id")).toString());
+    m_nameEdit->setText(settings.value(QStringLiteral("name")).toString());
+}
+
+void MainWindow::saveConnection()
+{
+    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
+    QSettings settings(iniPath, QSettings::IniFormat);
+    const QString entry = m_serverCombo->currentText().trimmed();
+    QStringList history = settings.value(QStringLiteral("connections")).toStringList();
+    history.removeAll(entry);
+    history.prepend(entry);
+    while (history.size() > 10)
+        history.removeLast();
+    settings.setValue(QStringLiteral("connections"), history);
+    settings.setValue(QStringLiteral("port"), m_portSpin->value());
+    settings.setValue(QStringLiteral("id"), m_idEdit->text().trimmed());
+    settings.setValue(QStringLiteral("name"), m_nameEdit->text());
+    if (m_serverCombo->findText(entry) < 0)
+        m_serverCombo->insertItem(0, entry);
+}
+
+void MainWindow::connectToServer()
+{
+    const QString host = m_serverCombo->currentText().trimmed();
+    if (host.isEmpty()) {
+        appendLog(QStringLiteral("请先填写服务器地址"));
+        return;
+    }
+    m_client.connectToServer(host, static_cast<quint16>(m_portSpin->value()),
+                             m_idEdit->text().trimmed(), m_nameEdit->text(),
+                             m_tokenEdit->text());
+    saveConnection();
+}
+
+void MainWindow::disconnectFromServer()
+{
+    m_client.disconnectFromServer();
+}
+
+void MainWindow::refreshPeers()
+{
+    m_client.requestPeerList();
+}
+
+void MainWindow::showAboutQt()
+{
+    QMessageBox::aboutQt(this);
+}
+
+void MainWindow::showSettings()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("设置"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(new QLabel(QStringLiteral("relayer %1\n协议版本 %2\n配置文件：relayer.ini\n"
+                                              "口令不会写入配置文件。")
+                                     .arg(applicationVersion()).arg(kProtocolVersion), &dialog));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.exec();
+}
+
+void MainWindow::selectPeer(int row, int)
+{
+    auto* item = m_peerTable->item(row, 0);
+    if (!item)
+        return;
+    m_targetId = item->text();
+    m_targetLabel->setText(QStringLiteral("当前通信对象：%1").arg(m_targetId));
+    updateControls();
+}
+
+void MainWindow::onConnected()
+{
+    appendLog(QStringLiteral("已连接 %1").arg(m_client.serverAddress()));
+    updateControls();
+}
+
+void MainWindow::onDisconnected(const QString& reason)
+{
+    appendLog(QStringLiteral("连接断开：%1").arg(reason));
+    updateControls();
+}
+
+void MainWindow::onPeerListChanged(const QList<PeerInfo>& peers)
+{
+    m_peerTable->setRowCount(peers.size());
+    for (int row = 0; row < peers.size(); ++row) {
+        const PeerInfo& peer = peers.at(row);
+        m_peerTable->setItem(row, 0, new QTableWidgetItem(peer.id));
+        m_peerTable->setItem(row, 1, new QTableWidgetItem(peer.name));
+        m_peerTable->setItem(row, 2, new QTableWidgetItem(peer.address));
+    }
+    if (!m_targetId.isEmpty()) {
+        bool stillOnline = false;
+        for (const PeerInfo& peer : peers) {
+            if (peer.id == m_targetId) {
+                stillOnline = true;
+                break;
+            }
+        }
+        if (!stillOnline) {
+            m_targetId.clear();
+            m_targetLabel->setText(QStringLiteral("当前通信对象：未选择"));
+        }
+    }
+    appendLog(QStringLiteral("在线客户端 %1 个").arg(peers.size()));
+    updateControls();
+}
+
+void MainWindow::onEnvelopeReceived(const Envelope& envelope, Channel channel)
+{
+    if (envelope.type == PeerMessageType::EchoRequest) {
+        EchoPayload payload;
+        if (msg::decode(envelope.body, &payload)) {
+            m_client.sendTo(envelope.fromId, PeerMessageType::EchoResponse,
+                            msg::encode(payload), channel);
+            appendLog(QStringLiteral("收到 %1 链路探测，已应答").arg(envelope.fromId));
+        }
+        return;
+    }
+    if (envelope.type == PeerMessageType::EchoResponse) {
+        EchoPayload payload;
+        if (msg::decode(envelope.body, &payload)) {
+            const auto now = QDateTime::currentMSecsSinceEpoch();
+            appendLog(QStringLiteral("%1 回包：%2 ms，%3 字节")
+                          .arg(typeName(channel)).arg(now - payload.timestamp)
+                          .arg(payload.data.size()));
+        }
+        return;
+    }
+    appendLog(QStringLiteral("收到 %1 的 %2（%3 字节，%4）")
+                  .arg(envelope.fromId, typeName(envelope.type),
+                       QString::number(envelope.body.size()), typeName(channel)));
+}
+
+void MainWindow::onError(const QString& message)
+{
+    appendLog(QStringLiteral("错误：%1").arg(message));
+}
+
+void MainWindow::onLog(const QString& message)
+{
+    appendLog(message);
+}
+
+void MainWindow::runLinkTest()
+{
+    if (m_targetId.isEmpty() || !m_client.isConnected()) {
+        appendLog(QStringLiteral("请先连接并选择通信对象"));
+        return;
+    }
+    for (Channel channel : { Channel::Control, Channel::Data }) {
+        EchoPayload payload;
+        payload.timestamp = static_cast<quint64>(QDateTime::currentMSecsSinceEpoch());
+        payload.data = QByteArray(4096, char('R'));
+        if (!m_client.sendTo(m_targetId, PeerMessageType::EchoRequest, msg::encode(payload), channel))
+            appendLog(QStringLiteral("%1 通道发送失败").arg(typeName(channel)));
+    }
+    appendLog(QStringLiteral("已向 %1 发送控制/数据双通道探测").arg(m_targetId));
+}
+
+void MainWindow::updateControls()
+{
+    const bool online = m_client.isConnected();
+    m_connectButton->setEnabled(!online);
+    m_disconnectButton->setEnabled(online);
+    m_refreshButton->setEnabled(online);
+    m_testButton->setEnabled(online && !m_targetId.isEmpty());
+    m_statusLabel->setText(online ? QStringLiteral("已连接 %1").arg(m_client.serverAddress())
+                                  : QStringLiteral("未连接"));
+}
+
+void MainWindow::appendLog(const QString& message)
+{
+    m_logView->append(QStringLiteral("[%1] %2")
+                          .arg(QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss")),
+                               message));
+}
+
+} // namespace relayer::gui

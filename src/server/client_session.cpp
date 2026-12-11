@@ -1,0 +1,237 @@
+#include "client_session.h"
+
+#include "auth.h"
+#include "relay_server.h"
+#include "session_registry.h"
+
+#include <QtCore/QMetaObject>
+
+using namespace relayer::core;
+
+namespace relayer::server {
+
+ClientSession::ClientSession(QTcpSocket* socket, RelayServer* server, quint64 internalId)
+    : m_socket(socket)
+    , m_server(server)
+    , m_internalId(internalId)
+{
+    socket->setParent(this);
+    connect(socket, &QTcpSocket::readyRead, this, &ClientSession::onReadyRead);
+    connect(socket, &QTcpSocket::disconnected, this, &ClientSession::onDisconnected);
+
+    m_lastActivity.start();
+    m_challenge = randomNonce();
+    sendFrame(MessageType::S2cChallenge, msg::encode(Challenge { m_challenge }));
+}
+
+QString ClientSession::address() const
+{
+    if (!m_socket)
+        return {};
+    return QStringLiteral("%1:%2").arg(m_socket->peerAddress().toString(),
+                                        QString::number(m_socket->peerPort()));
+}
+
+qint64 ClientSession::idleMs() const
+{
+    return m_lastActivity.elapsed();
+}
+
+void ClientSession::setIdentity(const QString& id, const QString& name, Channel channel)
+{
+    m_id = id;
+    m_name = name;
+    m_channel = channel;
+}
+
+void ClientSession::markRegistered()
+{
+    m_registered = true;
+    m_challenge.clear();
+}
+
+void ClientSession::sendFrame(MessageType type, const QByteArray& payload)
+{
+    if (!m_socket || m_closing)
+        return;
+    Frame frame;
+    frame.type = type;
+    frame.sequence = m_nextSequence++;
+    frame.payload = payload;
+    const QByteArray bytes = encodeFrame(frame);
+    if (bytes.isEmpty()) {
+        emit log(QStringLiteral("frame too large to send, type=%1").arg(typeName(type)));
+        return;
+    }
+    m_socket->write(bytes);
+}
+
+void ClientSession::sendError(ErrorCode code, const QString& detail, quint64 relatedSequence)
+{
+    ErrorInfo info;
+    info.code = code;
+    info.text = detail.isEmpty() ? errorText(code) : detail;
+    info.relatedSequence = relatedSequence;
+    sendFrame(MessageType::S2cError, msg::encode(info));
+    emit log(QStringLiteral("[%1] error: %2").arg(m_id.isEmpty() ? address() : m_id, info.text));
+}
+
+void ClientSession::closeWithError(ErrorCode code, const QString& detail)
+{
+    sendError(code, detail, 0);
+    close();
+}
+
+void ClientSession::close()
+{
+    if (m_closing)
+        return;
+    m_closing = true;
+    if (m_socket) {
+        m_socket->flush();
+        m_socket->disconnectFromHost();
+        if (m_socket->state() == QTcpSocket::UnconnectedState)
+            QMetaObject::invokeMethod(this, &ClientSession::notifyClosed, Qt::QueuedConnection);
+    } else {
+        notifyClosed();
+    }
+}
+
+void ClientSession::notifyClosed()
+{
+    if (m_closedNotified)
+        return;
+    m_closedNotified = true;
+    emit closed(this);
+}
+
+void ClientSession::onReadyRead()
+{
+    if (!m_socket || m_closing)
+        return;
+
+    while (m_socket->bytesAvailable() > 0) {
+        m_decoder.feed(m_socket->readAll());
+        Frame frame;
+        while (m_decoder.next(&frame)) {
+            m_lastActivity.restart();
+            handleFrame(frame);
+            if (m_closing)
+                return;
+        }
+    }
+
+    if (m_decoder.hasError())
+        closeWithError(ErrorCode::ProtocolError, m_decoder.errorString());
+}
+
+void ClientSession::onDisconnected()
+{
+    notifyClosed();
+}
+
+void ClientSession::handleFrame(const Frame& frame)
+{
+    if (!m_registered && frame.type != MessageType::C2sRegister) {
+        closeWithError(ErrorCode::Unauthorized, QStringLiteral("register required"));
+        return;
+    }
+
+    switch (frame.type) {
+    case MessageType::C2sRegister:
+        if (m_registered) {
+            sendError(ErrorCode::BadRequest, QStringLiteral("already registered"), frame.sequence);
+            return;
+        }
+        handleRegister(frame.payload);
+        break;
+
+    case MessageType::C2sPing:
+        sendFrame(MessageType::S2cPong, frame.payload);
+        break;
+
+    case MessageType::C2sPeerListRequest:
+        if (m_channel != Channel::Control) {
+            sendError(ErrorCode::InvalidChannel, QStringLiteral("peer list is control-only"), frame.sequence);
+            return;
+        }
+        sendFrame(MessageType::S2cPeerList, msg::encode(m_server->registry().peerList()));
+        break;
+
+    case MessageType::C2sSend:
+        handleSend(frame.payload, frame.sequence);
+        break;
+
+    case MessageType::C2sBye:
+        close();
+        break;
+
+    default:
+        sendError(ErrorCode::BadRequest,
+                  QStringLiteral("unexpected message %1").arg(typeName(frame.type)),
+                  frame.sequence);
+        break;
+    }
+}
+
+void ClientSession::handleRegister(const QByteArray& payload)
+{
+    Register reg;
+    if (m_challenge.isEmpty() || !msg::decode(payload, &reg)) {
+        closeWithError(ErrorCode::BadRequest, QStringLiteral("malformed register"));
+        return;
+    }
+
+    const QString id = reg.id.trimmed();
+    if (id.isEmpty() || id.size() > 128) {
+        closeWithError(ErrorCode::BadRequest, QStringLiteral("invalid client id"));
+        return;
+    }
+
+    const QByteArray expected = makeTokenHmac(m_challenge, m_server->token());
+    if (!constantTimeEquals(reg.hmac, expected)) {
+        closeWithError(ErrorCode::Unauthorized);
+        return;
+    }
+
+    setIdentity(id, reg.name.isEmpty() ? id : reg.name, reg.channel);
+    if (!m_server->registry().add(this)) {
+        closeWithError(ErrorCode::DuplicateId);
+        return;
+    }
+
+    markRegistered();
+    sendFrame(MessageType::S2cRegisterAck,
+              msg::encode(RegisterAck { true, {}, applicationVersion() }));
+    emit log(QStringLiteral("[%1] registered (%2, %3)")
+                 .arg(id, typeName(reg.channel), address()));
+}
+
+void ClientSession::handleSend(const QByteArray& payload, quint64 sequence)
+{
+    Envelope envelope;
+    if (!msg::decode(payload, &envelope)) {
+        sendError(ErrorCode::BadRequest, QStringLiteral("malformed envelope"), sequence);
+        return;
+    }
+    if (envelope.toId.isEmpty() || envelope.toId == m_id
+        || envelope.type == PeerMessageType::Invalid) {
+        sendError(ErrorCode::BadRequest, QStringLiteral("invalid envelope target"), sequence);
+        return;
+    }
+
+    ClientSession* target = m_server->registry().find(envelope.toId, m_channel);
+    if (!target) {
+        const ErrorCode code = m_server->registry().contains(envelope.toId)
+                ? ErrorCode::PeerHasNoDataChannel
+                : ErrorCode::PeerOffline;
+        sendError(code, {}, sequence);
+        return;
+    }
+
+    // The recipient must never be able to trust a self-declared fromId.
+    envelope.fromId = m_id;
+    target->sendFrame(MessageType::S2cDeliver, msg::encode(envelope));
+}
+
+} // namespace relayer::server

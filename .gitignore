@@ -1,0 +1,14 @@
+/build/
+*.obj
+*.o
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.user
+.idea/
+.vscode/
+Qt6Core.dll
+Qt6Gui.dll
+Qt6Network.dll
+Qt6Widgets.dll

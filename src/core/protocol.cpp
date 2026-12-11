@@ -1,0 +1,83 @@
+#include "protocol.h"
+
+#include <QtCore/QDataStream>
+#include <QtCore/QIODevice>
+
+namespace relayer::core {
+
+QByteArray encodeFrame(const Frame& frame)
+{
+    if (static_cast<quint64>(frame.payload.size()) > kMaxPayloadSize)
+        return {};
+
+    QByteArray bytes;
+    bytes.reserve(kHeaderSize + frame.payload.size());
+    QDataStream out(&bytes, QIODevice::WriteOnly);
+    out.setByteOrder(QDataStream::BigEndian);
+    out << kMagic
+        << kProtocolVersion
+        << static_cast<quint16>(frame.type)
+        << static_cast<quint32>(frame.payload.size())
+        << frame.sequence
+        << static_cast<quint32>(0);
+    out.writeRawData(frame.payload.constData(), frame.payload.size());
+    return bytes;
+}
+
+QString typeName(MessageType type)
+{
+    switch (type) {
+    case MessageType::S2cChallenge: return QStringLiteral("S2C_CHALLENGE");
+    case MessageType::C2sRegister: return QStringLiteral("C2S_REGISTER");
+    case MessageType::S2cRegisterAck: return QStringLiteral("S2C_REGISTER_ACK");
+    case MessageType::C2sPing: return QStringLiteral("C2S_PING");
+    case MessageType::S2cPong: return QStringLiteral("S2C_PONG");
+    case MessageType::C2sPeerListRequest: return QStringLiteral("C2S_PEER_LIST_REQ");
+    case MessageType::S2cPeerList: return QStringLiteral("S2C_PEER_LIST");
+    case MessageType::S2cPeerJoined: return QStringLiteral("S2C_PEER_JOINED");
+    case MessageType::S2cPeerLeft: return QStringLiteral("S2C_PEER_LEFT");
+    case MessageType::C2sSend: return QStringLiteral("C2S_SEND");
+    case MessageType::S2cDeliver: return QStringLiteral("S2C_DELIVER");
+    case MessageType::S2cError: return QStringLiteral("S2C_ERROR");
+    case MessageType::C2sBye: return QStringLiteral("C2S_BYE");
+    case MessageType::Invalid: break;
+    }
+    return QStringLiteral("INVALID");
+}
+
+QString typeName(PeerMessageType type)
+{
+    switch (type) {
+    case PeerMessageType::Hello: return QStringLiteral("HELLO");
+    case PeerMessageType::EchoRequest: return QStringLiteral("ECHO_REQ");
+    case PeerMessageType::EchoResponse: return QStringLiteral("ECHO_RESP");
+    case PeerMessageType::ListDirRequest: return QStringLiteral("LIST_DIR_REQ");
+    case PeerMessageType::ListDirResponse: return QStringLiteral("LIST_DIR_RESP");
+    case PeerMessageType::FileOffer: return QStringLiteral("FILE_OFFER");
+    case PeerMessageType::FileAccept: return QStringLiteral("FILE_ACCEPT");
+    case PeerMessageType::FileData: return QStringLiteral("FILE_DATA");
+    case PeerMessageType::FileEnd: return QStringLiteral("FILE_END");
+    case PeerMessageType::FileCancel: return QStringLiteral("FILE_CANCEL");
+    case PeerMessageType::TaskRequest: return QStringLiteral("TASK_REQ");
+    case PeerMessageType::TaskResponse: return QStringLiteral("TASK_RESP");
+    case PeerMessageType::Error: return QStringLiteral("PEER_ERROR");
+    case PeerMessageType::Invalid: break;
+    }
+    return QStringLiteral("INVALID");
+}
+
+QString typeName(Channel channel)
+{
+    switch (channel) {
+    case Channel::Control: return QStringLiteral("control");
+    case Channel::Data: return QStringLiteral("data");
+    }
+    return QStringLiteral("unknown");
+}
+
+QString applicationVersion()
+{
+    return QStringLiteral("0.1.0");
+}
+
+} // namespace relayer::core
