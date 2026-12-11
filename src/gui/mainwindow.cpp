@@ -391,6 +391,15 @@ void MainWindow::onConnected()
 void MainWindow::onDisconnected(const QString& reason)
 {
     appendLog(QStringLiteral("连接断开：%1").arg(reason));
+
+    // Server is gone: drop every piece of state that only made sense while
+    // connected, so the UI cannot keep showing stale peers or remote files.
+    m_peerTable->setRowCount(0);
+    m_targetId.clear();
+    m_targetLabel->setText(QStringLiteral("当前通信对象：未选择"));
+    m_remoteBrowser->clear();
+    m_mappingWidget->setFallbackPeerId({});
+
     updateControls();
 }
 

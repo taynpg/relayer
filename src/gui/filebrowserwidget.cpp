@@ -395,6 +395,21 @@ void FileBrowserWidget::goUp()
         navigateTo(m_mode == Mode::Local ? QDir::rootPath() : QString());
 }
 
+void FileBrowserWidget::clear()
+{
+    // Clear peer first: any list response still in flight will then be
+    // rejected by onRemoteListed's peer/path guard instead of repopulating us.
+    m_peerId.clear();
+    m_currentPath.clear();
+    m_allEntries.clear();
+    m_filterName.clear();
+    m_filterExts.clear();
+    m_pathCombo->clearEditText();
+    m_searchEdit->clear();
+    m_extCombo->setCheckedItems({});
+    rebuildView();
+}
+
 void FileBrowserWidget::onVisit()
 {
     navigateTo(m_pathCombo->currentText());

@@ -69,6 +69,8 @@ public slots:
     void refresh();
     void goHome();
     void goUp();
+    // Drop all displayed entries/state without issuing any network request.
+    void clear();
 
 signals:
     void statusMessage(const QString& message);

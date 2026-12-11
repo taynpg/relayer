@@ -25,6 +25,7 @@ private slots:
     void twoClientsCanRelayOnBothChannels();
     void rejectsWrongToken();
     void peerListUpdatesOnDisconnect();
+    void thirdClientNotifiedWhenPeerDisconnects();
     void fileServiceListsPushAndPull();
     void remoteSha256Task();
     void localSha256Task();
@@ -163,6 +164,42 @@ void TestIntegration::peerListUpdatesOnDisconnect()
     b.disconnectFromServer();
     QTRY_VERIFY_WITH_TIMEOUT(a.peers().size() == 1, 3000);
     QCOMPARE(a.peers().first().id, QStringLiteral("A"));
+}
+
+void TestIntegration::thirdClientNotifiedWhenPeerDisconnects()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    RelayClient c;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    QSignalSpy connectedC(&c, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "A", {});
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "B", {});
+    c.connectToServer(QStringLiteral("127.0.0.1"), port, "C", {});
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+    QVERIFY(waitFor(connectedC));
+    QCOMPARE(a.peers().size(), 3);
+    QCOMPARE(c.peers().size(), 3);
+
+    // B goes away; both remaining clients must be notified by the server.
+    b.disconnectFromServer();
+    QTRY_VERIFY_WITH_TIMEOUT(a.peers().size() == 2, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(c.peers().size() == 2, 3000);
+    const QStringList remainingA { a.peers().at(0).id, a.peers().at(1).id };
+    const QStringList remainingC { c.peers().at(0).id, c.peers().at(1).id };
+    QVERIFY(remainingA.contains(QStringLiteral("A")));
+    QVERIFY(remainingA.contains(QStringLiteral("C")));
+    QVERIFY(!remainingA.contains(QStringLiteral("B")));
+    QVERIFY(remainingC.contains(QStringLiteral("A")));
+    QVERIFY(remainingC.contains(QStringLiteral("C")));
+    QVERIFY(!remainingC.contains(QStringLiteral("B")));
 }
 
 void TestIntegration::fileServiceListsPushAndPull()
