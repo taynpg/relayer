@@ -395,11 +395,13 @@ void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
     state.timer.start();
     m_transfers.insert(offer.id, state);
 
-    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节")
+    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节（无人值守，自动接受）")
                  .arg(peerId)
                  .arg(offer.entries.size())
                  .arg(state.totalBytes));
     emit transferCreated(offer.id, offer, false);
+    // Unattended peers accept every inbound transfer without user confirmation.
+    respondToOffer(offer.id, true, offer.conflict);
 }
 
 void FileService::respondToOffer(const QUuid& id, bool accepted, ConflictPolicy policy)

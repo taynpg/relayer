@@ -9,7 +9,6 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
-#include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -95,32 +94,38 @@ void MainWindow::buildUi()
     auto* connectionPanel = new QGroupBox(QStringLiteral("连接"), topSplit);
     auto* connectionLayout = new QVBoxLayout(connectionPanel);
 
-    auto* form = new QFormLayout();
-    auto* serverRow = new QWidget(connectionPanel);
-    auto* serverRowLayout = new QHBoxLayout(serverRow);
-    serverRowLayout->setContentsMargins(0, 0, 0, 0);
-    m_serverCombo = new QComboBox(serverRow);
+    // Plain HBox rows, flush left. QFormLayout's label gutter was the blank
+    // space to the left of ID; removing it keeps the panel narrow.
+    auto* serverRow = new QHBoxLayout();
+    serverRow->addWidget(new QLabel(QStringLiteral("服务器"), connectionPanel));
+    m_serverCombo = new QComboBox(connectionPanel);
     m_serverCombo->setEditable(true);
-    m_portSpin = new QSpinBox(serverRow);
+    m_serverCombo->setMinimumWidth(120);
+    m_portSpin = new QSpinBox(connectionPanel);
     m_portSpin->setRange(1, 65535);
     m_portSpin->setValue(kDefaultPort);
-    serverRowLayout->addWidget(m_serverCombo, 3);
-    serverRowLayout->addWidget(m_portSpin, 1);
-    form->addRow(QStringLiteral("服务器"), serverRow);
+    serverRow->addWidget(m_serverCombo, 3);
+    serverRow->addWidget(m_portSpin, 1);
+    connectionLayout->addLayout(serverRow);
 
-    // ID and token share one row to keep the panel compact; no "(optional)" hint.
+    // ID / 口令 / 链路测试 / 关于 Qt share one flush-left row.
     m_idEdit = new QLineEdit(connectionPanel);
+    m_idEdit->setFixedWidth(110);
     m_tokenEdit = new QLineEdit(connectionPanel);
+    m_tokenEdit->setFixedWidth(100);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
-    auto* credentials = new QWidget(connectionPanel);
-    auto* credentialsLayout = new QHBoxLayout(credentials);
-    credentialsLayout->setContentsMargins(0, 0, 0, 0);
-    credentialsLayout->addWidget(new QLabel(QStringLiteral("ID"), credentials));
-    credentialsLayout->addWidget(m_idEdit, 1);
-    credentialsLayout->addWidget(new QLabel(QStringLiteral("口令"), credentials));
-    credentialsLayout->addWidget(m_tokenEdit, 1);
-    form->addRow(QString(), credentials);
-    connectionLayout->addLayout(form);
+    m_testButton = new QPushButton(QStringLiteral("链路测试"), connectionPanel);
+    auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
+    auto* credRow = new QHBoxLayout();
+    credRow->addWidget(new QLabel(QStringLiteral("ID"), connectionPanel));
+    credRow->addWidget(m_idEdit);
+    credRow->addWidget(new QLabel(QStringLiteral("口令"), connectionPanel));
+    credRow->addWidget(m_tokenEdit);
+    credRow->addWidget(m_testButton);
+    credRow->addWidget(aboutButton);
+    credRow->addStretch(1);
+    connectionLayout->addLayout(credRow);
+    connect(aboutButton, &QPushButton::clicked, this, &MainWindow::showAboutQt);
 
     // Peer list occupies the flexible middle area. ID is a fixed-width column
     // so the address column always keeps the remaining space (relayFile policy).
@@ -142,19 +147,14 @@ void MainWindow::buildUi()
     m_disconnectButton = new QPushButton(QStringLiteral("断开"), connectionPanel);
     m_refreshButton = new QPushButton(QStringLiteral("刷新"), connectionPanel);
     m_refreshButton->setToolTip(QStringLiteral("重新获取服务器的在线客户端列表（连接后可用）"));
-    m_testButton = new QPushButton(QStringLiteral("链路测试"), connectionPanel);
     auto* settingsButton = new QPushButton(QStringLiteral("设置"), connectionPanel);
-    auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
     buttons->addWidget(m_connectButton);
     buttons->addWidget(m_disconnectButton);
     buttons->addWidget(m_refreshButton);
-    buttons->addWidget(m_testButton);
     buttons->addStretch(1);
     buttons->addWidget(settingsButton);
-    buttons->addWidget(aboutButton);
     connectionLayout->addLayout(buttons);
     connect(settingsButton, &QPushButton::clicked, this, &MainWindow::showSettings);
-    connect(aboutButton, &QPushButton::clicked, this, &MainWindow::showAboutQt);
 
     m_targetLabel = new QLabel(QStringLiteral("当前通信对象：未选择"), connectionPanel);
     connectionLayout->addWidget(m_targetLabel);

@@ -39,7 +39,8 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     layout->addWidget(new QLabel(QStringLiteral("通信对象：%1").arg(peer), this));
 
     m_fileLabel = new QLabel(QStringLiteral("准备中…"), this);
-    m_detailLabel = new QLabel(QStringLiteral("等待对方确认"), this);
+    m_detailLabel = new QLabel(m_incoming ? QStringLiteral("自动接收中")
+                                          : QStringLiteral("等待对方接受"), this);
     m_bar = new QProgressBar(this);
     m_bar->setRange(0, 100);
     m_bar->setValue(0);
@@ -56,14 +57,7 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     controls->addWidget(new QLabel(QStringLiteral("同名策略"), this));
     controls->addWidget(m_policy);
 
-    if (m_incoming) {
-        m_accept = new QPushButton(QStringLiteral("接受"), this);
-        m_reject = new QPushButton(QStringLiteral("拒绝"), this);
-        connect(m_accept, &QPushButton::clicked, this, &TransferDialog::onAccept);
-        connect(m_reject, &QPushButton::clicked, this, &TransferDialog::onReject);
-        controls->addWidget(m_accept);
-        controls->addWidget(m_reject);
-    }
+    // Incoming transfers are auto-accepted (unattended peer); no accept/reject.
 
     m_cancel = new QPushButton(QStringLiteral("取消"), this);
     m_close = new QPushButton(QStringLiteral("关闭"), this);
@@ -88,7 +82,8 @@ void TransferDialog::setSummary(const core::TransferOffer& offer)
     }
     m_fileLabel->setText(QStringLiteral("%1 个文件，共 %2；目标：%3")
                              .arg(files).arg(formatSize(total), offer.targetDir));
-    m_detailLabel->setText(m_incoming ? QStringLiteral("等待接受") : QStringLiteral("等待对方接受"));
+    if (!m_incoming)
+        m_detailLabel->setText(QStringLiteral("等待对方接受"));
 }
 
 void TransferDialog::setAccepted(bool accepted, const QString& reason)

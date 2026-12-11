@@ -107,14 +107,12 @@ int main(int argc, char* argv[])
                                       .arg(ms).arg(result));
                      });
     QObject::connect(&fileService, &FileService::transferCreated,
-                     [&fileService](const QUuid& id, const TransferOffer& offer, bool outgoing) {
+                     [](const QUuid& id, const TransferOffer& offer, bool outgoing) {
                          printLog(QStringLiteral("传输任务 %1：%2，%3 个条目，目标 %4")
                                       .arg(id.toString(), outgoing ? QStringLiteral("发起")
                                                                    : QStringLiteral("接收"),
                                            QString::number(offer.entries.size()),
                                            offer.targetDir));
-                         if (!outgoing)
-                             fileService.respondToOffer(id, true, ConflictPolicy::Overwrite);
                      });
     QObject::connect(&fileService, &FileService::transferFinished,
                      [](const QUuid& id, bool ok, const QString& error) {

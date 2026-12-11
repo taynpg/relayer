@@ -183,15 +183,7 @@ void TestIntegration::fileServiceListsPushAndPull()
     FileService fsB(&b);
     QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
     QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
-    auto autoAccept = [](FileService* service) {
-        QObject::connect(service, &FileService::transferCreated,
-                         [service](const QUuid& id, const TransferOffer&, bool outgoing) {
-                             if (!outgoing)
-                                 service->respondToOffer(id, true, ConflictPolicy::Overwrite);
-                         });
-    };
-    autoAccept(&fsA);
-    autoAccept(&fsB);
+    // No manual respondToOffer: transfers must be auto-accepted by FileService.
 
     QTemporaryDir sourceA;
     QTemporaryDir targetB;
