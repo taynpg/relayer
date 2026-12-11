@@ -50,6 +50,12 @@ endif()
 set(RELAYER_ICON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/app/Resource)
 include(cmake/ExeInfo.cmake)
 
+# SingleApplication defaults target Qt5/QCoreApplication; this project is
+# Qt6 Widgets, so both must be set before add_subdirectory (same as relayFile).
+set(QT_DEFAULT_MAJOR_VERSION 6)
+set(QAPPLICATION_CLASS QApplication)
+add_subdirectory(Third/SingleApplication)
+
 # ---------------------------------------------------------------------------
 # relayer_core: wire protocol, framing, authentication and shared value types
 # ---------------------------------------------------------------------------
@@ -105,7 +111,7 @@ add_executable(relayer WIN32
 target_include_directories(relayer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gui")
-target_link_libraries(relayer PRIVATE relayer_core Qt6::Widgets)
+target_link_libraries(relayer PRIVATE relayer_core Qt6::Widgets SingleApplication::SingleApplication)
 target_compile_definitions(relayer PRIVATE RELAYER_VERSION="${PROJECT_VERSION}")
 relayer_embed_exe_info(relayer ${RELAYER_ICON_DIR}/Gui.ico "relayer GUI client")
 
