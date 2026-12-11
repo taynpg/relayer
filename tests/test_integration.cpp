@@ -29,6 +29,7 @@ private slots:
     void localSha256Task();
     void serverWithoutTokenAcceptsClients();
     void clientCanRelayToItself();
+    void selfTransferCopiesFileLocally();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -383,6 +384,65 @@ void TestIntegration::clientCanRelayToItself()
                      });
     service.listRemote(QStringLiteral("self"), dir.path(), {});
     QVERIFY(waitUntil([&]() { return listed; }));
+
+    // A transfer to ourselves must complete via a local copy, not stall at 0%.
+    QTemporaryDir target;
+    QVERIFY(target.isValid());
+    const QByteArray payload(200 * 1024, char('S'));
+    QFile src(dir.path() + QStringLiteral("/self.txt"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pullFiles(
+        QStringLiteral("self"),
+        { { dir.path() + QStringLiteral("/self.txt"), QStringLiteral("copy.txt"), false,
+            static_cast<quint64>(payload.size()) } },
+        target.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+    QFile copied(target.path() + QStringLiteral("/copy.txt"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), payload);
+}
+
+void TestIntegration::selfTransferCopiesFileLocally()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("me"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(512 * 1024, char('Z'));
+    QFile file(source.path() + QStringLiteral("/big.bin"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("me"), { source.path() + QStringLiteral("/big.bin") },
+        target.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+    QFile copied(target.path() + QStringLiteral("/big.bin"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), payload);
 }
 
 QTEST_MAIN(TestIntegration)

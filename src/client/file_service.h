@@ -91,8 +91,10 @@ private:
         bool awaitingOfferResponse = false;
         bool awaitingAccept = false;
         bool cancelled = false;
+        bool localCopy = false; // self-transfer: copy on this host, no network loopback
         ConflictPolicy conflict = ConflictPolicy::Ask;
         QFile* file = nullptr;
+        QFile* sourceFile = nullptr; // source side of a local copy
         QString currentRelativePath;
         QSet<QString> skippedFiles;
         QElapsedTimer timer;
@@ -113,11 +115,14 @@ private:
 
     void startSending(const QUuid& id);
     void sendNextChunk(const QUuid& id);
+    void startLocalCopy(const QUuid& id);
+    void copyNextLocalChunk(const QUuid& id);
     void prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
     void createDirectories(const TransferState& state);
     void emitProgress(const TransferState& state);
     void finishTransfer(const QUuid& id, bool ok, const QString& error);
     void closeFile(TransferState& state);
+    bool isSelfTransfer(const QString& peerId) const;
 
     RelayClient* m_client;
     QHash<QUuid, TransferState> m_transfers;
