@@ -33,6 +33,7 @@ private slots:
     void clientCanRelayToItself();
     void selfTransferCopiesFileLocally();
     void selfTransferPromptsOnSameName();
+    void passiveResponderReportsIncomingTransfer();
     void transferReportsPerFileStates();
 
 private:
@@ -530,6 +531,57 @@ void TestIntegration::selfTransferPromptsOnSameName()
     QVERIFY(waitFor(finished));
     QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
     QFile copied(target.path() + QStringLiteral("/same.bin"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), payload);
+}
+
+void TestIntegration::passiveResponderReportsIncomingTransfer()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "puller", QString());
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "server-peer", QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir sourceB;
+    QTemporaryDir targetA;
+    QVERIFY(sourceB.isValid() && targetA.isValid());
+    const QByteArray payload(64 * 1024, char('R'));
+    QFile src(sourceB.path() + QStringLiteral("/from-b.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+
+    // A downloads from B: A initiates (outgoing), B only answers (incoming).
+    QSignalSpy createdA(&fsA, &FileService::transferCreated);
+    QSignalSpy createdB(&fsB, &FileService::transferCreated);
+    QSignalSpy finishedA(&fsA, &FileService::transferFinished);
+    const QUuid id = fsA.pullFiles(
+        QStringLiteral("server-peer"),
+        { { sourceB.path() + QStringLiteral("/from-b.bin"), QStringLiteral("from-b.bin"), false,
+            static_cast<quint64>(payload.size()) } },
+        targetA.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finishedA));
+    QVERIFY(waitFor(createdA));
+    QVERIFY(waitFor(createdB));
+    QCOMPARE(createdA.at(0).at(2).toBool(), true);  // initiator: show progress dialog
+    QCOMPARE(createdB.at(0).at(2).toBool(), false); // passive side: no dialog
+
+    QFile copied(targetA.path() + QStringLiteral("/from-b.bin"));
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), payload);
 }

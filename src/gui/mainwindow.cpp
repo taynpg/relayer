@@ -604,6 +604,13 @@ void MainWindow::onStatusMessage(const QString& message)
 
 void MainWindow::onTransferCreated(const QUuid& id, const TransferOffer& offer, bool outgoing)
 {
+    // Only the peer that initiated the transfer shows a progress dialog.
+    // A passive responder serves files unattended: it has no dialog to show
+    // and must not pop one up (same-name prompts are a separate, local policy
+    // on the receiving side and are still raised via conflictPrompt).
+    if (!outgoing)
+        return;
+
     auto* dialog = new TransferDialog(id, m_targetId.isEmpty() ? offer.targetDir : m_targetId,
                                       !outgoing, this);
     dialog->setSummary(offer);
