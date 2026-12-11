@@ -8,6 +8,7 @@ class QComboBox;
 class QLabel;
 class QProgressBar;
 class QPushButton;
+class QTableWidget;
 
 namespace relayer::gui {
 
@@ -26,6 +27,8 @@ public:
     void setSummary(const core::TransferOffer& offer);
     void setAccepted(bool accepted, const QString& reason);
     void updateProgress(const QString& file, quint64 done, quint64 total, double speed);
+    void updateFileState(const QString& relativePath, int status,
+                         quint64 fileDone, quint64 fileTotal);
     void finish(bool ok, const QString& error);
 
 signals:
@@ -40,11 +43,15 @@ private slots:
 private:
     core::ConflictPolicy selectedPolicy() const;
 
+    void setFileRow(const QString& relativePath, int status,
+                    quint64 fileDone, quint64 fileTotal);
+
     QUuid m_id;
     bool m_incoming;
     QLabel* m_fileLabel = nullptr;
     QLabel* m_detailLabel = nullptr;
     QProgressBar* m_bar = nullptr;
+    QTableWidget* m_files = nullptr;
     QComboBox* m_policy = nullptr;
     QPushButton* m_accept = nullptr;
     QPushButton* m_reject = nullptr;

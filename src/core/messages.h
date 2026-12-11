@@ -117,6 +117,15 @@ enum class TransferRole : quint8 {
     Pull = 2,  // recipient sends the bytes back to the initiator
 };
 
+// Per-file progress within one transfer task, shown as rows in the dialog.
+enum class TransferFileStatus : quint8 {
+    Pending = 0,
+    Transferring = 1,
+    Done = 2,
+    Skipped = 3,
+    Failed = 4,
+};
+
 enum class ConflictPolicy : quint8 {
     Ask = 0,
     Overwrite = 1,

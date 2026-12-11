@@ -18,6 +18,7 @@ using core::Envelope;
 using core::FileEntry;
 using core::PeerMessageType;
 using core::TransferEntry;
+using core::TransferFileStatus;
 using core::TransferOffer;
 using core::TransferRole;
 
@@ -73,6 +74,10 @@ signals:
     void transferAccepted(const QUuid& id, bool accepted, const QString& reason);
     void transferProgress(const QUuid& id, const QString& relativePath,
                           quint64 done, quint64 total, double bytesPerSecond);
+    // Status of an individual file within the task (pending/transferring/done/
+    // skipped/failed), with that file's own byte counter.
+    void transferFileState(const QUuid& id, const QString& relativePath,
+                           int status, quint64 fileDone, quint64 fileTotal);
     void transferFinished(const QUuid& id, bool ok, const QString& error);
     void log(const QString& message);
 
@@ -120,6 +125,9 @@ private:
     void prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
     void createDirectories(const TransferState& state);
     void emitProgress(const TransferState& state);
+    void emitFileState(const QUuid& id, const QString& relativePath,
+                       TransferFileStatus status, quint64 fileDone, quint64 fileTotal);
+    void announceFiles(const TransferState& state);
     void finishTransfer(const QUuid& id, bool ok, const QString& error);
     void closeFile(TransferState& state);
     bool isSelfTransfer(const QString& peerId) const;

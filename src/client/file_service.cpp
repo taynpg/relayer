@@ -344,6 +344,7 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
     m_transfers.insert(offer.id, state);
 
     emit transferCreated(offer.id, offer, true);
+    announceFiles(state);
     if (state.localCopy) {
         // A single service cannot be both sender and receiver over the relay
         // loopback. When the peer is this client, copy on disk instead.
@@ -386,6 +387,7 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
     m_transfers.insert(offer.id, state);
 
     emit transferCreated(offer.id, offer, true);
+    announceFiles(state);
     if (state.localCopy) {
         // Downloading from ourselves: entries carry real local source paths,
         // so copy them straight into targetDir without a network round trip.
@@ -463,6 +465,7 @@ void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
                  .arg(offer.entries.size())
                  .arg(state.totalBytes));
     emit transferCreated(offer.id, offer, false);
+    announceFiles(state);
     // Unattended peers accept every inbound transfer without user confirmation.
     respondToOffer(offer.id, true, offer.conflict);
 }
@@ -542,6 +545,7 @@ void FileService::sendNextChunk(const QUuid& id)
             auto* file = new QFile(entry.sourcePath);
             if (!file->open(QIODevice::ReadOnly)) {
                 emit log(QStringLiteral("无法读取文件：%1").arg(entry.sourcePath));
+                emitFileState(id, entry.relativePath, TransferFileStatus::Failed, 0, entry.size);
                 delete file;
                 ++state.currentIndex;
                 continue;
@@ -549,6 +553,7 @@ void FileService::sendNextChunk(const QUuid& id)
             state.file = file;
             state.fileOffset = 0;
             state.currentRelativePath = entry.relativePath;
+            emitFileState(id, entry.relativePath, TransferFileStatus::Transferring, 0, entry.size);
             break;
         }
 
@@ -569,6 +574,8 @@ void FileService::sendNextChunk(const QUuid& id)
     const TransferEntry& entry = state.entries.at(state.currentIndex);
     const QByteArray chunk = state.file->read(core::kChunkSize);
     if (chunk.isEmpty()) {
+        emitFileState(id, state.currentRelativePath, TransferFileStatus::Done,
+                      entry.size, entry.size);
         closeFile(state);
         ++state.currentIndex;
         state.currentRelativePath.clear();
@@ -591,6 +598,8 @@ void FileService::sendNextChunk(const QUuid& id)
     state.fileOffset += static_cast<quint64>(chunk.size());
     state.transferredBytes += static_cast<quint64>(chunk.size());
     emitProgress(state);
+    emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
+                  state.fileOffset, entry.size);
     QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
 }
 
@@ -629,6 +638,7 @@ void FileService::copyNextLocalChunk(const QUuid& id)
             auto* source = new QFile(entry.sourcePath);
             if (!source->open(QIODevice::ReadOnly)) {
                 emit log(QStringLiteral("无法读取文件：%1").arg(entry.sourcePath));
+                emitFileState(id, entry.relativePath, TransferFileStatus::Failed, 0, entry.size);
                 delete source;
                 ++state.currentIndex;
                 continue;
@@ -638,12 +648,14 @@ void FileService::copyNextLocalChunk(const QUuid& id)
             prepareOutputFile(state, entry.relativePath, 0);
             if (!state.file) {
                 // Skipped (conflict policy) or rejected as an unsafe path.
+                emitFileState(id, entry.relativePath, TransferFileStatus::Skipped, 0, entry.size);
                 delete state.sourceFile;
                 state.sourceFile = nullptr;
                 closeFile(state);
                 ++state.currentIndex;
                 continue;
             }
+            emitFileState(id, entry.relativePath, TransferFileStatus::Transferring, 0, entry.size);
             break;
         }
         if (!state.sourceFile) {
@@ -654,6 +666,9 @@ void FileService::copyNextLocalChunk(const QUuid& id)
 
     const QByteArray chunk = state.sourceFile->read(core::kChunkSize);
     if (chunk.isEmpty()) {
+        const TransferEntry& doneEntry = state.entries.at(state.currentIndex);
+        emitFileState(id, doneEntry.relativePath, TransferFileStatus::Done,
+                      doneEntry.size, doneEntry.size);
         delete state.sourceFile;
         state.sourceFile = nullptr;
         closeFile(state);
@@ -664,12 +679,16 @@ void FileService::copyNextLocalChunk(const QUuid& id)
     }
 
     if (state.file->write(chunk) != chunk.size()) {
+        emitFileState(id, state.currentRelativePath, TransferFileStatus::Failed,
+                      state.fileOffset, state.entries.at(state.currentIndex).size);
         finishTransfer(id, false, QStringLiteral("写入文件失败"));
         return;
     }
     state.fileOffset += static_cast<quint64>(chunk.size());
     state.transferredBytes += static_cast<quint64>(chunk.size());
     emitProgress(state);
+    emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
+                  state.fileOffset, state.entries.at(state.currentIndex).size);
     QMetaObject::invokeMethod(this, [this, id]() { copyNextLocalChunk(id); },
                               Qt::QueuedConnection);
 }
@@ -745,17 +764,30 @@ void FileService::handleData(const QString& peerId, const TransferData& data)
         prepareOutputFile(state, data.relativePath, data.offset);
         if (!state.file) {
             state.skippedFiles.insert(data.relativePath);
+            emitFileState(data.id, data.relativePath, TransferFileStatus::Skipped,
+                          0, data.totalSize);
             return;
         }
+        emitFileState(data.id, data.relativePath, TransferFileStatus::Transferring,
+                      data.offset, data.totalSize);
     }
 
     if (!state.file->seek(static_cast<qint64>(data.offset))
         || state.file->write(data.data) != data.data.size()) {
+        emitFileState(data.id, data.relativePath, TransferFileStatus::Failed,
+                      data.offset, data.totalSize);
         finishTransfer(data.id, false, QStringLiteral("写入文件失败"));
         return;
     }
     state.transferredBytes += static_cast<quint64>(data.data.size());
     emitProgress(state);
+    const quint64 done = data.offset + static_cast<quint64>(data.data.size());
+    if (done >= data.totalSize)
+        emitFileState(data.id, data.relativePath, TransferFileStatus::Done,
+                      data.totalSize, data.totalSize);
+    else
+        emitFileState(data.id, data.relativePath, TransferFileStatus::Transferring,
+                      done, data.totalSize);
 }
 
 void FileService::handleEnd(const QString& peerId, const TransferEnd& end)
@@ -811,6 +843,19 @@ void FileService::emitProgress(const TransferState& state)
     const double elapsed = std::max<qint64>(1, state.timer.elapsed()) / 1000.0;
     emit transferProgress(state.id, state.currentRelativePath, state.transferredBytes,
                           state.totalBytes, state.transferredBytes / elapsed);
+}
+
+void FileService::emitFileState(const QUuid& id, const QString& relativePath,
+                                TransferFileStatus status, quint64 fileDone, quint64 fileTotal)
+{
+    emit transferFileState(id, relativePath, static_cast<int>(status), fileDone, fileTotal);
+}
+
+// Seed the dialog's per-file table with every entry as pending.
+void FileService::announceFiles(const TransferState& state)
+{
+    for (const TransferEntry& entry : state.entries)
+        emitFileState(state.id, entry.relativePath, TransferFileStatus::Pending, 0, entry.size);
 }
 
 void FileService::finishTransfer(const QUuid& id, bool ok, const QString& error)

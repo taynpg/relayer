@@ -66,6 +66,12 @@ MainWindow::MainWindow(QWidget* parent)
             this, &MainWindow::onTransferAccepted);
     connect(&m_service, &FileService::transferProgress,
             this, &MainWindow::onTransferProgress);
+    connect(&m_service, &FileService::transferFileState,
+            this, [this](const QUuid& id, const QString& path, int status,
+                         quint64 done, quint64 total) {
+                if (TransferDialog* dialog = m_dialogs.value(id))
+                    dialog->updateFileState(path, status, done, total);
+            });
     connect(&m_service, &FileService::transferFinished,
             this, &MainWindow::onTransferFinished);
 
@@ -420,6 +426,10 @@ void MainWindow::onEnvelopeReceived(const Envelope& envelope, Channel channel)
         }
         return;
     }
+    // FileData is one frame per ~256 KB chunk; logging every frame floods the
+    // log view and slows large transfers. Per-file progress lives in the dialog.
+    if (envelope.type == PeerMessageType::FileData)
+        return;
     appendLog(QStringLiteral("收到 %1 的 %2（%3 字节，%4）")
                   .arg(envelope.fromId, typeName(envelope.type),
                        QString::number(envelope.body.size()), typeName(channel)));

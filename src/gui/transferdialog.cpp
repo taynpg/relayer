@@ -2,9 +2,11 @@
 
 #include <QComboBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QTableWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -32,7 +34,7 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     , m_incoming(incoming)
 {
     setWindowTitle(QStringLiteral("传输任务 - %1").arg(peer));
-    resize(520, 220);
+    resize(560, 340);
     setModal(false);
 
     auto* layout = new QVBoxLayout(this);
@@ -47,6 +49,18 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     layout->addWidget(m_fileLabel);
     layout->addWidget(m_bar);
     layout->addWidget(m_detailLabel);
+
+    // Per-file detail: name / status / size, one row per transferred file.
+    m_files = new QTableWidget(0, 3, this);
+    m_files->setHorizontalHeaderLabels({ QStringLiteral("文件"), QStringLiteral("状态"),
+                                         QStringLiteral("大小") });
+    m_files->verticalHeader()->setVisible(false);
+    m_files->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_files->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_files->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_files->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_files->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    layout->addWidget(m_files, 1);
 
     auto* controls = new QHBoxLayout();
     m_policy = new QComboBox(this);
@@ -74,11 +88,20 @@ void TransferDialog::setSummary(const core::TransferOffer& offer)
 {
     quint64 total = 0;
     int files = 0;
+    m_files->setRowCount(0);
     for (const core::TransferEntry& entry : offer.entries) {
-        if (!entry.isDir) {
-            total += entry.size;
-            ++files;
-        }
+        if (entry.isDir)
+            continue;
+        total += entry.size;
+        ++files;
+        const int row = m_files->rowCount();
+        m_files->insertRow(row);
+        m_files->setItem(row, 0, new QTableWidgetItem(entry.relativePath));
+        auto* stateItem = new QTableWidgetItem(QStringLiteral("等待"));
+        stateItem->setData(Qt::UserRole,
+                           static_cast<int>(core::TransferFileStatus::Pending));
+        m_files->setItem(row, 1, stateItem);
+        m_files->setItem(row, 2, new QTableWidgetItem(formatSize(entry.size)));
     }
     m_fileLabel->setText(QStringLiteral("%1 个文件，共 %2；目标：%3")
                              .arg(files).arg(formatSize(total), offer.targetDir));
@@ -109,8 +132,77 @@ void TransferDialog::updateProgress(const QString& file, quint64 done, quint64 t
                                .arg(speed / (1024.0 * 1024), 0, 'f', 2));
 }
 
+void TransferDialog::setFileRow(const QString& relativePath, int status,
+                                quint64 fileDone, quint64 fileTotal)
+{
+    for (int row = 0; row < m_files->rowCount(); ++row) {
+        QTableWidgetItem* name = m_files->item(row, 0);
+        if (!name || name->text() != relativePath)
+            continue;
+
+        QTableWidgetItem* stateItem = m_files->item(row, 1);
+        if (!stateItem)
+            return;
+        // Terminal states (done/skipped/failed) are final; ignore repeats.
+        const int previous = stateItem->data(Qt::UserRole).toInt();
+        auto isTerminal = [](int s) {
+            return s == static_cast<int>(core::TransferFileStatus::Done)
+                || s == static_cast<int>(core::TransferFileStatus::Skipped)
+                || s == static_cast<int>(core::TransferFileStatus::Failed);
+        };
+        if (isTerminal(previous))
+            return;
+
+        QString text;
+        switch (static_cast<core::TransferFileStatus>(status)) {
+        case core::TransferFileStatus::Pending:
+            text = QStringLiteral("等待");
+            break;
+        case core::TransferFileStatus::Transferring: {
+            const int percent = fileTotal
+                    ? static_cast<int>(fileDone * 100 / fileTotal) : 0;
+            text = QStringLiteral("传输中 %1%").arg(percent);
+            break;
+        }
+        case core::TransferFileStatus::Done:
+            text = QStringLiteral("完成");
+            break;
+        case core::TransferFileStatus::Skipped:
+            text = QStringLiteral("跳过");
+            break;
+        case core::TransferFileStatus::Failed:
+            text = QStringLiteral("失败");
+            break;
+        }
+        stateItem->setText(text);
+        stateItem->setData(Qt::UserRole, status);
+        return;
+    }
+}
+
+void TransferDialog::updateFileState(const QString& relativePath, int status,
+                                     quint64 fileDone, quint64 fileTotal)
+{
+    setFileRow(relativePath, status, fileDone, fileTotal);
+}
+
 void TransferDialog::finish(bool ok, const QString& error)
 {
+    // On failure, leave completed/skipped rows intact but flag the rest.
+    if (!ok) {
+        for (int row = 0; row < m_files->rowCount(); ++row) {
+            QTableWidgetItem* stateItem = m_files->item(row, 1);
+            if (!stateItem)
+                continue;
+            const int current = stateItem->data(Qt::UserRole).toInt();
+            if (current != static_cast<int>(core::TransferFileStatus::Done)
+                && current != static_cast<int>(core::TransferFileStatus::Skipped)) {
+                stateItem->setText(QStringLiteral("失败"));
+                stateItem->setData(Qt::UserRole,
+                                   static_cast<int>(core::TransferFileStatus::Failed));
+            }
+        }
+    }
     m_detailLabel->setText(ok ? QStringLiteral("传输完成") : QStringLiteral("传输失败：") + error);
     m_cancel->setEnabled(false);
     if (m_accept)

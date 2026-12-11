@@ -10,6 +10,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHostAddress>
+#include <QSet>
 #include <QTemporaryDir>
 
 using namespace relayer::client;
@@ -30,6 +31,7 @@ private slots:
     void serverWithoutTokenAcceptsClients();
     void clientCanRelayToItself();
     void selfTransferCopiesFileLocally();
+    void transferReportsPerFileStates();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -443,6 +445,50 @@ void TestIntegration::selfTransferCopiesFileLocally()
     QFile copied(target.path() + QStringLiteral("/big.bin"));
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), payload);
+}
+
+void TestIntegration::transferReportsPerFileStates()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("states"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(300 * 1024, char('T'));
+    QFile file(source.path() + QStringLiteral("/a.bin"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    // Track which file statuses we observed for "a.bin".
+    QSet<int> seen;
+    QObject::connect(&service, &FileService::transferFileState,
+                     [&](const QUuid&, const QString& path, int status, quint64, quint64) {
+                         if (path == QStringLiteral("a.bin"))
+                             seen.insert(status);
+                     });
+
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("states"), { source.path() + QStringLiteral("/a.bin") },
+        target.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finished));
+
+    QVERIFY(seen.contains(static_cast<int>(TransferFileStatus::Transferring)));
+    QVERIFY(seen.contains(static_cast<int>(TransferFileStatus::Done)));
 }
 
 QTEST_MAIN(TestIntegration)
