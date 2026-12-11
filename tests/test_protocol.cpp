@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 
 #include "auth.h"
+#include "client_id.h"
 #include "framecodec.h"
 #include "messages.h"
 #include "protocol.h"
@@ -22,6 +23,7 @@ private slots:
     void envelopeKeepsBinaryBody();
     void fileMessagesRoundTrip();
     void taskMessagesRoundTrip();
+    void generatedClientIdIsValid();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -325,6 +327,19 @@ void TestProtocol::taskMessagesRoundTrip()
     bad[16] = static_cast<char>(99); // QUuid is 16 bytes on the wire; kind follows
     TaskRequest rejected;
     QVERIFY(!msg::decode(bad, &rejected));
+}
+
+void TestProtocol::generatedClientIdIsValid()
+{
+    QSet<QString> seen;
+    for (int i = 0; i < 200; ++i) {
+        const QString id = generateRandomClientId();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(!id.contains(QLatin1Char(' ')));
+        QVERIFY(id.toUtf8().size() <= static_cast<qsizetype>(kMaxStringBytes));
+        seen.insert(id);
+    }
+    QVERIFY(seen.size() > 1);
 }
 
 QTEST_MAIN(TestProtocol)

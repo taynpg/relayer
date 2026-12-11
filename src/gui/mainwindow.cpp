@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include "MenuIcons.h"
+#include "client_id.h"
 #include "protocol.h"
 
 #include <QApplication>
@@ -13,6 +14,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFont>
+#include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -120,16 +122,13 @@ void MainWindow::buildUi()
     serverRow->addWidget(m_portSpin, 1);
     connectionLayout->addLayout(serverRow);
 
-    // ID + 口令 share one flush-left row. The token field expands to fill the
-    // available width; 关于 Qt is pinned to the far right.
-    m_idEdit = new QLineEdit(connectionPanel);
-    m_idEdit->setFixedWidth(72);
+    // ID lives in the settings dialog now; the connection panel only keeps
+    // the optional token. It expands to fill the row, with 关于 Qt pinned right.
     m_tokenEdit = new QLineEdit(connectionPanel);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
+    m_tokenEdit->setPlaceholderText(QStringLiteral("口令（服务器启用认证时填写）"));
     auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
     auto* credRow = new QHBoxLayout();
-    credRow->addWidget(new QLabel(QStringLiteral("ID"), connectionPanel));
-    credRow->addWidget(m_idEdit);
     credRow->addWidget(new QLabel(QStringLiteral("口令"), connectionPanel));
     credRow->addWidget(m_tokenEdit, 1);
     credRow->addWidget(aboutButton);
@@ -252,7 +251,16 @@ void MainWindow::loadSettings()
     const QStringList history = settings.value(QStringLiteral("connections")).toStringList();
     m_serverCombo->addItems(history);
     m_portSpin->setValue(settings.value(QStringLiteral("port"), kDefaultPort).toInt());
-    m_idEdit->setText(settings.value(QStringLiteral("id")).toString());
+
+    // First run: generate a readable identity and persist it immediately so
+    // the same id is reused on later launches (same pattern as relayFile's
+    // BaseConfig::getCurrentName()).
+    m_clientId = settings.value(QStringLiteral("id")).toString().trimmed();
+    if (m_clientId.isEmpty()) {
+        m_clientId = generateRandomClientId();
+        settings.setValue(QStringLiteral("id"), m_clientId);
+        settings.sync();
+    }
 }
 
 void MainWindow::restoreWindowGeometry()
@@ -290,7 +298,6 @@ void MainWindow::saveConnection()
         history.removeLast();
     settings.setValue(QStringLiteral("connections"), history);
     settings.setValue(QStringLiteral("port"), m_portSpin->value());
-    settings.setValue(QStringLiteral("id"), m_idEdit->text().trimmed());
     if (m_serverCombo->findText(entry) < 0)
         m_serverCombo->insertItem(0, entry);
 }
@@ -302,8 +309,12 @@ void MainWindow::connectToServer()
         appendLog(QStringLiteral("请先填写服务器地址"));
         return;
     }
+    if (m_clientId.isEmpty()) {
+        appendLog(QStringLiteral("请先在设置中填写 ID"));
+        return;
+    }
     m_client.connectToServer(host, static_cast<quint16>(m_portSpin->value()),
-                             m_idEdit->text().trimmed(), m_tokenEdit->text());
+                             m_clientId, m_tokenEdit->text());
     saveConnection();
 }
 
@@ -327,9 +338,28 @@ void MainWindow::showSettings()
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("设置"));
     auto* layout = new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel(QStringLiteral("relayer %1\n协议版本 %2\n配置文件：relayer.ini\n"
-                                              "口令不会写入配置文件。")
-                                     .arg(applicationVersion()).arg(kProtocolVersion), &dialog));
+
+    auto* info = new QLabel(QStringLiteral("relayer %1 · 协议版本 %2")
+                                .arg(applicationVersion()).arg(kProtocolVersion), &dialog);
+    layout->addWidget(info);
+
+    auto* idRow = new QHBoxLayout();
+    auto* idEdit = new QLineEdit(m_clientId, &dialog);
+    idEdit->setPlaceholderText(QStringLiteral("本机 ID（必填）"));
+    idEdit->setToolTip(m_client.isConnected()
+                           ? QStringLiteral("当前连接中使用旧 ID；修改后断开重连生效")
+                           : QStringLiteral("其他客户端在在线列表中看到的名字"));
+    auto* regenerateButton = new QPushButton(QStringLiteral("重新生成"), &dialog);
+    connect(regenerateButton, &QPushButton::clicked, idEdit,
+            [idEdit]() { idEdit->setText(generateRandomClientId()); });
+    idRow->addWidget(idEdit, 1);
+    idRow->addWidget(regenerateButton);
+
+    auto* form = new QFormLayout();
+    form->addRow(QStringLiteral("本机 ID"), idRow);
+    form->addRow(QStringLiteral("说明"), new QLabel(
+        QStringLiteral("首次启动自动生成，重启后保持不变；口令不会写入配置文件。"), &dialog));
+    layout->addLayout(form);
 
     // Link test lives here rather than cluttering the connection panel.
     auto* testButton = new QPushButton(QStringLiteral("链路测试"), &dialog);
@@ -338,7 +368,23 @@ void MainWindow::showSettings()
     connect(testButton, &QPushButton::clicked, this, &MainWindow::runLinkTest);
     layout->addWidget(testButton);
 
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel,
+                                         &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&]() {
+        const QString id = idEdit->text().trimmed();
+        if (id.isEmpty()) {
+            QMessageBox::warning(&dialog, QStringLiteral("设置"),
+                                 QStringLiteral("ID 不能为空"));
+            return;
+        }
+        m_clientId = id;
+        const QString iniPath = QCoreApplication::applicationDirPath()
+                              + QStringLiteral("/relayer.ini");
+        QSettings settings(iniPath, QSettings::IniFormat);
+        settings.setValue(QStringLiteral("id"), m_clientId);
+        settings.sync();
+        dialog.accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     layout->addWidget(buttons);
     dialog.exec();

@@ -79,6 +79,7 @@ protected:
     client::RelayClient m_client;
     client::FileService m_service;
     client::TaskService m_taskService;
+    QString m_clientId;
     QString m_targetId;
     FileBrowserWidget* m_localBrowser = nullptr;
     FileBrowserWidget* m_remoteBrowser = nullptr;
@@ -88,7 +89,6 @@ protected:
 
     QComboBox* m_serverCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;
-    QLineEdit* m_idEdit = nullptr;
     QLineEdit* m_tokenEdit = nullptr;
     QTableWidget* m_peerTable = nullptr;
     QLabel* m_targetLabel = nullptr;
