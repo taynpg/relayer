@@ -1,4 +1,6 @@
-/build/
+/build*/
+/out/
+.workbuddy/
 *.obj
 *.o
 *.exe
@@ -6,6 +8,7 @@
 *.pdb
 *.ilk
 *.user
+*.ini
 .idea/
 .vscode/
 Qt6Core.dll

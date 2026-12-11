@@ -1,0 +1,79 @@
+# relayer
+
+基于 Qt（仅使用 Qt-base 模块）与 C++17 的文件中转工具。多个客户端连接到同一台中转服务器，任意两个客户端之间可以互传文件/文件夹，也可以无人值守地长期在线接收文件。
+
+## 产物
+
+| 可执行文件 | 说明 |
+| --- | --- |
+| `relayerd` | 中转服务器，按目标 ID 转发控制/数据通道的消息 |
+| `relayer` | 图形客户端：在线列表、本地/远端文件浏览、拖放传输、路径对照、后台任务 |
+| `relayer-cli` | 命令行无人值守 Peer：常驻在线、自动接受传输 |
+
+## 特性
+
+- 每个客户端与服务器建立两条 TCP 连接：**控制通道**（协商、列目录、任务、传输控制）与**数据通道**（文件内容），互不阻塞。
+- 24 字节大端帧头 + 增量帧解码；单帧载荷上限 64 MiB，大文件按块流水传输。
+- 可选口令认证：服务器带 `--token` 启用 HMAC-SHA256 挑战应答，不带则免认证。
+- 每个客户端用唯一 **ID** 标识；允许把通信对象选为自己（自发自收，本地直拷）。
+- 在线列表单击只高亮，右键「与它通信」才设为通信对象；自己的 ID 以红色加粗标记。
+- 本地/远端两套 `FileBrowserWidget`：新建、重命名、删除、详情、SHA256 校验、压缩（预留接口）。
+- 支持跨浏览器拖放上传/下载、从桌面拖入文件到远端；右键上传/下载作用于全部选中项。
+- 路径对照表：多配置增删改持久化，一键上传/下载。
+- 后台任务面板统一跟踪本地与远端耗时任务；传输弹窗逐文件显示状态、大小、平均速度与瞬时速度。
+- 传输无需对方确认（无人值守）：收到请求自动接受。
+
+## 构建
+
+依赖：CMake ≥ 3.25、C++17 编译器、Qt 6（Core / Network / Widgets / Test）。
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH=<Qt6 安装前缀>
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Windows + MSYS2 clang64 示例：
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_CXX_COMPILER=C:/msys64/clang64/bin/clang++.exe \
+  -DCMAKE_PREFIX_PATH=C:/msys64/clang64
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+## 使用
+
+启动服务器（默认监听 `0.0.0.0:9123`，免认证）：
+
+```bash
+./relayerd
+./relayerd --host 127.0.0.1 --port 9123 --token mysecret   # 启用口令认证
+```
+
+启动图形客户端：填写服务器、端口、ID（必填）与口令（服务器启用认证时才需要），点「连接」，在在线列表右键某个客户端选「与它通信」，随后在下方本地/远端浏览区进行拖放或右键操作。
+
+启动无人值守 Peer：
+
+```bash
+./relayer-cli --host 127.0.0.1 --port 9123 --id backup-node --token mysecret
+```
+
+`--id` 省略时会自动生成临时 ID。
+
+## 目录结构
+
+```
+src/core/     协议、帧编解码、认证、共享消息类型
+src/server/   中转服务器
+src/client/   连接管理、文件服务、任务服务（GUI 与 CLI 共用）
+src/gui/      主窗口、文件浏览、传输弹窗、路径对照、任务面板
+src/cli/      命令行 Peer
+tests/        协议与集成测试
+```
+
+## 说明
+
+- 压缩目录（`TaskKind::CompressDir`）目前为预留接口，尚未实现实际压缩。
+- 口令不会写入配置文件；GUI 的窗口位置与路径对照配置保存在本地 `relayer.ini`。

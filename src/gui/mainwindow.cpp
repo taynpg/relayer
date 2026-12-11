@@ -3,12 +3,15 @@
 #include "protocol.h"
 
 #include <QApplication>
+#include <QBrush>
 #include <QComboBox>
+#include <QColor>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFont>
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -108,7 +111,7 @@ void MainWindow::buildUi()
     serverRow->addWidget(new QLabel(QStringLiteral("服务器"), connectionPanel));
     m_serverCombo = new QComboBox(connectionPanel);
     m_serverCombo->setEditable(true);
-    m_serverCombo->setMinimumWidth(120);
+    m_serverCombo->setMinimumWidth(88);
     m_portSpin = new QSpinBox(connectionPanel);
     m_portSpin->setRange(1, 65535);
     m_portSpin->setValue(kDefaultPort);
@@ -119,7 +122,7 @@ void MainWindow::buildUi()
     // ID + 口令 share one flush-left row. The token field expands to fill the
     // available width; 关于 Qt is pinned to the far right.
     m_idEdit = new QLineEdit(connectionPanel);
-    m_idEdit->setFixedWidth(110);
+    m_idEdit->setFixedWidth(72);
     m_tokenEdit = new QLineEdit(connectionPanel);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
     auto* aboutButton = new QPushButton(QStringLiteral("关于 Qt"), connectionPanel);
@@ -142,7 +145,7 @@ void MainWindow::buildUi()
     m_peerTable->verticalHeader()->setVisible(false);
     m_peerTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
     m_peerTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    m_peerTable->setColumnWidth(0, 150);
+    m_peerTable->setColumnWidth(0, 104);
     m_peerTable->setContextMenuPolicy(Qt::CustomContextMenu);
     connectionLayout->addWidget(m_peerTable, 1);
 
@@ -384,9 +387,19 @@ void MainWindow::onDisconnected(const QString& reason)
 void MainWindow::onPeerListChanged(const QList<PeerInfo>& peers)
 {
     m_peerTable->setRowCount(peers.size());
+    const QString selfId = m_client.clientId();
     for (int row = 0; row < peers.size(); ++row) {
         const PeerInfo& peer = peers.at(row);
-        m_peerTable->setItem(row, 0, new QTableWidgetItem(peer.id));
+        auto* idItem = new QTableWidgetItem(peer.id);
+        if (!selfId.isEmpty() && peer.id == selfId) {
+            // Highlight this client's own entry so self-communication is obvious.
+            idItem->setForeground(QBrush(QColor(QStringLiteral("#d32f2f"))));
+            QFont font = idItem->font();
+            font.setBold(true);
+            idItem->setFont(font);
+            idItem->setToolTip(QStringLiteral("本机（自己）"));
+        }
+        m_peerTable->setItem(row, 0, idItem);
         m_peerTable->setItem(row, 1, new QTableWidgetItem(peer.address));
     }
     if (!m_targetId.isEmpty()) {
