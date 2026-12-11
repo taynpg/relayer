@@ -1,0 +1,163 @@
+name: CI
+
+# 触发策略：只在打 tag 时跑完整流水线。
+# 日常提交频繁，跑完整 CI（Qt 依赖安装 + 构建 + 打包）消耗大量额度与时间；
+# tag 是对外的承诺，在承诺之前确认"能编过、能出包"才有意义。
+# 需要临时验证某个分支时用 workflow_dispatch 手动触发——那种运行只上传
+# artifact，不创建 Release（没有 tag 可挂）。
+#
+# 这条线不跑测试：测试在本地 ctest 跑（RELAYER_BUILD_TESTS=ON），它们依赖
+# 真实时序与网络会话，在 runner 上偶发失败远多于真发现 bug。要恢复就在
+# "构建"步骤里打开 RELAYER_BUILD_TESTS 并补回 ctest。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  # 唯一一条线：Windows / MSYS2 clang64。本项目的 C++ 环境固定在
+  # C:\msys64\clang64（clang + libc++），不从 MSVC/Linux 出包。
+  # 打包用和本机同一个脚本（Script/PackBuild.py）；CI 上没有 msys2Pack
+  #（本机工具），脚本自动退回 Script/msys2_deps.py，两者语义相同。
+  windows-clang64:
+    name: Windows / MSYS2 clang64
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      PYTHONIOENCODING: utf-8
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 MSYS2 clang64 依赖
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-qt6-base
+            mingw-w64-clang-x86_64-ntldd
+
+      # 只构建，不跑测试（原因见文件头）。RELAYER_BUILD_TESTS=OFF
+      # 顺带省掉测试 executable 的编译时间。
+      - name: 构建（Release，-WERROR）
+        run: |
+          set -o pipefail
+          MSYS2_ROOT="$(cygpath -m /clang64)"
+          echo "工具链根目录: $MSYS2_ROOT"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$MSYS2_ROOT" \
+            -DRELAYER_BUILD_TESTS=OFF \
+            -DRELAYER_WERROR=ON 2>&1 | tee build.log
+          cmake --build build --parallel 2>&1 | tee -a build.log
+
+      - name: 构建失败诊断
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "===== build.log 末尾 40 行 ====="
+            tail -40 build.log
+            tail -8 build.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          else
+            echo "没有 build.log：失败发生在 cmake 配置之前"
+          fi
+
+      # windows-2022 预装 NSIS；万一镜像变了就装一个。
+      - name: 确认 makensis 可用
+        shell: pwsh
+        run: |
+          $candidates = @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($found) {
+            Write-Host "makensis: $found"
+            & $found /VERSION
+            exit 0
+          }
+          Write-Host "镜像里没有 NSIS，安装一个"
+          choco install nsis -y --no-progress
+          if (-not (Test-Path $candidates[0])) { throw "NSIS 安装失败：$($candidates[0]) 仍不存在" }
+          & $candidates[0] /VERSION
+
+      # 打包脚本自己开一个构建目录（build-pack-release/，脚本里带
+      # -DRELAYER_BUILD_TESTS=OFF），与上面那份互不干扰。
+      # MSYS2_ROOT 用 cygpath 现算：这是脚本判断"工具链在哪"的唯一依据。
+      - name: 打包（安装包 + 绿色版 zip）
+        run: |
+          set -o pipefail
+          export MSYS2_ROOT="$(cygpath -m /clang64)"
+          python -u Script/PackBuild.py --release --pack --yes --no-clean 2>&1 | tee pack.log
+
+      - name: 打包失败诊断
+        if: failure()
+        run: |
+          if [ -f pack.log ]; then
+            echo "===== pack.log 末尾 40 行 ====="
+            tail -40 pack.log
+            tail -8 pack.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          else
+            echo "没有 pack.log：失败发生在前面的步骤，看那一步的诊断"
+          fi
+
+      - name: 上传构建与打包日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            pack.log
+          if-no-files-found: ignore
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: relayer-windows-x64
+          path: |
+            build-pack-release/relayer-setup-*.exe
+            build-pack-release/relayer-portable-*.zip
+          if-no-files-found: error
+
+      # 发布说明按 tag 名取文件：.github/release-notes/<tag>.md。
+      - name: 发布 GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = ".github/release-notes/$tag.md"
+          if (-not (Test-Path $notes)) { throw "缺少发布说明：$notes" }
+
+          $assets = @(Get-ChildItem "build-pack-release/relayer-setup-*.exe", "build-pack-release/relayer-portable-*.zip" |
+                      ForEach-Object { $_.FullName })
+          if ($assets.Count -ne 2) { throw "附件应为 2 个（安装包 + zip），实际 $($assets.Count) 个" }
+          $assets | ForEach-Object { Write-Host "附件: $_" }
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release 已存在，覆盖附件"
+            gh release upload $tag $assets --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag $assets --title "relayer $tag" --notes-file $notes --verify-tag --repo $env:GITHUB_REPOSITORY
+          }
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json url,assets

@@ -43,6 +43,22 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
+## 打包（Windows）
+
+一键构建 + 打包脚本在 `Script/PackBuild.py`（仅支持 MSYS2 clang64 工具链，需 `ntldd` 与 NSIS）：
+
+```bash
+python Script/PackBuild.py --release --pack --yes
+```
+
+产物在 `build-pack-release/`：
+
+- `bin/`：可独立分发的绿色目录（自动 `windeployqt` 并收集 Qt / 运行库 DLL）
+- `relayer-setup-x64-v<版本>-release-<commit>.exe`：NSIS 安装包（用户级安装，不弹 UAC）
+- `relayer-portable-x64-v<版本>-release-<commit>.zip`：绿色版压缩包
+
+`Script/msys2_deps.py` 是 `msys2Pack` 的等价实现，CI 上用它收集运行库。打 tag（`v*`）时 `.github/workflows/ci.yml` 会自动构建、打包并发布 Release，发布说明取自 `.github/release-notes/<tag>.md`。
+
 ## 使用
 
 启动服务器（默认监听 `0.0.0.0:9123`，免认证）：
@@ -68,9 +84,13 @@ ctest --test-dir build --output-on-failure
 src/core/     协议、帧编解码、认证、共享消息类型
 src/server/   中转服务器
 src/client/   连接管理、文件服务、任务服务（GUI 与 CLI 共用）
-src/gui/      主窗口、文件浏览、传输弹窗、路径对照、任务面板
+src/gui/      主窗口、文件浏览、传输弹窗、路径对照、任务面板、自绘菜单图标
 src/cli/      命令行 Peer
 tests/        协议与集成测试
+app/Resource/ 三个可执行文件的图标（qrc 与 NSIS 共用）
+cmake/        exe 图标与版本信息嵌入
+Script/       构建打包脚本、NSIS 配置、运行库收集
+.github/      CI 工作流、issue / PR 模板、发布说明
 ```
 
 ## 说明

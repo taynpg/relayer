@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include "MenuIcons.h"
 #include "protocol.h"
 
 #include <QApplication>
@@ -363,7 +364,8 @@ void MainWindow::showPeerContextMenu(const QPoint& point)
     m_peerTable->selectRow(item->row());
 
     QMenu menu(m_peerTable);
-    QAction* communicate = menu.addAction(QStringLiteral("与它通信"));
+    QAction* communicate = menu.addAction(MenuIcons::communicate(),
+                                          QStringLiteral("与它通信"));
     if (menu.exec(m_peerTable->viewport()->mapToGlobal(point)) == communicate)
         communicateWithCurrentPeer();
 }

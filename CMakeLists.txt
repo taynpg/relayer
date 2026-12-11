@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.25)
 project(relayer
     VERSION 0.1.0
     DESCRIPTION "Relay server and clients for peer-to-peer file transfer"
+    HOMEPAGE_URL "https://github.com/taynpg/relayer"
     LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -10,8 +11,39 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# All executables land in <build>/bin so the packaging script finds them in
+# one predictable place (Script/PackBuild.py -> find_exes).
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+foreach(cfg ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER ${cfg} CFG)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${CFG} ${CMAKE_BINARY_DIR}/bin)
+endforeach()
+
+# A few explicit options; packaging turns tests off and warnings into errors.
+option(RELAYER_BUILD_TESTS "Build unit and integration tests" ON)
+option(RELAYER_WERROR "Treat warnings as errors" OFF)
+
+if(RELAYER_WERROR)
+    if(MSVC)
+        add_compile_options(/W4 /WX)
+    else()
+        add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+    endif()
+endif()
+
 find_package(Qt6 6.2 REQUIRED COMPONENTS Core Network Widgets)
 qt_standard_project_setup()
+
+# Windows exe icons + version info (cmake/ExeInfo.cmake). RC is Windows-only.
+if(WIN32)
+    enable_language(RC)
+endif()
+set(RELAYER_ICON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/app/Resource)
+include(cmake/ExeInfo.cmake)
 
 # ---------------------------------------------------------------------------
 # relayer_core: wire protocol, framing, authentication and shared value types
@@ -35,6 +67,7 @@ add_executable(relayerd
     src/server/relay_server.cpp)
 target_include_directories(relayerd PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/server")
 target_link_libraries(relayerd PRIVATE relayer_core)
+relayer_embed_exe_info(relayerd ${RELAYER_ICON_DIR}/Server.ico "relay server")
 
 # ---------------------------------------------------------------------------
 # relayer-cli: unattended peer client
@@ -46,6 +79,7 @@ add_executable(relayer-cli
     src/client/task_service.cpp)
 target_include_directories(relayer-cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/client")
 target_link_libraries(relayer-cli PRIVATE relayer_core)
+relayer_embed_exe_info(relayer-cli ${RELAYER_ICON_DIR}/Client.ico "relay CLI client")
 
 # ---------------------------------------------------------------------------
 # relayer: GUI client
@@ -60,31 +94,44 @@ add_executable(relayer WIN32
     src/gui/taskwidget.cpp
     src/client/relay_client.cpp
     src/client/file_service.cpp
-    src/client/task_service.cpp)
+    src/client/task_service.cpp
+    app/relayer.qrc)
 target_include_directories(relayer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gui")
 target_link_libraries(relayer PRIVATE relayer_core Qt6::Widgets)
+target_compile_definitions(relayer PRIVATE RELAYER_VERSION="${PROJECT_VERSION}")
+relayer_embed_exe_info(relayer ${RELAYER_ICON_DIR}/Gui.ico "relayer GUI client")
 
 # ---------------------------------------------------------------------------
 # tests
 # ---------------------------------------------------------------------------
-enable_testing()
-find_package(Qt6 REQUIRED COMPONENTS Test)
+if(RELAYER_BUILD_TESTS)
+    enable_testing()
+    find_package(Qt6 REQUIRED COMPONENTS Test)
 
-add_executable(test_protocol tests/test_protocol.cpp)
-target_link_libraries(test_protocol PRIVATE relayer_core Qt6::Test Qt6::Widgets)
-add_test(NAME protocol COMMAND test_protocol)
+    add_executable(test_protocol tests/test_protocol.cpp)
+    target_link_libraries(test_protocol PRIVATE relayer_core Qt6::Test Qt6::Widgets)
+    add_test(NAME protocol COMMAND test_protocol)
 
-add_executable(test_integration tests/test_integration.cpp
-    src/client/relay_client.cpp
-    src/client/file_service.cpp
-    src/client/task_service.cpp
-    src/server/client_session.cpp
-    src/server/session_registry.cpp
-    src/server/relay_server.cpp)
-target_include_directories(test_integration PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/server")
-target_link_libraries(test_integration PRIVATE relayer_core Qt6::Test Qt6::Widgets)
-add_test(NAME integration COMMAND test_integration)
+    add_executable(test_integration tests/test_integration.cpp
+        src/client/relay_client.cpp
+        src/client/file_service.cpp
+        src/client/task_service.cpp
+        src/server/client_session.cpp
+        src/server/session_registry.cpp
+        src/server/relay_server.cpp)
+    target_include_directories(test_integration PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/server")
+    target_link_libraries(test_integration PRIVATE relayer_core Qt6::Test Qt6::Widgets)
+    add_test(NAME integration COMMAND test_integration)
+endif()
+
+message(STATUS "")
+message(STATUS "relayer ${PROJECT_VERSION} (${CMAKE_BUILD_TYPE})")
+message(STATUS "  compiler : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+message(STATUS "  tests    : ${RELAYER_BUILD_TESTS}")
+message(STATUS "  werror   : ${RELAYER_WERROR}")
+message(STATUS "  output   : ${CMAKE_BINARY_DIR}/bin")
+message(STATUS "")

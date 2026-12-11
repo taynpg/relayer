@@ -1,5 +1,6 @@
 #include "filebrowserwidget.h"
 
+#include "MenuIcons.h"
 #include "protocol.h"
 
 #include <QAction>
@@ -293,19 +294,28 @@ void FileBrowserWidget::buildUi()
     connect(resetButton, &QPushButton::clicked, this, &FileBrowserWidget::onResetFilter);
 
     m_contextMenu = new QMenu(this);
-    m_contextMenu->addAction(QStringLiteral("新建文件夹"), this, &FileBrowserWidget::onNewFolder);
-    m_contextMenu->addAction(QStringLiteral("重命名"), this, &FileBrowserWidget::onRename);
-    m_contextMenu->addAction(QStringLiteral("删除"), this, &FileBrowserWidget::onDelete);
+    auto menuAction = [this](const QString& text, const QIcon& icon,
+                             void (FileBrowserWidget::*slot)()) {
+        QAction* action = m_contextMenu->addAction(text, this, slot);
+        action->setIcon(icon);
+        return action;
+    };
+    menuAction(QStringLiteral("新建文件夹"), MenuIcons::newFolder(),
+               &FileBrowserWidget::onNewFolder);
+    menuAction(QStringLiteral("重命名"), MenuIcons::rename(), &FileBrowserWidget::onRename);
+    menuAction(QStringLiteral("删除"), MenuIcons::del(), &FileBrowserWidget::onDelete);
     m_contextMenu->addSeparator();
-    m_contextMenu->addAction(QStringLiteral("详细信息"), this, &FileBrowserWidget::onDetails);
+    menuAction(QStringLiteral("详细信息"), MenuIcons::detail(), &FileBrowserWidget::onDetails);
     m_contextMenu->addSeparator();
-    m_contextMenu->addAction(QStringLiteral("SHA256 校验"), this, &FileBrowserWidget::onSha256);
-    m_contextMenu->addAction(QStringLiteral("压缩目录"), this, &FileBrowserWidget::onCompress);
+    menuAction(QStringLiteral("SHA256 校验"), MenuIcons::sha256(), &FileBrowserWidget::onSha256);
+    menuAction(QStringLiteral("压缩目录"), MenuIcons::compress(), &FileBrowserWidget::onCompress);
     m_contextMenu->addSeparator();
-    m_contextMenu->addAction(m_mode == Mode::Local ? QStringLiteral("上传到远端")
-                                                   : QStringLiteral("下载到本地"),
-                             this, m_mode == Mode::Local ? &FileBrowserWidget::onUpload
-                                                         : &FileBrowserWidget::onDownload);
+    if (m_mode == Mode::Local)
+        menuAction(QStringLiteral("上传到远端"), MenuIcons::upload(),
+                   &FileBrowserWidget::onUpload);
+    else
+        menuAction(QStringLiteral("下载到本地"), MenuIcons::download(),
+                   &FileBrowserWidget::onDownload);
 }
 
 void FileBrowserWidget::loadHistory()
@@ -746,7 +756,6 @@ void FileBrowserWidget::rebuildView()
     m_model->removeRows(0, m_model->rowCount());
 
     auto appendOne = [this](const core::FileEntry* entry) {
-        const int row = m_model->rowCount();
         const QFileInfo info(fullPath(entry->name));
         auto* iconItem = new QStandardItem();
         iconItem->setIcon(entry->isDir ? m_icons.icon(QFileIconProvider::Folder)

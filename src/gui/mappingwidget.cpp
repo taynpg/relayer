@@ -1,11 +1,13 @@
 #include "mappingwidget.h"
 
+#include "MenuIcons.h"
 #include "platform.h"
 
 #include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QIcon>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -788,14 +790,22 @@ void MappingWidget::onTableContextMenu(const QPoint& point)
     const bool hasSelection = !selected.isEmpty();
 
     QMenu menu(m_table);
-    QAction* upload = menu.addAction(QStringLiteral("上传选中"));
-    QAction* download = menu.addAction(QStringLiteral("下载选中"));
+    auto addItem = [&menu](const QIcon& icon, const QString& text) {
+        QAction* action = menu.addAction(text);
+        action->setIcon(icon);
+        return action;
+    };
+    QAction* upload = addItem(MenuIcons::upload(), QStringLiteral("上传选中"));
+    QAction* download = addItem(MenuIcons::download(), QStringLiteral("下载选中"));
     menu.addSeparator();
-    QAction* newRow = menu.addAction(QStringLiteral("新行"));
-    QAction* deleteRows = menu.addAction(QStringLiteral("删除选中行"));
-    QAction* openLocal = menu.addAction(QStringLiteral("打开本地所在目录"));
-    QAction* gotoLocal = menu.addAction(QStringLiteral("在文件浏览中访问本地目录"));
-    QAction* gotoRemote = menu.addAction(QStringLiteral("在文件浏览中访问远端目录"));
+    QAction* newRow = addItem(MenuIcons::newRow(), QStringLiteral("新行"));
+    QAction* deleteRows = addItem(MenuIcons::del(), QStringLiteral("删除选中行"));
+    QAction* openLocal = addItem(MenuIcons::openDir(),
+                                 QStringLiteral("打开本地所在目录"));
+    QAction* gotoLocal = addItem(MenuIcons::accessLocal(),
+                                 QStringLiteral("在文件浏览中访问本地目录"));
+    QAction* gotoRemote = addItem(MenuIcons::accessRemote(),
+                                  QStringLiteral("在文件浏览中访问远端目录"));
 
     // Batch fill is only meaningful when more than one row is selected.
     QHash<QAction*, int> fillActions;
@@ -803,7 +813,8 @@ void MappingWidget::onTableContextMenu(const QPoint& point)
     for (QTableWidgetItem* item : selected)
         selectedRows.insert(item->row());
     if (selectedRows.size() > 1) {
-        QMenu* fillMenu = menu.addMenu(QStringLiteral("批量填充列"));
+        QMenu* fillMenu = menu.addMenu(MenuIcons::fillColumn(),
+                                       QStringLiteral("批量填充列"));
         struct Column { int index; const char* label; };
         const QList<Column> columns {
             { 0, "文件名" }, { 2, "标记" }, { 3, "本地目录" },
