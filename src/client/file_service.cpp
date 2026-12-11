@@ -1,6 +1,7 @@
 #include "file_service.h"
 
 #include "protocol.h"
+#include "quick_check.h"
 
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
@@ -24,6 +25,21 @@ quint64 totalSizeOf(const QList<TransferEntry>& entries)
             total += entry.size;
     }
     return total;
+}
+
+const char* policyName(ConflictPolicy policy)
+{
+    switch (policy) {
+    case ConflictPolicy::Ask:
+        return "询问";
+    case ConflictPolicy::Overwrite:
+        return "覆盖同名";
+    case ConflictPolicy::Skip:
+        return "跳过同名";
+    case ConflictPolicy::Rename:
+        return "自动重命名";
+    }
+    return "未知";
 }
 
 // An empty remote path denotes the peer's home directory. Without this the
@@ -100,11 +116,11 @@ QList<TransferEntry> FileService::expandLocalPaths(const QStringList& paths)
 
         if (!info.isDir()) {
             result.append({ info.absoluteFilePath(), info.fileName(), false,
-                            static_cast<quint64>(info.size()) });
+                            static_cast<quint64>(info.size()), {} });
             continue;
         }
 
-        result.append({ info.absoluteFilePath(), info.fileName(), true, 0 });
+        result.append({ info.absoluteFilePath(), info.fileName(), true, 0, {} });
         QDirIterator iterator(info.absoluteFilePath(),
                               QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable,
                               QDirIterator::Subdirectories);
@@ -114,7 +130,7 @@ QList<TransferEntry> FileService::expandLocalPaths(const QStringList& paths)
             const QString relative = info.fileName() + QStringLiteral("/")
                     + QDir(info.absoluteFilePath()).relativeFilePath(child.absoluteFilePath());
             result.append({ child.absoluteFilePath(), relative, child.isDir(),
-                            child.isDir() ? 0 : static_cast<quint64>(child.size()) });
+                            child.isDir() ? 0 : static_cast<quint64>(child.size()), {} });
         }
     }
 
@@ -328,6 +344,12 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
     offer.targetDir = targetDir;
     offer.conflict = policy;
     offer.entries = entries;
+    // Send the rough-check fingerprint along with each file so the receiver
+    // can tell whether an existing same-name file is probably the same data.
+    for (TransferEntry& entry : offer.entries) {
+        if (!entry.isDir && !entry.sourcePath.isEmpty())
+            entry.fingerprint = quickFingerprint(entry.sourcePath);
+    }
 
     TransferState state;
     state.id = offer.id;
@@ -455,19 +477,23 @@ void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
     state.weAreSender = offer.role == TransferRole::Pull;
     state.outgoing = false;
     state.awaitingOfferResponse = true;
-    state.conflict = offer.conflict;
+    // The same-name policy is a local setting; the sender's value is only a
+    // hint and must not override what this user chose in Settings.
+    state.conflict = m_conflictPolicy;
     state.totalBytes = totalSizeOf(offer.entries);
     state.timer.start();
     m_transfers.insert(offer.id, state);
 
-    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节（无人值守，自动接受）")
+    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节（自动接受，同名策略：%4）")
                  .arg(peerId)
                  .arg(offer.entries.size())
-                 .arg(state.totalBytes));
+                 .arg(state.totalBytes)
+                 .arg(policyName(state.conflict)));
     emit transferCreated(offer.id, offer, false);
     announceFiles(state);
-    // Unattended peers accept every inbound transfer without user confirmation.
-    respondToOffer(offer.id, true, offer.conflict);
+    // Accepting the transfer is unattended; per-file conflicts are still
+    // decided by the local policy (Ask prompts one by one).
+    respondToOffer(offer.id, true, state.conflict);
 }
 
 void FileService::respondToOffer(const QUuid& id, bool accepted, ConflictPolicy policy)
@@ -712,8 +738,31 @@ void FileService::prepareOutputFile(TransferState& state, const QString& relativ
         return;
     }
 
-    if (state.conflict == ConflictPolicy::Skip && QFileInfo::exists(target))
+    const bool exists = QFileInfo::exists(target);
+    if (state.conflict == ConflictPolicy::Skip && exists)
         return;
+
+    if (state.conflict == ConflictPolicy::Ask && exists && !state.localCopy) {
+        // Rough check: compare the sender's size/first-64KiB fingerprint with
+        // the file already on disk. The prompt shows whether they probably
+        // match; the user still decides what to do about it.
+        QString incomingFingerprint;
+        quint64 incomingSize = 0;
+        for (const TransferEntry& entry : state.entries) {
+            if (entry.relativePath == relativePath) {
+                incomingFingerprint = entry.fingerprint;
+                incomingSize = entry.size;
+                break;
+            }
+        }
+        quint64 localSize = 0;
+        const QString localFingerprint = quickFingerprint(target, &localSize);
+        state.currentRelativePath = relativePath;
+        state.awaitingConflict = true;
+        emit conflictPrompt(state.id, relativePath, incomingFingerprint,
+                            incomingSize, localFingerprint, localSize);
+        return; // no output file: handleData buffers the chunk until the answer
+    }
 
     QString finalTarget = target;
     if (state.conflict == ConflictPolicy::Rename && QFileInfo::exists(target)) {
@@ -757,36 +806,85 @@ void FileService::handleData(const QString& peerId, const TransferData& data)
     auto it = m_transfers.find(data.id);
     if (it == m_transfers.end() || it->weAreSender || it->cancelled)
         return;
+    processData(*it, data);
+}
+
+void FileService::resolveConflict(const QUuid& id, ConflictDecision decision)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || !it->awaitingConflict)
+        return;
     TransferState& state = *it;
+    const QString promptedPath = state.currentRelativePath;
+    state.awaitingConflict = false;
+    const QList<TransferData> pending = state.pendingData;
+    state.pendingData.clear();
+
+    if (decision == ConflictDecision::Cancel) {
+        cancelTransfer(id, QStringLiteral("用户取消同名冲突"));
+        return;
+    }
+    if (decision == ConflictDecision::OverwriteAll)
+        state.conflict = ConflictPolicy::Overwrite;
+    else if (decision == ConflictDecision::SkipAll)
+        state.conflict = ConflictPolicy::Skip;
+
+    const bool skip = decision == ConflictDecision::Skip
+            || decision == ConflictDecision::SkipAll;
+    if (skip) {
+        state.skippedFiles.insert(promptedPath);
+        emitFileState(id, promptedPath, TransferFileStatus::Skipped, 0, 0);
+    }
+    // Data buffered while the prompt was open is replayed in order. If a later
+    // file also conflicts, processData() queues the rest again for its answer.
+    for (const TransferData& data : pending) {
+        if (skip && data.relativePath == promptedPath)
+            continue;
+        processData(state, data);
+    }
+}
+
+void FileService::processData(TransferState& state, const TransferData& data)
+{
+    if (state.cancelled || state.awaitingConflict) {
+        state.pendingData.append(data);
+        return;
+    }
 
     if (!state.file || state.currentRelativePath != data.relativePath) {
         closeFile(state);
         prepareOutputFile(state, data.relativePath, data.offset);
-        if (!state.file) {
-            state.skippedFiles.insert(data.relativePath);
-            emitFileState(data.id, data.relativePath, TransferFileStatus::Skipped,
-                          0, data.totalSize);
+        if (state.awaitingConflict) {
+            state.pendingData.append(data);
             return;
         }
-        emitFileState(data.id, data.relativePath, TransferFileStatus::Transferring,
+        if (!state.file) {
+            if (!state.skippedFiles.contains(data.relativePath)) {
+                state.skippedFiles.insert(data.relativePath);
+                emitFileState(state.id, data.relativePath, TransferFileStatus::Skipped,
+                              0, data.totalSize);
+            }
+            return;
+        }
+        emitFileState(state.id, data.relativePath, TransferFileStatus::Transferring,
                       data.offset, data.totalSize);
     }
 
     if (!state.file->seek(static_cast<qint64>(data.offset))
         || state.file->write(data.data) != data.data.size()) {
-        emitFileState(data.id, data.relativePath, TransferFileStatus::Failed,
+        emitFileState(state.id, data.relativePath, TransferFileStatus::Failed,
                       data.offset, data.totalSize);
-        finishTransfer(data.id, false, QStringLiteral("写入文件失败"));
+        finishTransfer(state.id, false, QStringLiteral("写入文件失败"));
         return;
     }
     state.transferredBytes += static_cast<quint64>(data.data.size());
     emitProgress(state);
     const quint64 done = data.offset + static_cast<quint64>(data.data.size());
     if (done >= data.totalSize)
-        emitFileState(data.id, data.relativePath, TransferFileStatus::Done,
+        emitFileState(state.id, data.relativePath, TransferFileStatus::Done,
                       data.totalSize, data.totalSize);
     else
-        emitFileState(data.id, data.relativePath, TransferFileStatus::Transferring,
+        emitFileState(state.id, data.relativePath, TransferFileStatus::Transferring,
                       done, data.totalSize);
 }
 
@@ -821,6 +919,8 @@ void FileService::cancelTransfer(const QUuid& id, const QString& reason)
     m_client->sendTo(it->peerId, PeerMessageType::FileCancel,
                      msg::encode(cancel), Channel::Control);
     it->cancelled = true;
+    it->awaitingConflict = false;
+    it->pendingData.clear();
     finishTransfer(id, false, cancel.reason);
 }
 

@@ -12,6 +12,10 @@
 
 namespace relayer::client {
 
+// User answer to one same-name conflict. All/skip-all apply to the rest of
+// the transfer; Cancel aborts the batch (closing the prompt means cancel).
+enum class ConflictDecision : quint8 { Overwrite, OverwriteAll, Skip, SkipAll, Cancel };
+
 using core::Channel;
 using core::ConflictPolicy;
 using core::Envelope;
@@ -54,6 +58,11 @@ public:
                         ConflictPolicy policy = ConflictPolicy::Overwrite);
     void cancelTransfer(const QUuid& id, const QString& reason = {});
 
+    // Same-name policy comes from the local settings dialog, not from the
+    // sender's offer. The CLI sets Overwrite to stay unattended.
+    void setConflictPolicy(ConflictPolicy policy) { m_conflictPolicy = policy; }
+    ConflictPolicy conflictPolicy() const { return m_conflictPolicy; }
+
     static QList<FileEntry> listLocal(const QString& path, const QString& filter,
                                       QString* error = nullptr);
     static FileEntry localEntry(const QString& path, bool* ok = nullptr);
@@ -61,8 +70,15 @@ public:
 
 public slots:
     void onEnvelopeReceived(const Envelope& envelope, Channel channel);
+    void resolveConflict(const QUuid& id, ConflictDecision decision);
 
 signals:
+    // Raised for each existing destination file when the local policy is Ask.
+    // The GUI shows the rough-check result from both sides and calls
+    // resolveConflict(); incoming data is buffered until that happens.
+    void conflictPrompt(const QUuid& id, const QString& relativePath,
+                        const QString& incomingFingerprint, quint64 incomingSize,
+                        const QString& localFingerprint, quint64 localSize);
     void remoteListed(const QString& peerId, const QString& path, bool ok,
                       const QString& error, const QList<FileEntry>& entries,
                       const QString& resolvedPath);
@@ -101,6 +117,10 @@ private:
         QFile* file = nullptr;
         QFile* sourceFile = nullptr; // source side of a local copy
         QString currentRelativePath;
+        // A conflict prompt pauses this transfer; later data chunks are held
+        // until the user answers so no bytes are lost or written prematurely.
+        bool awaitingConflict = false;
+        QList<core::TransferData> pendingData;
         QSet<QString> skippedFiles;
         QElapsedTimer timer;
     };
@@ -115,6 +135,7 @@ private:
     void acceptTransferLocally(const QUuid& id);
     void scheduleAcceptFallback(const QUuid& id);
     void handleData(const QString& peerId, const core::TransferData& data);
+    void processData(TransferState& state, const core::TransferData& data);
     void handleEnd(const QString& peerId, const core::TransferEnd& end);
     void handleCancel(const QString& peerId, const core::TransferCancel& cancel);
 
@@ -134,6 +155,7 @@ private:
 
     RelayClient* m_client;
     QHash<QUuid, TransferState> m_transfers;
+    ConflictPolicy m_conflictPolicy = ConflictPolicy::Ask;
 };
 
 } // namespace relayer::client

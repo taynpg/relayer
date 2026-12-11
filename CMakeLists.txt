@@ -66,6 +66,7 @@ add_library(relayer_core STATIC
     src/core/messages.cpp
     src/core/client_id.cpp
     src/core/path_util.cpp
+    src/core/quick_check.cpp
     src/core/platform.cpp)
 target_include_directories(relayer_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
 target_link_libraries(relayer_core PUBLIC Qt6::Core Qt6::Network)

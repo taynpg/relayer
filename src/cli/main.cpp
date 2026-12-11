@@ -92,6 +92,8 @@ int main(int argc, char* argv[])
 
     RelayClient client;
     FileService fileService(&client);
+    // No GUI to answer conflict prompts: keep the CLI unattended.
+    fileService.setConflictPolicy(relayer::core::ConflictPolicy::Overwrite);
     TaskService taskService(&client);
     QObject::connect(&client, &RelayClient::log, &printLog);
     QObject::connect(&client, &RelayClient::envelopeReceived,

@@ -14,9 +14,9 @@ class QTableWidget;
 
 namespace relayer::gui {
 
-// One dialog per transfer task. Incoming offers expose accept/reject and a
-// conflict policy; outgoing tasks expose cancel. Progress is kept separate
-// from the control channel so large transfers never block other commands.
+// One dialog per transfer task. Same-name handling lives in Settings and in
+// per-file conflict prompts; outgoing tasks expose cancel. Progress is kept
+// separate from the control channel so large transfers never block commands.
 class TransferDialog : public QDialog
 {
     Q_OBJECT
@@ -34,17 +34,12 @@ public:
     void finish(bool ok, const QString& error);
 
 signals:
-    void offerResponded(const QUuid& id, bool accepted, core::ConflictPolicy policy);
     void cancelled(const QUuid& id);
 
 private slots:
-    void onAccept();
-    void onReject();
     void onCancel();
 
 private:
-    core::ConflictPolicy selectedPolicy() const;
-
     void setFileRow(const QString& relativePath, int status,
                     quint64 fileDone, quint64 fileTotal);
 
@@ -64,9 +59,6 @@ private:
     QLabel* m_detailLabel = nullptr;
     QProgressBar* m_bar = nullptr;
     QTableWidget* m_files = nullptr;
-    QComboBox* m_policy = nullptr;
-    QPushButton* m_accept = nullptr;
-    QPushButton* m_reject = nullptr;
     QPushButton* m_cancel = nullptr;
     QPushButton* m_close = nullptr;
 };

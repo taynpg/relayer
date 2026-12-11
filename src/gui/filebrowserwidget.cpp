@@ -830,7 +830,7 @@ QList<core::TransferEntry> FileBrowserWidget::selectedTransferEntries() const
         const core::FileEntry entry = entryAtRow(index.row());
         if (entry.name.isEmpty())
             continue;
-        result.append({ fullPath(entry.name), entry.name, entry.isDir, entry.size });
+        result.append({ fullPath(entry.name), entry.name, entry.isDir, entry.size, {} });
     }
     return result;
 }

@@ -167,7 +167,7 @@ private:
             const QString relative = m_currentPrefix.isEmpty()
                     ? entry.name
                     : m_currentPrefix + QStringLiteral("/") + entry.name;
-            m_entries.append({ childPath, relative, entry.isDir, entry.size });
+            m_entries.append({ childPath, relative, entry.isDir, entry.size, {} });
             if (entry.isDir)
                 m_queue.append({ childPath, relative });
         }
@@ -774,12 +774,12 @@ void MappingWidget::uploadSelected()
                         + item.relativePath.mid(localName.size());
             }
         }
-        m_service->pushEntries(peer, entries, remoteDir, ConflictPolicy::Overwrite);
+        m_service->pushEntries(peer, entries, remoteDir, m_service->conflictPolicy());
     } else {
         const QFileInfo info(localPath);
         const QList<TransferEntry> entries { { info.absoluteFilePath(), remoteName, false,
-                                               static_cast<quint64>(info.size()) } };
-        m_service->pushEntries(peer, entries, remoteDir, ConflictPolicy::Overwrite);
+                                               static_cast<quint64>(info.size()), {} } };
+        m_service->pushEntries(peer, entries, remoteDir, m_service->conflictPolicy());
     }
     emit statusMessage(QStringLiteral("已发起上传：%1 → %2@%3")
                            .arg(localPath, remotePath, peer));
@@ -817,8 +817,8 @@ void MappingWidget::downloadSelected()
     if (isDir) {
         collectRemoteTree(peer, remotePath, localName, localDir);
     } else {
-        const QList<TransferEntry> entries { { remotePath, localName, false, 0 } };
-        m_service->pullFiles(peer, entries, localDir, ConflictPolicy::Overwrite);
+        const QList<TransferEntry> entries { { remotePath, localName, false, 0, {} } };
+        m_service->pullFiles(peer, entries, localDir, m_service->conflictPolicy());
     }
     emit statusMessage(QStringLiteral("已发起下载：%2@%1 → %3")
                            .arg(peer, remotePath, localPath));
@@ -839,7 +839,7 @@ void MappingWidget::collectRemoteTree(const QString& peerId, const QString& remo
                     emit statusMessage(QStringLiteral("远端目录为空：%1").arg(localName));
                     return;
                 }
-                m_service->pullFiles(peerId, entries, localDir, ConflictPolicy::Overwrite);
+                m_service->pullFiles(peerId, entries, localDir, m_service->conflictPolicy());
             });
     expander->start();
 }

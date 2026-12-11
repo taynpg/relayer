@@ -1,6 +1,5 @@
 #include "transferdialog.h"
 
-#include <QComboBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -81,15 +80,8 @@ TransferDialog::TransferDialog(const QUuid& id, const QString& peer, bool incomi
     layout->addWidget(m_files, 1);
 
     auto* controls = new QHBoxLayout();
-    m_policy = new QComboBox(this);
-    m_policy->addItem(QStringLiteral("覆盖同名"), static_cast<int>(core::ConflictPolicy::Overwrite));
-    m_policy->addItem(QStringLiteral("跳过同名"), static_cast<int>(core::ConflictPolicy::Skip));
-    m_policy->addItem(QStringLiteral("自动重命名"), static_cast<int>(core::ConflictPolicy::Rename));
-    m_policy->addItem(QStringLiteral("询问"), static_cast<int>(core::ConflictPolicy::Ask));
-    controls->addWidget(new QLabel(QStringLiteral("同名策略"), this));
-    controls->addWidget(m_policy);
-
-    // Incoming transfers are auto-accepted (unattended peer); no accept/reject.
+    // Same-name policy is configured once in Settings; it is not a per-task
+    // choice. Incoming transfers are auto-accepted (unattended peer).
 
     m_cancel = new QPushButton(QStringLiteral("取消"), this);
     m_close = new QPushButton(QStringLiteral("关闭"), this);
@@ -134,10 +126,6 @@ void TransferDialog::setAccepted(bool accepted, const QString& reason)
 {
     m_detailLabel->setText(accepted ? QStringLiteral("已接受，开始传输")
                                     : QStringLiteral("已拒绝：") + reason);
-    if (m_accept)
-        m_accept->setEnabled(false);
-    if (m_reject)
-        m_reject->setEnabled(false);
 }
 
 void TransferDialog::updateProgress(const QString& file, quint64 done, quint64 total,
@@ -255,41 +243,14 @@ void TransferDialog::finish(bool ok, const QString& error)
     }
     m_detailLabel->setText(ok ? QStringLiteral("传输完成") : QStringLiteral("传输失败：") + error);
     m_cancel->setEnabled(false);
-    if (m_accept)
-        m_accept->setEnabled(false);
-    if (m_reject)
-        m_reject->setEnabled(false);
     m_close->setEnabled(true);
     setWindowTitle(QStringLiteral("传输%1").arg(ok ? QStringLiteral("完成") : QStringLiteral("失败")));
-}
-
-void TransferDialog::onAccept()
-{
-    emit offerResponded(m_id, true, selectedPolicy());
-    if (m_accept)
-        m_accept->setEnabled(false);
-    if (m_reject)
-        m_reject->setEnabled(false);
-}
-
-void TransferDialog::onReject()
-{
-    emit offerResponded(m_id, false, selectedPolicy());
-    if (m_accept)
-        m_accept->setEnabled(false);
-    if (m_reject)
-        m_reject->setEnabled(false);
 }
 
 void TransferDialog::onCancel()
 {
     emit cancelled(m_id);
     m_cancel->setEnabled(false);
-}
-
-core::ConflictPolicy TransferDialog::selectedPolicy() const
-{
-    return static_cast<core::ConflictPolicy>(m_policy->currentData().toInt());
 }
 
 } // namespace relayer::gui

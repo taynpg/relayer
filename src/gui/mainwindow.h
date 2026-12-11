@@ -65,6 +65,9 @@ private slots:
     void onTransferProgress(const QUuid& id, const QString& file, quint64 done,
                             quint64 total, double speed);
     void onTransferFinished(const QUuid& id, bool ok, const QString& error);
+    void onConflictPrompt(const QUuid& id, const QString& relativePath,
+                          const QString& incomingFingerprint, quint64 incomingSize,
+                          const QString& localFingerprint, quint64 localSize);
 
 private:
     void buildUi();

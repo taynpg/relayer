@@ -6,6 +6,10 @@
 #include "messages.h"
 #include "path_util.h"
 #include "protocol.h"
+#include "quick_check.h"
+
+#include <QFile>
+#include <QTemporaryDir>
 
 using namespace relayer::core;
 
@@ -26,6 +30,7 @@ private slots:
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
     void mappingPathsResolveName();
+    void quickFingerprintBasics();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -373,6 +378,39 @@ void TestProtocol::mappingPathsResolveName()
              QStringLiteral("/srv/my.dir"));
     QCOMPARE(pathDirectory(QStringLiteral("/srv/my.dir"), QStringLiteral("my.dir")),
              QStringLiteral("/srv"));
+}
+
+void TestProtocol::quickFingerprintBasics()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a = dir.filePath("a.bin");
+    const QString b = dir.filePath("b.bin");
+    const QString c = dir.filePath("c.bin");
+    auto writeFile = [](const QString& path, const QByteArray& data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    const QByteArray payload("0123456789ABCDEF");
+    QVERIFY(writeFile(a, payload));
+    QVERIFY(writeFile(b, payload));
+    QVERIFY(writeFile(c, "different content"));
+
+    using namespace relayer::core;
+    const QString fingerprint = quickFingerprint(a);
+    QVERIFY(!fingerprint.isEmpty());
+    QCOMPARE(fingerprint, quickFingerprint(b));
+    QVERIFY(fingerprint != quickFingerprint(c));
+    QVERIFY(quickFingerprint(dir.filePath("missing.bin")).isEmpty());
+    QVERIFY(quickCheckMatches(a, quickFingerprint(b), payload.size()));
+    // Wrong size is treated as "not the same", never assumed equal.
+    QVERIFY(!quickCheckMatches(a, quickFingerprint(b), payload.size() - 1));
+
+    TransferEntry entry { a, QStringLiteral("a.bin"), false,
+                          static_cast<quint64>(payload.size()), fingerprint };
+    TransferEntry decoded;
+    QVERIFY(msg::decode(msg::encode(entry), &decoded));
+    QCOMPARE(decoded.fingerprint, fingerprint);
 }
 
 QTEST_MAIN(TestProtocol)

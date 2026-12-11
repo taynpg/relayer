@@ -138,6 +138,9 @@ struct TransferEntry {
     QString relativePath;
     bool isDir = false;
     quint64 size = 0;
+    // Sender-side quick fingerprint (size + first 64 KiB). Used when a
+    // receiver finds an existing file with the same name and asks the user.
+    QString fingerprint;
 };
 
 struct TransferOffer {

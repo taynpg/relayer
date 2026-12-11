@@ -528,7 +528,8 @@ QByteArray encode(const TransferEntry& value)
 {
     QByteArray bytes;
     Writer stream(&bytes);
-    if (!writeString(stream.out, value.sourcePath) || !writeString(stream.out, value.relativePath))
+    if (!writeString(stream.out, value.sourcePath) || !writeString(stream.out, value.relativePath)
+        || !writeString(stream.out, value.fingerprint))
         return {};
     stream.out << value.isDir << value.size;
     return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
@@ -539,7 +540,8 @@ bool decode(const QByteArray& bytes, TransferEntry* out)
     if (!out)
         return false;
     Reader stream(bytes);
-    if (!readString(stream.in, &out->sourcePath) || !readString(stream.in, &out->relativePath))
+    if (!readString(stream.in, &out->sourcePath) || !readString(stream.in, &out->relativePath)
+        || !readString(stream.in, &out->fingerprint))
         return false;
     stream.in >> out->isDir >> out->size;
     return stream.in.status() == QDataStream::Ok;

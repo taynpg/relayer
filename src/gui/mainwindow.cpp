@@ -81,6 +81,8 @@ MainWindow::MainWindow(QWidget* parent)
             });
     connect(&m_service, &FileService::transferFinished,
             this, &MainWindow::onTransferFinished);
+    connect(&m_service, &FileService::conflictPrompt,
+            this, &MainWindow::onConflictPrompt);
 
     updateControls();
 }
@@ -251,6 +253,12 @@ void MainWindow::loadSettings()
     const QStringList history = settings.value(QStringLiteral("connections")).toStringList();
     m_serverCombo->addItems(history);
     m_portSpin->setValue(settings.value(QStringLiteral("port"), kDefaultPort).toInt());
+    const int policy = settings.value(QStringLiteral("conflictPolicy"),
+                                      static_cast<int>(ConflictPolicy::Ask)).toInt();
+    const auto validPolicy = policy >= static_cast<int>(ConflictPolicy::Ask)
+            && policy <= static_cast<int>(ConflictPolicy::Rename);
+    m_service.setConflictPolicy(validPolicy ? static_cast<ConflictPolicy>(policy)
+                                            : ConflictPolicy::Ask);
 
     // First run: generate a readable identity and persist it immediately so
     // the same id is reused on later launches (same pattern as relayFile's
@@ -355,10 +363,24 @@ void MainWindow::showSettings()
     idRow->addWidget(idEdit, 1);
     idRow->addWidget(regenerateButton);
 
+    auto* policyCombo = new QComboBox(&dialog);
+    policyCombo->addItem(QStringLiteral("询问（逐项确认）"),
+                         static_cast<int>(ConflictPolicy::Ask));
+    policyCombo->addItem(QStringLiteral("覆盖同名"),
+                         static_cast<int>(ConflictPolicy::Overwrite));
+    policyCombo->addItem(QStringLiteral("跳过同名"),
+                         static_cast<int>(ConflictPolicy::Skip));
+    policyCombo->addItem(QStringLiteral("自动重命名"),
+                         static_cast<int>(ConflictPolicy::Rename));
+    policyCombo->setCurrentIndex(policyCombo->findData(
+        static_cast<int>(m_service.conflictPolicy())));
+
     auto* form = new QFormLayout();
     form->addRow(QStringLiteral("本机 ID"), idRow);
+    form->addRow(QStringLiteral("同名策略"), policyCombo);
     form->addRow(QStringLiteral("说明"), new QLabel(
-        QStringLiteral("首次启动自动生成，重启后保持不变；口令不会写入配置文件。"), &dialog));
+        QStringLiteral("首次启动自动生成 ID；询问时逐项弹窗，可用粗校验结果判断是否覆盖。"),
+        &dialog));
     layout->addLayout(form);
 
     // Link test lives here rather than cluttering the connection panel.
@@ -378,10 +400,13 @@ void MainWindow::showSettings()
             return;
         }
         m_clientId = id;
+        const auto policy = static_cast<ConflictPolicy>(policyCombo->currentData().toInt());
+        m_service.setConflictPolicy(policy);
         const QString iniPath = QCoreApplication::applicationDirPath()
                               + QStringLiteral("/relayer.ini");
         QSettings settings(iniPath, QSettings::IniFormat);
         settings.setValue(QStringLiteral("id"), m_clientId);
+        settings.setValue(QStringLiteral("conflictPolicy"), static_cast<int>(policy));
         settings.sync();
         dialog.accept();
     });
@@ -559,7 +584,7 @@ void MainWindow::onUploadRequested(const QStringList& sourcePaths)
         return;
     }
     m_service.pushFiles(m_targetId, sourcePaths, m_remoteBrowser->currentPath(),
-                        ConflictPolicy::Overwrite);
+                        m_service.conflictPolicy());
 }
 
 void MainWindow::onDownloadRequested(const QList<TransferEntry>& entries)
@@ -569,7 +594,7 @@ void MainWindow::onDownloadRequested(const QList<TransferEntry>& entries)
         return;
     }
     m_service.pullFiles(m_targetId, entries, m_localBrowser->currentPath(),
-                        ConflictPolicy::Overwrite);
+                        m_service.conflictPolicy());
 }
 
 void MainWindow::onStatusMessage(const QString& message)
@@ -582,8 +607,6 @@ void MainWindow::onTransferCreated(const QUuid& id, const TransferOffer& offer, 
     auto* dialog = new TransferDialog(id, m_targetId.isEmpty() ? offer.targetDir : m_targetId,
                                       !outgoing, this);
     dialog->setSummary(offer);
-    connect(dialog, &TransferDialog::offerResponded, &m_service,
-            &FileService::respondToOffer);
     connect(dialog, &TransferDialog::cancelled, this,
             [this](const QUuid& id) { m_service.cancelTransfer(id); });
     connect(dialog, &QDialog::finished, this, [this, id]() { m_dialogs.remove(id); });
@@ -608,6 +631,42 @@ void MainWindow::onTransferFinished(const QUuid& id, bool ok, const QString& err
 {
     if (TransferDialog* dialog = m_dialogs.value(id))
         dialog->finish(ok, error);
+}
+
+void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
+                                  const QString& incomingFingerprint, quint64 incomingSize,
+                                  const QString& localFingerprint, quint64 localSize)
+{
+    // Rough check only: size + first 64 KiB. A mismatch may be a false alarm,
+    // but a match is never treated as permission to overwrite silently.
+    const bool same = !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()
+            && incomingFingerprint == localFingerprint && incomingSize == localSize;
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Question);
+    box.setWindowTitle(QStringLiteral("目标已存在"));
+    box.setText(same ? QStringLiteral("粗校验一致，是否覆盖？\n%1").arg(relativePath)
+                     : QStringLiteral("粗校验不一致，是否覆盖？\n%1").arg(relativePath));
+    box.setInformativeText(QStringLiteral("传入 %1 字节 / 本地 %2 字节；覆盖后原文件不可恢复。")
+                               .arg(incomingSize).arg(localSize));
+    auto* overwrite = box.addButton(QStringLiteral("覆盖"), QMessageBox::AcceptRole);
+    auto* overwriteAll = box.addButton(QStringLiteral("全部覆盖"), QMessageBox::YesRole);
+    auto* skip = box.addButton(QStringLiteral("跳过"), QMessageBox::RejectRole);
+    auto* skipAll = box.addButton(QStringLiteral("全部跳过"), QMessageBox::NoRole);
+    box.setDefaultButton(skip); // Enter never overwrites an existing file
+    box.exec();
+
+    client::ConflictDecision decision = client::ConflictDecision::Cancel;
+    if (box.clickedButton() == overwrite)
+        decision = client::ConflictDecision::Overwrite;
+    else if (box.clickedButton() == overwriteAll)
+        decision = client::ConflictDecision::OverwriteAll;
+    else if (box.clickedButton() == skip)
+        decision = client::ConflictDecision::Skip;
+    else if (box.clickedButton() == skipAll)
+        decision = client::ConflictDecision::SkipAll;
+    appendLog(QStringLiteral("同名冲突：%1（粗校验%2）")
+                  .arg(relativePath, same ? QStringLiteral("一致") : QStringLiteral("不一致")));
+    m_service.resolveConflict(id, decision);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
