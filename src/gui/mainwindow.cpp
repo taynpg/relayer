@@ -185,12 +185,15 @@ void MainWindow::buildUi()
     m_remoteBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Remote, &m_service, bottomSplit);
     bottomSplit->addWidget(m_localBrowser);
     bottomSplit->addWidget(m_remoteBrowser);
+    // Drop minimum-size hints so the split is not skewed by each browser's
+    // own content. Large equal sizes are then scaled by Qt to exact halves.
+    m_localBrowser->setMinimumWidth(0);
+    m_remoteBrowser->setMinimumWidth(0);
+    bottomSplit->setCollapsible(0, false);
+    bottomSplit->setCollapsible(1, false);
     bottomSplit->setStretchFactor(0, 1);
     bottomSplit->setStretchFactor(1, 1);
-    // Equal sizes up front: stretch factors alone keep resize deltas equal,
-    // but the initial split follows each widget's sizeHint, which differs
-    // between the two browsers. setSizes with equal values forces a true 1:1.
-    bottomSplit->setSizes({ 1, 1 });
+    bottomSplit->setSizes({ 100000, 100000 });
 
     m_rootSplit->addWidget(topSplit);
     m_rootSplit->addWidget(bottomSplit);
