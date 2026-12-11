@@ -187,6 +187,10 @@ void MainWindow::buildUi()
     bottomSplit->addWidget(m_remoteBrowser);
     bottomSplit->setStretchFactor(0, 1);
     bottomSplit->setStretchFactor(1, 1);
+    // Equal sizes up front: stretch factors alone keep resize deltas equal,
+    // but the initial split follows each widget's sizeHint, which differs
+    // between the two browsers. setSizes with equal values forces a true 1:1.
+    bottomSplit->setSizes({ 1, 1 });
 
     m_rootSplit->addWidget(topSplit);
     m_rootSplit->addWidget(bottomSplit);
