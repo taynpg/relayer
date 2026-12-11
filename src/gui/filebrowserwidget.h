@@ -1,10 +1,12 @@
 #pragma once
 
+#include "checkablecombobox.h"
 #include "file_service.h"
 
 #include <QFileIconProvider>
 #include <QStringList>
 #include <QTableView>
+#include <QTimer>
 #include <QWidget>
 
 class QComboBox;
@@ -77,8 +79,9 @@ signals:
 
 private slots:
     void onVisit();
-    void onFilterToggled();
-    void onApplyFilter();
+    void onFilterToggled(bool checked);
+    void onFilterChanged();
+    void onResetFilter();
     void onDoubleClicked(const QModelIndex& index);
     void onContextMenu(const QPoint& point);
     void onNewFolder();
@@ -90,15 +93,19 @@ private slots:
     void onSha256();
     void onCompress();
     void onRemoteListed(const QString& peerId, const QString& path, bool ok,
-                        const QString& error, const QList<core::FileEntry>& entries);
+                        const QString& error, const QList<core::FileEntry>& entries,
+                        const QString& resolvedPath);
     void onPathOperationDone(const QString& peerId, core::PeerMessageType type,
                              bool ok, const QString& error, const QString& path);
+    void onHeaderClicked(int logicalIndex);
 
 private:
     void buildUi();
     void loadHistory();
     void saveHistory();
-    void showEntries(const QList<core::FileEntry>& entries);
+    void cacheEntries(const QList<core::FileEntry>& entries);
+    void rebuildView();
+    void updateExtensionOptions();
     QString fullPath(const QString& name) const;
     int selectedRow() const;
     core::FileEntry entryAtRow(int row) const;
@@ -107,15 +114,25 @@ private:
     client::FileService* m_service;
     QString m_peerId;
     QString m_currentPath;
-    QString m_filter;
     QStringList m_history;
     QFileIconProvider m_icons;
     QComboBox* m_pathCombo = nullptr;
-    QLineEdit* m_filterEdit = nullptr;
     QPushButton* m_filterButton = nullptr;
+    QWidget* m_filterWidget = nullptr;
+    QLineEdit* m_searchEdit = nullptr;
+    CheckableComboBox* m_extCombo = nullptr;
+    QTimer* m_filterTimer = nullptr;
     QStandardItemModel* m_model = nullptr;
     FileTableView* m_view = nullptr;
     QMenu* m_contextMenu = nullptr;
+
+    // Full listing of the current directory (cached; filtering is local).
+    QList<core::FileEntry> m_allEntries;
+    QString m_filterName;
+    QStringList m_filterExts;
+    int m_sortColumn = 1; // name column (column 0 is the icon)
+    Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
+    bool m_updatingView = false;
 };
 
 } // namespace relayer::gui

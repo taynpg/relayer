@@ -54,6 +54,7 @@ add_executable(relayer WIN32
     src/gui/main.cpp
     src/gui/mainwindow.cpp
     src/gui/filebrowserwidget.cpp
+    src/gui/checkablecombobox.cpp
     src/gui/transferdialog.cpp
     src/gui/mappingwidget.cpp
     src/gui/taskwidget.cpp

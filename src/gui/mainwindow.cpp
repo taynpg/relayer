@@ -4,6 +4,8 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -35,9 +37,9 @@ MainWindow::MainWindow(QWidget* parent)
     , m_taskService(&m_client)
 {
     setWindowTitle(QStringLiteral("relayer %1").arg(applicationVersion()));
-    resize(1150, 760);
     buildUi();
     loadSettings();
+    restoreWindowGeometry();
 
     connect(m_connectButton, &QPushButton::clicked, this, &MainWindow::connectToServer);
     connect(m_disconnectButton, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
@@ -77,9 +79,17 @@ void MainWindow::buildUi()
     auto* central = new QWidget(this);
     setCentralWidget(central);
     auto* rootLayout = new QVBoxLayout(central);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
 
-    auto* topSplit = new QSplitter(Qt::Horizontal, central);
-    rootLayout->addWidget(topSplit, 3);
+    // Nested splitters with hidden handles, sized 2:3 (top:bottom) as in the
+    // reference GUI. The window geometry itself is restored in loadSettings().
+    m_rootSplit = new QSplitter(Qt::Vertical, central);
+    m_rootSplit->setHandleWidth(0);
+    rootLayout->addWidget(m_rootSplit);
+
+    auto* topSplit = new QSplitter(Qt::Horizontal, m_rootSplit);
+    topSplit->setHandleWidth(0);
+    m_topSplit = topSplit;
 
     // --- connection panel -------------------------------------------------
     auto* connectionPanel = new QGroupBox(QStringLiteral("连接"), topSplit);
@@ -98,13 +108,35 @@ void MainWindow::buildUi()
     serverRowLayout->addWidget(m_portSpin, 1);
     form->addRow(QStringLiteral("服务器"), serverRow);
 
+    // ID and token share one row to keep the panel compact; no "(optional)" hint.
     m_idEdit = new QLineEdit(connectionPanel);
     m_tokenEdit = new QLineEdit(connectionPanel);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
-    form->addRow(QStringLiteral("ID"), m_idEdit);
-    form->addRow(QStringLiteral("口令（可选）"), m_tokenEdit);
+    auto* credentials = new QWidget(connectionPanel);
+    auto* credentialsLayout = new QHBoxLayout(credentials);
+    credentialsLayout->setContentsMargins(0, 0, 0, 0);
+    credentialsLayout->addWidget(new QLabel(QStringLiteral("ID"), credentials));
+    credentialsLayout->addWidget(m_idEdit, 1);
+    credentialsLayout->addWidget(new QLabel(QStringLiteral("口令"), credentials));
+    credentialsLayout->addWidget(m_tokenEdit, 1);
+    form->addRow(QString(), credentials);
     connectionLayout->addLayout(form);
 
+    // Peer list occupies the flexible middle area. ID is a fixed-width column
+    // so the address column always keeps the remaining space (relayFile policy).
+    m_peerTable = new QTableWidget(0, 2, connectionPanel);
+    m_peerTable->setHorizontalHeaderLabels({ QStringLiteral("ID"), QStringLiteral("地址") });
+    m_peerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_peerTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_peerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_peerTable->verticalHeader()->setVisible(false);
+    m_peerTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+    m_peerTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_peerTable->setColumnWidth(0, 150);
+    m_peerTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connectionLayout->addWidget(m_peerTable, 1);
+
+    // The button row sits below the peer list (relayFile order).
     auto* buttons = new QHBoxLayout();
     m_connectButton = new QPushButton(QStringLiteral("连接"), connectionPanel);
     m_disconnectButton = new QPushButton(QStringLiteral("断开"), connectionPanel);
@@ -124,28 +156,14 @@ void MainWindow::buildUi()
     connect(settingsButton, &QPushButton::clicked, this, &MainWindow::showSettings);
     connect(aboutButton, &QPushButton::clicked, this, &MainWindow::showAboutQt);
 
-    m_statusLabel = new QLabel(QStringLiteral("未连接"), connectionPanel);
     m_targetLabel = new QLabel(QStringLiteral("当前通信对象：未选择"), connectionPanel);
-    connectionLayout->addWidget(m_statusLabel);
     connectionLayout->addWidget(m_targetLabel);
-
-    m_peerTable = new QTableWidget(0, 2, connectionPanel);
-    m_peerTable->setHorizontalHeaderLabels({ QStringLiteral("ID"), QStringLiteral("地址") });
-    m_peerTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_peerTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_peerTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_peerTable->horizontalHeader()->setStretchLastSection(true);
-    m_peerTable->verticalHeader()->setVisible(false);
-    m_peerTable->setContextMenuPolicy(Qt::CustomContextMenu);
-    connectionLayout->addWidget(m_peerTable);
 
     // --- log + future feature tabs ----------------------------------------
     auto* tabs = new QTabWidget(topSplit);
     m_logView = new QTextEdit(tabs);
     m_logView->setReadOnly(true);
     tabs->addTab(m_logView, QStringLiteral("日志"));
-    tabs->addTab(new QLabel(QStringLiteral("文件浏览控件位于窗口下半部分（本地 / 远端）"), tabs),
-                 QStringLiteral("文件浏览"));
     m_mappingWidget = new MappingWidget(&m_service, tabs);
     m_taskWidget = new TaskWidget(&m_taskService, tabs);
     tabs->addTab(m_mappingWidget, QStringLiteral("对照"));
@@ -161,14 +179,20 @@ void MainWindow::buildUi()
     topSplit->setStretchFactor(1, 2);
 
     // Two instances of the same widget class; only the data source differs.
-    auto* bottomSplit = new QSplitter(Qt::Horizontal, central);
+    auto* bottomSplit = new QSplitter(Qt::Horizontal, m_rootSplit);
+    bottomSplit->setHandleWidth(0);
+    m_bottomSplit = bottomSplit;
     m_localBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Local, &m_service, bottomSplit);
     m_remoteBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Remote, &m_service, bottomSplit);
     bottomSplit->addWidget(m_localBrowser);
     bottomSplit->addWidget(m_remoteBrowser);
     bottomSplit->setStretchFactor(0, 1);
     bottomSplit->setStretchFactor(1, 1);
-    rootLayout->addWidget(bottomSplit, 2);
+
+    m_rootSplit->addWidget(topSplit);
+    m_rootSplit->addWidget(bottomSplit);
+    m_rootSplit->setStretchFactor(0, 2);
+    m_rootSplit->setStretchFactor(1, 3);
 
     connect(m_localBrowser, &FileBrowserWidget::statusMessage,
             this, &MainWindow::onStatusMessage);
@@ -199,6 +223,29 @@ void MainWindow::loadSettings()
     m_serverCombo->addItems(history);
     m_portSpin->setValue(settings.value(QStringLiteral("port"), kDefaultPort).toInt());
     m_idEdit->setText(settings.value(QStringLiteral("id")).toString());
+}
+
+void MainWindow::restoreWindowGeometry()
+{
+    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
+    QSettings settings(iniPath, QSettings::IniFormat);
+    const QByteArray saved = settings.value(QStringLiteral("windowGeometry")).toByteArray();
+    if (!saved.isEmpty() && restoreGeometry(saved))
+        return;
+
+    // First run: 70% of the primary screen's available area, centred (same
+    // policy as the reference GUI), clamped to 90% to avoid off-screen edges.
+    const QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
+    int w = qMin(static_cast<int>(avail.width() * 0.7),
+                 static_cast<int>(avail.width() * 0.9));
+    int h = qMin(static_cast<int>(avail.height() * 0.7),
+                 static_cast<int>(avail.height() * 0.9));
+    resize(w, h);
+    move(avail.x() + (avail.width() - w) / 2, avail.y() + (avail.height() - h) / 2);
+
+    // Explicit 2:3 split, independent of stretch factors.
+    m_rootSplit->setSizes({ static_cast<int>(height() * 2.0 / 5),
+                            static_cast<int>(height() * 3.0 / 5) });
 }
 
 void MainWindow::saveConnection()
@@ -396,8 +443,6 @@ void MainWindow::updateControls()
     m_disconnectButton->setEnabled(online);
     m_refreshButton->setEnabled(online);
     m_testButton->setEnabled(online && !m_targetId.isEmpty());
-    m_statusLabel->setText(online ? QStringLiteral("已连接 %1").arg(m_client.serverAddress())
-                                  : QStringLiteral("未连接"));
 }
 
 void MainWindow::onUploadRequested(const QStringList& sourcePaths)
@@ -461,6 +506,9 @@ void MainWindow::onTransferFinished(const QUuid& id, bool ok, const QString& err
 void MainWindow::closeEvent(QCloseEvent* event)
 {
     m_mappingWidget->persist();
+    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
+    QSettings settings(iniPath, QSettings::IniFormat);
+    settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
     QMainWindow::closeEvent(event);
 }
 

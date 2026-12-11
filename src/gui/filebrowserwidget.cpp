@@ -3,6 +3,7 @@
 #include "protocol.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -172,11 +173,17 @@ FileBrowserWidget::FileBrowserWidget(Mode mode, client::FileService* service, QW
     loadHistory();
 
     connect(m_pathCombo->lineEdit(), &QLineEdit::returnPressed, this, &FileBrowserWidget::onVisit);
-    connect(m_filterButton, &QPushButton::clicked, this, &FileBrowserWidget::onFilterToggled);
-    connect(m_filterEdit, &QLineEdit::returnPressed, this, &FileBrowserWidget::onApplyFilter);
+    connect(m_filterButton, &QPushButton::toggled, this, &FileBrowserWidget::onFilterToggled);
+    connect(m_searchEdit, &QLineEdit::textChanged, m_filterTimer,
+            QOverload<>::of(&QTimer::start));
+    connect(m_filterTimer, &QTimer::timeout, this, &FileBrowserWidget::onFilterChanged);
+    connect(m_extCombo, &CheckableComboBox::checkedItemsChanged,
+            this, &FileBrowserWidget::onFilterChanged);
     connect(m_view, &QTableView::doubleClicked, this, &FileBrowserWidget::onDoubleClicked);
     connect(m_view, &QTableView::customContextMenuRequested,
             this, &FileBrowserWidget::onContextMenu);
+    connect(m_view->horizontalHeader(), &QHeaderView::sectionClicked,
+            this, &FileBrowserWidget::onHeaderClicked);
     connect(m_service, &client::FileService::remoteListed,
             this, &FileBrowserWidget::onRemoteListed);
     connect(m_service, &client::FileService::pathOperationDone,
@@ -186,51 +193,81 @@ FileBrowserWidget::FileBrowserWidget(Mode mode, client::FileService* service, QW
 void FileBrowserWidget::buildUi()
 {
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setContentsMargins(4, 4, 4, 4);
+    layout->setSpacing(3);
 
+    // Navigation row: label + editable path + visit/home/up/filter buttons.
     auto* top = new QHBoxLayout();
+    top->setContentsMargins(0, 0, 0, 0);
     m_pathCombo = new QComboBox(this);
     m_pathCombo->setEditable(true);
-    top->addWidget(new QLabel(QStringLiteral("访问路径"), this));
+    m_pathCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    top->addWidget(new QLabel(QStringLiteral("路径："), this));
     top->addWidget(m_pathCombo, 1);
 
     auto* visitButton = new QPushButton(QStringLiteral("访问"), this);
     auto* homeButton = new QPushButton(QStringLiteral("家目录"), this);
     auto* upButton = new QPushButton(QStringLiteral("上一级"), this);
     m_filterButton = new QPushButton(QStringLiteral("筛选"), this);
+    m_filterButton->setCheckable(true);
+    m_filterButton->setChecked(false);
     top->addWidget(visitButton);
     top->addWidget(homeButton);
     top->addWidget(upButton);
     top->addWidget(m_filterButton);
     layout->addLayout(top);
 
-    m_filterEdit = new QLineEdit(this);
-    m_filterEdit->setPlaceholderText(QStringLiteral("筛选（支持 * / ? 通配符）"));
-    m_filterEdit->setVisible(false);
-    layout->addWidget(m_filterEdit);
+    // Collapsible filter row: fuzzy name search + multi-select suffixes.
+    m_filterWidget = new QWidget(this);
+    auto* filterLayout = new QHBoxLayout(m_filterWidget);
+    filterLayout->setContentsMargins(0, 2, 0, 2);
+    filterLayout->addWidget(new QLabel(QStringLiteral("搜索："), m_filterWidget));
+    m_searchEdit = new QLineEdit(m_filterWidget);
+    m_searchEdit->setPlaceholderText(QStringLiteral("当前目录名称模糊搜索"));
+    m_searchEdit->setClearButtonEnabled(true);
+    filterLayout->addWidget(m_searchEdit, 1);
+    m_extCombo = new CheckableComboBox(m_filterWidget);
+    m_extCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    filterLayout->addWidget(m_extCombo, 1);
+    auto* resetButton = new QPushButton(QStringLiteral("重置"), m_filterWidget);
+    filterLayout->addWidget(resetButton);
+    m_filterWidget->setVisible(false);
+    layout->addWidget(m_filterWidget);
 
-    m_model = new QStandardItemModel(0, 4, this);
-    m_model->setHorizontalHeaderLabels({ QStringLiteral("名称"), QStringLiteral("修改时间"),
+    m_filterTimer = new QTimer(this);
+    m_filterTimer->setSingleShot(true);
+    m_filterTimer->setInterval(200);
+
+    // File table: icon column + name/time/type/size, same sizing policy as the
+    // reference GUI (icon fixed 30, name stretch, rest fixed widths).
+    m_model = new QStandardItemModel(0, 5, this);
+    m_model->setHorizontalHeaderLabels({ QString(), QStringLiteral("文件名称"),
+                                         QStringLiteral("最后修改时间"),
                                          QStringLiteral("类型"), QStringLiteral("大小") });
     m_view = new FileTableView(this, this);
     m_view->setModel(m_model);
-    m_view->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_view->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    m_view->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    m_view->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     m_view->verticalHeader()->setVisible(false);
+    m_view->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    m_view->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+    m_view->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_view->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
+    m_view->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Interactive);
+    m_view->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
+    m_view->setColumnWidth(0, 30);
+    m_view->setColumnWidth(1, 300);
+    m_view->setColumnWidth(2, 170);
+    m_view->setColumnWidth(3, 70);
+    m_view->setColumnWidth(4, 90);
+    m_view->horizontalHeader()->setSectionsClickable(true);
+    m_view->horizontalHeader()->setSortIndicatorShown(true);
+    m_view->horizontalHeader()->setSortIndicator(m_sortColumn, m_sortOrder);
     m_view->setContextMenuPolicy(Qt::CustomContextMenu);
-    layout->addWidget(m_view);
-
-    auto* hint = new QLabel(m_mode == Mode::Local
-                                ? QStringLiteral("本地：可直接操作；拖到远端即上传")
-                                : QStringLiteral("远端：操作作用于对方；拖到本地即下载"), this);
-    hint->setStyleSheet(QStringLiteral("color: #808080;"));
-    layout->addWidget(hint);
+    layout->addWidget(m_view, 1);
 
     connect(visitButton, &QPushButton::clicked, this, &FileBrowserWidget::onVisit);
     connect(homeButton, &QPushButton::clicked, this, &FileBrowserWidget::goHome);
     connect(upButton, &QPushButton::clicked, this, &FileBrowserWidget::goUp);
+    connect(resetButton, &QPushButton::clicked, this, &FileBrowserWidget::onResetFilter);
 
     m_contextMenu = new QMenu(this);
     m_contextMenu->addAction(QStringLiteral("新建文件夹"), this, &FileBrowserWidget::onNewFolder);
@@ -290,22 +327,26 @@ void FileBrowserWidget::navigateTo(const QString& path)
 
     if (m_mode == Mode::Local) {
         QString error;
+        // Filtering is purely local now; the cached full listing is the only
+        // data source for the filter row.
         const QList<core::FileEntry> entries =
-            client::FileService::listLocal(m_currentPath, m_filter, &error);
+            client::FileService::listLocal(m_currentPath, {}, &error);
         if (!error.isEmpty()) {
-            m_model->clear();
+            m_allEntries.clear();
+            rebuildView();
             emit statusMessage(error);
             return;
         }
-        showEntries(entries);
+        cacheEntries(entries);
         saveHistory();
     } else {
         if (m_peerId.isEmpty()) {
-            m_model->setRowCount(0);
+            m_allEntries.clear();
+            rebuildView();
             emit statusMessage(QStringLiteral("请先在连接面板选择通信对象"));
             return;
         }
-        m_service->listRemote(m_peerId, m_currentPath, m_filter);
+        m_service->listRemote(m_peerId, m_currentPath);
         saveHistory();
     }
 }
@@ -336,25 +377,49 @@ void FileBrowserWidget::onVisit()
     navigateTo(m_pathCombo->currentText());
 }
 
-void FileBrowserWidget::onFilterToggled()
+void FileBrowserWidget::onFilterToggled(bool checked)
 {
-    if (m_filterEdit->isVisible()) {
-        m_filterEdit->setVisible(false);
-        m_filterEdit->clear();
-        m_filter.clear();
-        refresh();
-    } else {
-        m_filterEdit->setVisible(true);
-        m_filterEdit->setFocus();
-    }
+    m_filterWidget->setVisible(checked);
+    if (checked)
+        m_searchEdit->setFocus();
 }
 
-void FileBrowserWidget::onApplyFilter()
+void FileBrowserWidget::onFilterChanged()
 {
-    if (!m_filterEdit->isVisible())
+    if (!m_filterWidget->isVisible())
         return;
-    m_filter = m_filterEdit->text();
-    refresh();
+    m_filterName = m_searchEdit->text().trimmed();
+    m_filterExts = m_extCombo->checkedItems();
+    rebuildView();
+}
+
+void FileBrowserWidget::onResetFilter()
+{
+    m_searchEdit->clear();
+    m_extCombo->setCheckedItems({});
+    m_filterName.clear();
+    m_filterExts.clear();
+    rebuildView();
+}
+
+void FileBrowserWidget::onHeaderClicked(int logicalIndex)
+{
+    if (logicalIndex <= 0)
+        return; // icon column is not sortable
+    if (logicalIndex == m_sortColumn)
+        m_sortOrder = (m_sortOrder == Qt::AscendingOrder) ? Qt::DescendingOrder
+                                                          : Qt::AscendingOrder;
+    else {
+        m_sortColumn = logicalIndex;
+        // Time and size start descending (newest/biggest first), like a file
+        // manager; name and type start ascending.
+        m_sortOrder = (logicalIndex == 2 || logicalIndex == 4) ? Qt::DescendingOrder
+                                                               : Qt::AscendingOrder;
+    }
+    m_updatingView = true;
+    m_view->horizontalHeader()->setSortIndicator(m_sortColumn, m_sortOrder);
+    m_updatingView = false;
+    rebuildView();
 }
 
 void FileBrowserWidget::onDoubleClicked(const QModelIndex& index)
@@ -518,16 +583,24 @@ void FileBrowserWidget::onCompress()
 
 void FileBrowserWidget::onRemoteListed(const QString& peerId, const QString& path, bool ok,
                                        const QString& error,
-                                       const QList<core::FileEntry>& entries)
+                                       const QList<core::FileEntry>& entries,
+                                       const QString& resolvedPath)
 {
     if (m_mode != Mode::Remote || peerId != m_peerId || path != m_currentPath)
         return;
     if (!ok) {
-        m_model->setRowCount(0);
+        m_allEntries.clear();
+        rebuildView();
         emit statusMessage(error);
         return;
     }
-    showEntries(entries);
+    // The peer echoes our request path so the response can be matched; the
+    // resolved path fills the address bar (empty request == peer's home).
+    if (!resolvedPath.isEmpty() && resolvedPath != m_currentPath) {
+        m_currentPath = resolvedPath;
+        m_pathCombo->setEditText(resolvedPath);
+    }
+    cacheEntries(entries);
 }
 
 void FileBrowserWidget::onPathOperationDone(const QString& peerId, core::PeerMessageType type,
@@ -541,43 +614,142 @@ void FileBrowserWidget::onPathOperationDone(const QString& peerId, core::PeerMes
     refresh();
 }
 
-void FileBrowserWidget::showEntries(const QList<core::FileEntry>& entries)
+void FileBrowserWidget::cacheEntries(const QList<core::FileEntry>& entries)
 {
-    m_model->clear();
-    m_model->setHorizontalHeaderLabels({ QStringLiteral("名称"), QStringLiteral("修改时间"),
-                                         QStringLiteral("类型"), QStringLiteral("大小") });
-    for (const core::FileEntry& entry : entries) {
-        const QFileInfo info(fullPath(entry.name));
-        auto* nameItem = new QStandardItem(entry.name);
+    m_allEntries = entries;
+    updateExtensionOptions();
+    rebuildView();
+}
+
+void FileBrowserWidget::updateExtensionOptions()
+{
+    QStringList exts;
+    bool hasNoExt = false;
+    for (const core::FileEntry& entry : m_allEntries) {
         if (entry.isDir)
-            nameItem->setIcon(m_icons.icon(QFileIconProvider::Folder));
-        else
-            nameItem->setIcon(m_icons.icon(info));
-        nameItem->setData(entry.size, Qt::UserRole + 1);
-        nameItem->setData(entry.isDir, Qt::UserRole + 2);
-        nameItem->setData(entry.modifiedMs, Qt::UserRole + 3);
+            continue;
+        const QString ext = QFileInfo(entry.name).suffix().toLower();
+        if (ext.isEmpty())
+            hasNoExt = true;
+        else if (!exts.contains(ext))
+            exts.append(ext);
+    }
+    exts.sort();
+    if (hasNoExt)
+        exts.prepend(QStringLiteral("(无后缀)"));
+    // setOptions preserves the check state of identically named entries.
+    m_extCombo->setOptions(exts);
+    m_filterExts = m_extCombo->checkedItems();
+}
+
+static bool lessEntry(const core::FileEntry& lhs, const core::FileEntry& rhs, int column)
+{
+    // Directories/files are split into separate groups by rebuildView(), so a
+    // simple per-column comparison with a name tie-break is enough.
+    switch (column) {
+    case 2:
+        if (lhs.modifiedMs != rhs.modifiedMs)
+            return lhs.modifiedMs < rhs.modifiedMs;
+        break;
+    case 3:
+        if (lhs.isDir != rhs.isDir)
+            return lhs.isDir;
+        break;
+    case 4:
+        if (lhs.size != rhs.size)
+            return lhs.size < rhs.size;
+        break;
+    case 1:
+    default:
+        break;
+    }
+    return lhs.name.toLower() < rhs.name.toLower();
+}
+
+void FileBrowserWidget::rebuildView()
+{
+    if (m_updatingView)
+        return;
+
+    // Filter locally over the cached listing; directories stay on top.
+    QList<const core::FileEntry*> dirs;
+    QList<const core::FileEntry*> files;
+    for (const core::FileEntry& entry : m_allEntries) {
+        if (!m_filterName.isEmpty()
+            && !entry.name.contains(m_filterName, Qt::CaseInsensitive))
+            continue;
+        if (!m_filterExts.isEmpty()) {
+            if (entry.isDir)
+                continue;
+            const QString rawExt = QFileInfo(entry.name).suffix().toLower();
+            const QString key = rawExt.isEmpty() ? QStringLiteral("(无后缀)") : rawExt;
+            if (!m_filterExts.contains(key))
+                continue;
+        }
+        (entry.isDir ? dirs : files).append(&entry);
+    }
+
+    auto sortGroup = [this](QList<const core::FileEntry*>& group) {
+        std::stable_sort(group.begin(), group.end(),
+                         [this](const core::FileEntry* a, const core::FileEntry* b) {
+                             return lessEntry(*a, *b, m_sortColumn);
+                         });
+        if (m_sortOrder == Qt::DescendingOrder)
+            std::reverse(group.begin(), group.end());
+    };
+    sortGroup(dirs);
+    sortGroup(files);
+
+    m_updatingView = true;
+    m_model->removeRows(0, m_model->rowCount());
+
+    auto appendOne = [this](const core::FileEntry* entry) {
+        const int row = m_model->rowCount();
+        const QFileInfo info(fullPath(entry->name));
+        auto* iconItem = new QStandardItem();
+        iconItem->setIcon(entry->isDir ? m_icons.icon(QFileIconProvider::Folder)
+                                       : m_icons.icon(info));
+        iconItem->setTextAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
+
+        auto* nameItem = new QStandardItem(entry->name);
+        nameItem->setData(entry->size, Qt::UserRole + 1);
+        nameItem->setData(entry->isDir, Qt::UserRole + 2);
+        nameItem->setData(entry->modifiedMs, Qt::UserRole + 3);
 
         auto* timeItem = new QStandardItem(
-            entry.modifiedMs > 0
-                ? QDateTime::fromMSecsSinceEpoch(entry.modifiedMs)
-                      .toString(QStringLiteral("yyyy-MM-dd HH:mm"))
+            entry->modifiedMs > 0
+                ? QDateTime::fromMSecsSinceEpoch(entry->modifiedMs)
+                      .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
                 : QStringLiteral("—"));
-        auto* typeItem = new QStandardItem(entry.isDir ? QStringLiteral("Dir")
-                                                      : QStringLiteral("File"));
-        auto* sizeItem = new QStandardItem(entry.isDir ? QStringLiteral("—")
-                                                      : formatSize(entry.size));
-        for (QStandardItem* item : { nameItem, timeItem, typeItem, sizeItem })
+        auto* typeItem = new QStandardItem(entry->isDir ? QStringLiteral("Dir")
+                                                       : QStringLiteral("File"));
+        auto* sizeItem = new QStandardItem(entry->isDir ? QStringLiteral("—")
+                                                       : formatSize(entry->size));
+        for (QStandardItem* item : { iconItem, nameItem, timeItem, typeItem, sizeItem })
             item->setEditable(false);
-        m_model->appendRow({ nameItem, timeItem, typeItem, sizeItem });
-    }
-    m_view->sortByColumn(0, Qt::AscendingOrder);
+        m_model->appendRow({ iconItem, nameItem, timeItem, typeItem, sizeItem });
+    };
+    for (const core::FileEntry* entry : dirs)
+        appendOne(entry);
+    for (const core::FileEntry* entry : files)
+        appendOne(entry);
+
+    m_view->horizontalHeader()->setSortIndicator(m_sortColumn, m_sortOrder);
+    m_updatingView = false;
 }
 
 QString FileBrowserWidget::fullPath(const QString& name) const
 {
     if (name.isEmpty())
         return m_currentPath;
-    return QDir(m_currentPath.isEmpty() ? QDir::homePath() : m_currentPath).filePath(name);
+    // Mixed Windows/POSIX paths must stay opaque: never reinterpret a remote
+    // path through the local QDir, only append the entry name with '/'.
+    const QString base = m_currentPath;
+    if (base.isEmpty())
+        return name;
+    return base.endsWith(QChar('/')) || base.endsWith(QChar('\\'))
+            ? base + name
+            : base + QStringLiteral("/") + name;
 }
 
 int FileBrowserWidget::selectedRow() const
@@ -588,7 +760,7 @@ int FileBrowserWidget::selectedRow() const
 
 core::FileEntry FileBrowserWidget::entryAtRow(int row) const
 {
-    QStandardItem* item = m_model->item(row, 0);
+    QStandardItem* item = m_model->item(row, 1); // column 0 is the icon
     if (!item)
         return {};
     core::FileEntry entry;

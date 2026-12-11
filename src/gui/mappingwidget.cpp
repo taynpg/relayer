@@ -149,12 +149,20 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     m_table->setEditTriggers(QAbstractItemView::DoubleClicked
                              | QAbstractItemView::EditKeyPressed);
     m_table->verticalHeader()->setVisible(false);
-    m_table->horizontalHeader()->setStretchLastSection(true);
-    m_table->setColumnWidth(0, 130);
-    m_table->setColumnWidth(1, 60);
-    m_table->setColumnWidth(2, 110);
-    m_table->setColumnWidth(3, 260);
-    m_table->setColumnWidth(4, 260);
+    // relayFile column policy: short columns are Fixed (not draggable), the
+    // two directory columns are Stretch so they share the remaining width and
+    // no horizontal scroll bar appears.
+    m_table->setColumnWidth(0, 130);   // 文件名
+    m_table->setColumnWidth(1, 60);    // 类型
+    m_table->setColumnWidth(2, 80);    // 标记
+    m_table->setColumnWidth(5, 80);    // 远端ID
+    auto* header = m_table->horizontalHeader();
+    header->setSectionResizeMode(0, QHeaderView::Fixed);
+    header->setSectionResizeMode(1, QHeaderView::Fixed);
+    header->setSectionResizeMode(2, QHeaderView::Fixed);
+    header->setSectionResizeMode(5, QHeaderView::Fixed);
+    header->setSectionResizeMode(3, QHeaderView::Stretch); // 本地目录
+    header->setSectionResizeMode(4, QHeaderView::Stretch); // 远端目录
     body->addWidget(m_table, 1);
     root->addLayout(body, 1);
 

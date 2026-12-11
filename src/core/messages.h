@@ -85,8 +85,9 @@ struct ListDirRequest {
 struct ListDirResponse {
     bool ok = false;
     QString error;
-    QString path;
+    QString path;         // echoes the request path (used to match responses)
     QList<FileEntry> entries;
+    QString resolvedPath; // actual directory on the responder, e.g. its home
 };
 
 struct PathRequest {

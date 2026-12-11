@@ -124,7 +124,7 @@ int main(int argc, char* argv[])
                      });
     QObject::connect(&fileService, &FileService::remoteListed,
                      [](const QString& peer, const QString& path, bool ok,
-                        const QString& error, const QList<FileEntry>&) {
+                        const QString& error, const QList<FileEntry>&, const QString&) {
                          printLog(QStringLiteral("%1 列目录 %2：%3")
                                       .arg(peer, path, ok ? QStringLiteral("成功") : error));
                      });

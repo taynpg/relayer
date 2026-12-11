@@ -63,7 +63,8 @@ public slots:
 
 signals:
     void remoteListed(const QString& peerId, const QString& path, bool ok,
-                      const QString& error, const QList<FileEntry>& entries);
+                      const QString& error, const QList<FileEntry>& entries,
+                      const QString& resolvedPath);
     void pathOperationDone(const QString& peerId, PeerMessageType type, bool ok,
                            const QString& error, const QString& path);
     void fileInfoReceived(const QString& peerId, bool ok, const QString& error,

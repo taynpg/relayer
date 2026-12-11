@@ -244,7 +244,7 @@ void TestIntegration::fileServiceListsPushAndPull()
     QString listDetail;
     QObject::connect(&fsA, &FileService::remoteListed,
                      [&](const QString&, const QString& path, bool ok, const QString& error,
-                         const QList<FileEntry>& entries) {
+                         const QList<FileEntry>& entries, const QString&) {
                          listDetail = QStringLiteral("path=%1 ok=%2 error=%3 count=%4")
                                           .arg(path).arg(ok).arg(error)
                                           .arg(entries.size());
@@ -383,7 +383,7 @@ void TestIntegration::clientCanRelayToItself()
     bool listed = false;
     QObject::connect(&service, &FileService::remoteListed,
                      [&](const QString& peer, const QString&, bool ok, const QString&,
-                         const QList<FileEntry>& entries) {
+                         const QList<FileEntry>& entries, const QString&) {
                          if (peer == QStringLiteral("self") && ok)
                              for (const FileEntry& entry : entries)
                                  if (entry.name == QStringLiteral("self.txt"))

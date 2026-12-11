@@ -11,6 +11,7 @@
 #include <QCloseEvent>
 #include <QHash>
 #include <QMainWindow>
+#include <QSplitter>
 #include <QUuid>
 
 class QComboBox;
@@ -68,6 +69,7 @@ private slots:
 private:
     void buildUi();
     void loadSettings();
+    void restoreWindowGeometry();
     void saveConnection();
     void appendLog(const QString& message);
 
@@ -89,8 +91,10 @@ protected:
     QLineEdit* m_idEdit = nullptr;
     QLineEdit* m_tokenEdit = nullptr;
     QTableWidget* m_peerTable = nullptr;
-    QLabel* m_statusLabel = nullptr;
     QLabel* m_targetLabel = nullptr;
+    QSplitter* m_rootSplit = nullptr;
+    QSplitter* m_topSplit = nullptr;
+    QSplitter* m_bottomSplit = nullptr;
     QTextEdit* m_logView = nullptr;
     QPushButton* m_connectButton = nullptr;
     QPushButton* m_disconnectButton = nullptr;

@@ -187,7 +187,7 @@ void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
         ListDirResponse response;
         if (msg::decode(envelope.body, &response)) {
             emit remoteListed(envelope.fromId, response.path, response.ok,
-                              response.error, response.entries);
+                              response.error, response.entries, response.resolvedPath);
         } else {
             emit log(QStringLiteral("malformed ListDirResponse"));
         }
@@ -254,6 +254,7 @@ void FileService::respondList(const QString& peerId, const ListDirRequest& reque
     QString error;
     ListDirResponse response;
     response.path = request.path; // echo the caller's path, not the resolved one
+    response.resolvedPath = path; // tell the caller where it really landed
     response.entries = listLocal(path, request.filter, &error);
     response.ok = error.isEmpty();
     response.error = error;

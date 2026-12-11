@@ -418,7 +418,8 @@ QByteArray encode(const ListDirResponse& value)
     Writer stream(&bytes);
     stream.out << value.ok;
     if (!writeString(stream.out, value.error) || !writeString(stream.out, value.path)
-        || !writeEntryList(stream.out, value.entries))
+        || !writeEntryList(stream.out, value.entries)
+        || !writeString(stream.out, value.resolvedPath))
         return {};
     return bytes;
 }
@@ -430,7 +431,8 @@ bool decode(const QByteArray& bytes, ListDirResponse* out)
     Reader stream(bytes);
     stream.in >> out->ok;
     return readString(stream.in, &out->error) && readString(stream.in, &out->path)
-        && readEntryList(stream.in, &out->entries) && stream.in.status() == QDataStream::Ok;
+        && readEntryList(stream.in, &out->entries)
+        && readString(stream.in, &out->resolvedPath) && stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const PathRequest& value)

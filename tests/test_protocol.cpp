@@ -225,9 +225,10 @@ void TestProtocol::fileMessagesRoundTrip()
 
     FileEntry file { QStringLiteral("报告.txt"), false, 12345, 1700000000000LL };
     FileEntry dir { QStringLiteral("子目录"), true, 0, 1700000000001LL };
-    ListDirResponse listResp { true, {}, listReq.path, { file, dir } };
+    ListDirResponse listResp { true, {}, listReq.path, { file, dir }, QStringLiteral("C:/Users/test") };
     ListDirResponse decodedListResp;
     QVERIFY(msg::decode(msg::encode(listResp), &decodedListResp));
+    QCOMPARE(decodedListResp.resolvedPath, listResp.resolvedPath);
     QCOMPARE(decodedListResp.entries.size(), 2);
     QCOMPARE(decodedListResp.entries.at(0).name, file.name);
     QCOMPARE(decodedListResp.entries.at(0).size, quint64(12345));
