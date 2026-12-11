@@ -9,6 +9,7 @@
 #include <QWidget>
 
 class QComboBox;
+class QLineEdit;
 class QMimeData;
 class QListWidget;
 class QListWidgetItem;
@@ -61,6 +62,7 @@ private slots:
     void duplicateProfile();
     void removeProfile();
     void saveProfile();
+    void replaceInPaths();
     void onTagToggled();
     void onTagContextMenu(const QPoint& point);
     void addRow();
@@ -91,6 +93,8 @@ private:
     bool m_dirty = false;
 
     QComboBox* m_profileCombo = nullptr;
+    QLineEdit* m_replaceFrom = nullptr;
+    QLineEdit* m_replaceTo = nullptr;
     QListWidget* m_tagList = nullptr;
     QSet<QString> m_visibleTags; // empty means no tag filter
     QTableWidget* m_table = nullptr;

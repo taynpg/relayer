@@ -32,6 +32,7 @@
 #include <QPushButton>
 #include <QSet>
 #include <QSettings>
+#include <QSizePolicy>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QUrl>
@@ -193,25 +194,41 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
 {
     auto* root = new QVBoxLayout(this);
 
+    // Header row follows relayFile's ComparisonControl.ui: config combo,
+    // load/new/copy/delete/save, then a search-replace pair on the right.
     auto* profileRow = new QHBoxLayout();
-    profileRow->addWidget(new QLabel(QStringLiteral("配置："), this));
     m_profileCombo = new QComboBox(this);
     profileRow->addWidget(m_profileCombo, 1);
+    auto* loadButton = new QPushButton(QStringLiteral("加载"), this);
     auto* addProfileButton = new QPushButton(QStringLiteral("新增"), this);
     auto* duplicateButton = new QPushButton(QStringLiteral("复制"), this);
     auto* deleteProfileButton = new QPushButton(QStringLiteral("删除"), this);
     m_saveButton = new QPushButton(QStringLiteral("保存"), this);
+    profileRow->addWidget(loadButton);
     profileRow->addWidget(addProfileButton);
     profileRow->addWidget(duplicateButton);
     profileRow->addWidget(deleteProfileButton);
     profileRow->addWidget(m_saveButton);
+    profileRow->addStretch(1);
+    m_replaceFrom = new QLineEdit(this);
+    m_replaceFrom->setFixedWidth(90);
+    m_replaceFrom->setPlaceholderText(QStringLiteral("查找"));
+    m_replaceTo = new QLineEdit(this);
+    m_replaceTo->setFixedWidth(90);
+    m_replaceTo->setPlaceholderText(QStringLiteral("替换为"));
+    auto* replaceButton = new QPushButton(QStringLiteral("搜索替换"), this);
+    profileRow->addWidget(m_replaceFrom);
+    profileRow->addWidget(m_replaceTo);
+    profileRow->addWidget(replaceButton);
     root->addLayout(profileRow);
 
     auto* body = new QHBoxLayout();
-    // relayFile keeps the mark filter as a plain frameless checkable list.
+    // ComparisonControl uses a frameless checkable QListWidget with a fixed
+    // 80 px width for the mark filter.
     m_tagList = new QListWidget(this);
     m_tagList->setFrameShape(QFrame::NoFrame);
-    m_tagList->setMaximumWidth(170);
+    m_tagList->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    m_tagList->setFixedWidth(80);
     m_tagList->setContextMenuPolicy(Qt::CustomContextMenu);
     body->addWidget(m_tagList);
 
@@ -222,19 +239,18 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
                                          QStringLiteral("标记"), QStringLiteral("本地目录"),
                                          QStringLiteral("远端目录"), QStringLiteral("远端ID") });
     m_table->verticalHeader()->setVisible(false);
-    // relayFile column policy: short columns keep a fixed width, the two
-    // directory columns stretch to fill the rest. Column order, however, is
-    // user-draggable (QHeaderView::sectionsMovable defaults to true in relayFile).
-    m_table->setColumnWidth(0, 130);   // 文件名
-    m_table->setColumnWidth(1, 60);    // 类型
+    // Both column order and column width are user-draggable. Directory columns
+    // stretch so no horizontal scroll bar appears.
+    m_table->setColumnWidth(0, 200);   // 文件名
+    m_table->setColumnWidth(1, 50);    // 类型
     m_table->setColumnWidth(2, 80);    // 标记
-    m_table->setColumnWidth(5, 80);    // 远端ID
+    m_table->setColumnWidth(5, 110);   // 远端ID
     auto* header = m_table->horizontalHeader();
     header->setSectionsMovable(true);
-    header->setSectionResizeMode(0, QHeaderView::Fixed);
-    header->setSectionResizeMode(1, QHeaderView::Fixed);
-    header->setSectionResizeMode(2, QHeaderView::Fixed);
-    header->setSectionResizeMode(5, QHeaderView::Fixed);
+    header->setSectionResizeMode(0, QHeaderView::Interactive);
+    header->setSectionResizeMode(1, QHeaderView::Interactive);
+    header->setSectionResizeMode(2, QHeaderView::Interactive);
+    header->setSectionResizeMode(5, QHeaderView::Interactive);
     header->setSectionResizeMode(3, QHeaderView::Stretch); // 本地目录
     header->setSectionResizeMode(4, QHeaderView::Stretch); // 远端目录
     body->addWidget(m_table, 1);
@@ -254,10 +270,12 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
 
     connect(m_profileCombo, &QComboBox::currentTextChanged,
             this, &MappingWidget::onProfileChanged);
+    connect(loadButton, &QPushButton::clicked, this, [this] { loadTable(); });
     connect(addProfileButton, &QPushButton::clicked, this, &MappingWidget::addProfile);
     connect(duplicateButton, &QPushButton::clicked, this, &MappingWidget::duplicateProfile);
     connect(deleteProfileButton, &QPushButton::clicked, this, &MappingWidget::removeProfile);
     connect(m_saveButton, &QPushButton::clicked, this, &MappingWidget::saveProfile);
+    connect(replaceButton, &QPushButton::clicked, this, &MappingWidget::replaceInPaths);
     connect(m_tagList, &QListWidget::itemChanged,
             this, &MappingWidget::onTagToggled);
     connect(m_tagList, &QListWidget::itemDoubleClicked, this,
@@ -353,6 +371,36 @@ void MappingWidget::saveProfile()
     m_dirty = false;
     emit statusMessage(QStringLiteral("配置「%1」已保存（%2 条）")
                            .arg(m_currentProfile).arg(array.size()));
+}
+
+void MappingWidget::replaceInPaths()
+{
+    const QString from = m_replaceFrom->text();
+    if (from.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先填写查找内容"));
+        return;
+    }
+    const QString to = m_replaceTo->text();
+    int replaced = 0;
+    m_table->blockSignals(true);
+    for (int row = 0; row < m_table->rowCount(); ++row) {
+        for (int column : { 3, 4 }) { // 本地目录 / 远端目录
+            QTableWidgetItem* item = m_table->item(row, column);
+            if (item && item->text().contains(from)) {
+                item->setText(item->text().replace(from, to));
+                ++replaced;
+            }
+        }
+    }
+    m_table->blockSignals(false);
+    if (replaced == 0) {
+        emit statusMessage(QStringLiteral("没有找到匹配的路径"));
+        return;
+    }
+    m_dirty = true;
+    rebuildTags();
+    applyFilter();
+    emit statusMessage(QStringLiteral("已替换 %1 处路径").arg(replaced));
 }
 
 void MappingWidget::persist()
