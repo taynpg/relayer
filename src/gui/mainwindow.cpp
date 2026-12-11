@@ -31,6 +31,7 @@ namespace relayer::gui {
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
     , m_service(&m_client)
+    , m_taskService(&m_client)
 {
     setWindowTitle(QStringLiteral("relayer %1").arg(applicationVersion()));
     resize(1150, 760);
@@ -52,7 +53,10 @@ MainWindow::MainWindow(QWidget* parent)
 
     connect(&m_client, &RelayClient::envelopeReceived,
             &m_service, &FileService::onEnvelopeReceived);
+    connect(&m_client, &RelayClient::envelopeReceived,
+            &m_taskService, &TaskService::onEnvelopeReceived);
     connect(&m_service, &FileService::log, this, &MainWindow::onLog);
+    connect(&m_taskService, &TaskService::log, this, &MainWindow::onLog);
     connect(&m_service, &FileService::transferCreated,
             this, &MainWindow::onTransferCreated);
     connect(&m_service, &FileService::transferAccepted,
@@ -140,10 +144,14 @@ void MainWindow::buildUi()
     tabs->addTab(m_logView, QStringLiteral("日志"));
     tabs->addTab(new QLabel(QStringLiteral("文件浏览控件位于窗口下半部分（本地 / 远端）"), tabs),
                  QStringLiteral("文件浏览"));
-    tabs->addTab(new QLabel(QStringLiteral("路径对照表（下一阶段）"), tabs),
-                 QStringLiteral("对照"));
-    tabs->addTab(new QLabel(QStringLiteral("后台任务（下一阶段）"), tabs),
-                 QStringLiteral("后台任务"));
+    m_mappingWidget = new MappingWidget(&m_service, tabs);
+    m_taskWidget = new TaskWidget(&m_taskService, tabs);
+    tabs->addTab(m_mappingWidget, QStringLiteral("对照"));
+    tabs->addTab(m_taskWidget, QStringLiteral("后台任务"));
+    connect(m_mappingWidget, &MappingWidget::statusMessage,
+            this, &MainWindow::onStatusMessage);
+    connect(m_taskWidget, &TaskWidget::statusMessage,
+            this, &MainWindow::onStatusMessage);
 
     topSplit->addWidget(connectionPanel);
     topSplit->addWidget(tabs);
@@ -249,6 +257,8 @@ void MainWindow::selectPeer(int row, int)
     m_targetId = item->text();
     m_targetLabel->setText(QStringLiteral("当前通信对象：%1").arg(m_targetId));
     m_remoteBrowser->setPeerId(m_targetId);
+    m_mappingWidget->setFallbackPeerId(m_targetId);
+    m_taskWidget->setFallbackPeerId(m_targetId);
     updateControls();
 }
 
@@ -285,6 +295,8 @@ void MainWindow::onPeerListChanged(const QList<PeerInfo>& peers)
             m_targetId.clear();
             m_targetLabel->setText(QStringLiteral("当前通信对象：未选择"));
             m_remoteBrowser->setPeerId({});
+            m_mappingWidget->setFallbackPeerId({});
+            m_taskWidget->setFallbackPeerId({});
         }
     }
     appendLog(QStringLiteral("在线客户端 %1 个").arg(peers.size()));
@@ -410,6 +422,12 @@ void MainWindow::onTransferFinished(const QUuid& id, bool ok, const QString& err
 {
     if (TransferDialog* dialog = m_dialogs.value(id))
         dialog->finish(ok, error);
+}
+
+void MainWindow::closeEvent(QCloseEvent* event)
+{
+    m_mappingWidget->persist();
+    QMainWindow::closeEvent(event);
 }
 
 void MainWindow::appendLog(const QString& message)

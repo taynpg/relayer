@@ -2,9 +2,13 @@
 
 #include "file_service.h"
 #include "filebrowserwidget.h"
+#include "mappingwidget.h"
 #include "relay_client.h"
+#include "task_service.h"
+#include "taskwidget.h"
 #include "transferdialog.h"
 
+#include <QCloseEvent>
 #include <QHash>
 #include <QMainWindow>
 #include <QUuid>
@@ -65,11 +69,17 @@ private:
     void saveConnection();
     void appendLog(const QString& message);
 
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
     client::RelayClient m_client;
     client::FileService m_service;
+    client::TaskService m_taskService;
     QString m_targetId;
     FileBrowserWidget* m_localBrowser = nullptr;
     FileBrowserWidget* m_remoteBrowser = nullptr;
+    MappingWidget* m_mappingWidget = nullptr;
+    TaskWidget* m_taskWidget = nullptr;
     QHash<QUuid, TransferDialog*> m_dialogs;
 
     QComboBox* m_serverCombo = nullptr;

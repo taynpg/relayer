@@ -661,5 +661,54 @@ bool decode(const QByteArray& bytes, TransferCancel* out)
     return readString(stream.in, &out->reason) && stream.in.status() == QDataStream::Ok;
 }
 
+QByteArray encode(const TaskRequest& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << static_cast<quint8>(value.kind);
+    if (!writeString(stream.out, value.path) || !writeString(stream.out, value.options))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TaskRequest* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint8 kind = 0;
+    stream.in >> out->id >> kind;
+    if (kind != static_cast<quint8>(TaskKind::Sha256)
+        && kind != static_cast<quint8>(TaskKind::CompressDir))
+        return false;
+    out->kind = static_cast<TaskKind>(kind);
+    if (!readString(stream.in, &out->path) || !readString(stream.in, &out->options))
+        return false;
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TaskResponse& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << value.ok;
+    if (!writeString(stream.out, value.error) || !writeBlob(stream.out, value.result))
+        return {};
+    stream.out << value.elapsedMs;
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TaskResponse* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id >> out->ok;
+    if (!readString(stream.in, &out->error) || !readBlob(stream.in, &out->result))
+        return false;
+    stream.in >> out->elapsedMs;
+    return stream.in.status() == QDataStream::Ok;
+}
+
 } // namespace msg
 } // namespace relayer::core

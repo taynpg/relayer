@@ -3,7 +3,9 @@
 #include "file_service.h"
 #include "relay_client.h"
 #include "relay_server.h"
+#include "task_service.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -23,6 +25,7 @@ private slots:
     void rejectsWrongToken();
     void peerListUpdatesOnDisconnect();
     void fileServiceListsPushAndPull();
+    void remoteSha256Task();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -252,6 +255,55 @@ void TestIntegration::fileServiceListsPushAndPull()
                      });
     fsA.listRemote(QStringLiteral("B"), sourceB.path(), QStringLiteral("*.bin"));
     QVERIFY2(waitUntil([&]() { return listed; }), qPrintable(listDetail));
+
+    a.disconnectFromServer();
+    b.disconnectFromServer();
+}
+
+void TestIntegration::remoteSha256Task()
+{
+    RelayServer server;
+    server.setToken(QStringLiteral("correct-token"));
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient a;
+    RelayClient b;
+    a.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("A"),
+                      QStringLiteral("Alpha"), QStringLiteral("correct-token"));
+    b.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("B"),
+                      QStringLiteral("Beta"), QStringLiteral("correct-token"));
+    QVERIFY(waitUntil([&]() { return a.isConnected() && b.isConnected(); }));
+
+    TaskService taskA(&a);
+    TaskService taskB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived,
+                     &taskA, &TaskService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived,
+                     &taskB, &TaskService::onEnvelopeReceived);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray payload = QByteArray::fromHex("00112233445566778899aabbccddeeff");
+    const QString path = dir.path() + QStringLiteral("/digest.bin");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    const QUuid id = taskA.requestSha256(QStringLiteral("B"), path);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto records = taskA.records();
+        auto it = records.find(id);
+        return it != records.end() && it->finished;
+    }));
+
+    const auto records = taskA.records();
+    const TaskService::Record result = records.value(id);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QCOMPARE(result.result,
+             QString::fromUtf8(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()));
 
     a.disconnectFromServer();
     b.disconnectFromServer();

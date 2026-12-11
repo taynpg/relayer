@@ -166,6 +166,28 @@ struct TransferCancel {
     QString reason;
 };
 
+// Background tasks run on the peer that owns the path. Results are delivered
+// later through TaskResponse so the control channel stays free for browsing.
+enum class TaskKind : quint8 {
+    Sha256 = 1,      // result is the lowercase hex digest
+    CompressDir = 2, // reserved: archive produced by a future version
+};
+
+struct TaskRequest {
+    QUuid id;
+    TaskKind kind = TaskKind::Sha256;
+    QString path;     // path on the executing peer
+    QString options;  // JSON-encoded options, reserved for future kinds
+};
+
+struct TaskResponse {
+    QUuid id;
+    bool ok = false;
+    QString error;
+    QByteArray result;
+    quint64 elapsedMs = 0;
+};
+
 QString errorText(ErrorCode code);
 
 // Every encode() returns an empty QByteArray when a value violates a protocol
@@ -240,6 +262,12 @@ bool decode(const QByteArray& bytes, TransferEnd* out);
 
 QByteArray encode(const TransferCancel& value);
 bool decode(const QByteArray& bytes, TransferCancel* out);
+
+QByteArray encode(const TaskRequest& value);
+bool decode(const QByteArray& bytes, TaskRequest* out);
+
+QByteArray encode(const TaskResponse& value);
+bool decode(const QByteArray& bytes, TaskResponse* out);
 
 } // namespace msg
 } // namespace relayer::core

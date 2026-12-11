@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "protocol.h"
 #include "relay_client.h"
+#include "task_service.h"
 
 #include <QCoreApplication>
 #include <QCommandLineParser>
@@ -96,10 +97,20 @@ int main(int argc, char* argv[])
 
     RelayClient client;
     FileService fileService(&client);
+    TaskService taskService(&client);
     QObject::connect(&client, &RelayClient::log, &printLog);
     QObject::connect(&client, &RelayClient::envelopeReceived,
                      &fileService, &FileService::onEnvelopeReceived);
     QObject::connect(&fileService, &FileService::log, &printLog);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &taskService, &TaskService::onEnvelopeReceived);
+    QObject::connect(&taskService, &TaskService::log, &printLog);
+    QObject::connect(&taskService, &TaskService::taskUpdated,
+                     [](const QUuid&, bool ok, const QString& result, quint64 ms) {
+                         printLog(QStringLiteral("后台任务 %1（%2 ms）：%3")
+                                      .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"))
+                                      .arg(ms).arg(result));
+                     });
     QObject::connect(&fileService, &FileService::transferCreated,
                      [&fileService](const QUuid& id, const TransferOffer& offer, bool outgoing) {
                          printLog(QStringLiteral("传输任务 %1：%2，%3 个条目，目标 %4")

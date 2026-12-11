@@ -21,6 +21,7 @@ private slots:
     void messageRoundTrips();
     void envelopeKeepsBinaryBody();
     void fileMessagesRoundTrip();
+    void taskMessagesRoundTrip();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -286,6 +287,41 @@ void TestProtocol::fileMessagesRoundTrip()
     TransferCancel decodedCancel;
     QVERIFY(msg::decode(msg::encode(cancel), &decodedCancel));
     QCOMPARE(decodedCancel.reason, cancel.reason);
+}
+
+void TestProtocol::taskMessagesRoundTrip()
+{
+    TaskRequest request;
+    request.id = QUuid::createUuid();
+    request.kind = TaskKind::Sha256;
+    request.path = QStringLiteral("D:/data/report.txt");
+    request.options = QStringLiteral("{}");
+    TaskRequest decodedRequest;
+    QVERIFY(msg::decode(msg::encode(request), &decodedRequest));
+    QCOMPARE(decodedRequest.id, request.id);
+    QCOMPARE(decodedRequest.kind, TaskKind::Sha256);
+    QCOMPARE(decodedRequest.path, request.path);
+    QCOMPARE(decodedRequest.options, request.options);
+
+    TaskResponse response { request.id, true, {}, QByteArray("aabbcc"), 321 };
+    TaskResponse decodedResponse;
+    QVERIFY(msg::decode(msg::encode(response), &decodedResponse));
+    QCOMPARE(decodedResponse.id, request.id);
+    QVERIFY(decodedResponse.ok);
+    QCOMPARE(decodedResponse.result, response.result);
+    QCOMPARE(decodedResponse.elapsedMs, quint64(321));
+
+    TaskResponse failure { request.id, false, QStringLiteral("path missing"), {}, 5 };
+    TaskResponse decodedFailure;
+    QVERIFY(msg::decode(msg::encode(failure), &decodedFailure));
+    QCOMPARE(decodedFailure.error, failure.error);
+    QVERIFY(!decodedFailure.ok);
+
+    // Unknown task kinds must be rejected rather than executed.
+    QByteArray bad = msg::encode(request);
+    bad[16] = static_cast<char>(99); // QUuid is 16 bytes on the wire; kind follows
+    TaskRequest rejected;
+    QVERIFY(!msg::decode(bad, &rejected));
 }
 
 QTEST_MAIN(TestProtocol)

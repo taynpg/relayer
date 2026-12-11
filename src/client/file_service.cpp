@@ -301,16 +301,23 @@ void FileService::respondInfo(const QString& peerId, const QString& path)
 QUuid FileService::pushFiles(const QString& peerId, const QStringList& sourcePaths,
                              const QString& targetDir, ConflictPolicy policy)
 {
+    return pushEntries(peerId, expandLocalPaths(sourcePaths), targetDir, policy);
+}
+
+QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>& entries,
+                               const QString& targetDir, ConflictPolicy policy)
+{
+    if (entries.isEmpty()) {
+        emit log(QStringLiteral("没有可上传的文件"));
+        return {};
+    }
+
     TransferOffer offer;
     offer.id = QUuid::createUuid();
     offer.role = TransferRole::Push;
     offer.targetDir = targetDir;
     offer.conflict = policy;
-    offer.entries = expandLocalPaths(sourcePaths);
-    if (offer.entries.isEmpty()) {
-        emit log(QStringLiteral("没有可上传的文件"));
-        return {};
-    }
+    offer.entries = entries;
 
     TransferState state;
     state.id = offer.id;

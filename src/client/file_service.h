@@ -41,6 +41,11 @@ public:
     QUuid pushFiles(const QString& peerId, const QStringList& sourcePaths,
                     const QString& targetDir,
                     ConflictPolicy policy = ConflictPolicy::Ask);
+    // Like pushFiles, but the caller supplies relative paths so the destination
+    // name can differ from the source name (used by the path mapping table).
+    QUuid pushEntries(const QString& peerId, const QList<TransferEntry>& entries,
+                      const QString& targetDir,
+                      ConflictPolicy policy = ConflictPolicy::Ask);
     QUuid pullFiles(const QString& peerId, const QList<TransferEntry>& entries,
                     const QString& targetDir,
                     ConflictPolicy policy = ConflictPolicy::Ask);
