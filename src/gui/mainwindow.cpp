@@ -43,7 +43,8 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_connectButton, &QPushButton::clicked, this, &MainWindow::connectToServer);
     connect(m_disconnectButton, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
     connect(m_refreshButton, &QPushButton::clicked, this, &MainWindow::refreshPeers);
-    connect(m_peerTable, &QTableWidget::cellClicked, this, &MainWindow::selectPeer);
+    // A plain click only highlights the row; choosing a communication peer is
+    // an explicit action via the context menu ("与它通信").
     connect(m_peerTable, &QTableWidget::customContextMenuRequested,
             this, &MainWindow::showPeerContextMenu);
 
@@ -185,7 +186,9 @@ void MainWindow::buildUi()
 
     // Two instances of the same widget class; only the data source differs.
     auto* bottomSplit = new QSplitter(Qt::Horizontal, m_rootSplit);
-    bottomSplit->setHandleWidth(0);
+    // Visible, grabbable handle so the two browsers can be resized by dragging.
+    // setSizes below still starts them at an exact 1:1 split.
+    bottomSplit->setHandleWidth(5);
     m_bottomSplit = bottomSplit;
     m_localBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Local, &m_service, bottomSplit);
     m_remoteBrowser = new FileBrowserWidget(FileBrowserWidget::Mode::Remote, &m_service, bottomSplit);

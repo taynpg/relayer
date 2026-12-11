@@ -433,9 +433,13 @@ void FileBrowserWidget::onDoubleClicked(const QModelIndex& index)
 
 void FileBrowserWidget::onContextMenu(const QPoint& point)
 {
-    const int row = m_view->indexAt(point).row();
-    if (row >= 0)
-        m_view->selectRow(row);
+    // Preserve a multi-row selection: only select the clicked row when it is
+    // not already part of the selection. Otherwise right-clicking one of
+    // several selected files would collapse the selection to that single row
+    // and upload/download would act on just one file.
+    const QModelIndex index = m_view->indexAt(point);
+    if (index.isValid() && !m_view->selectionModel()->isSelected(index))
+        m_view->selectRow(index.row());
     m_contextMenu->exec(m_view->viewport()->mapToGlobal(point));
 }
 
