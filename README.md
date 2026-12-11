@@ -61,11 +61,11 @@ python Script/PackBuild.py --release --pack --yes
 
 ## 使用
 
-启动服务器（默认监听 `0.0.0.0:9123`，免认证）：
+启动服务器（无参数时默认监听 `0.0.0.0:9868`，免认证；提供 `--token` 才启用口令认证）：
 
 ```bash
-./relayerd
-./relayerd --host 127.0.0.1 --port 9123 --token mysecret   # 启用口令认证
+./relayerd                                                  # 0.0.0.0:9868，无认证
+./relayerd --host 127.0.0.1 --port 9868 --token mysecret    # 启用口令认证
 ```
 
 启动图形客户端：填写服务器、端口、ID（必填）与口令（服务器启用认证时才需要），点「连接」，在在线列表右键某个客户端选「与它通信」，随后在下方本地/远端浏览区进行拖放或右键操作。
@@ -73,7 +73,7 @@ python Script/PackBuild.py --release --pack --yes
 启动无人值守 Peer：
 
 ```bash
-./relayer-cli --host 127.0.0.1 --port 9123 --id backup-node --token mysecret
+./relayer-cli --host 127.0.0.1 --port 9868 --id backup-node --token mysecret
 ```
 
 `--id` 省略时会自动生成临时 ID。

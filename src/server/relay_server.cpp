@@ -33,6 +33,8 @@ bool RelayServer::start(const QHostAddress& address, quint16 port, QString* erro
     m_heartbeatTimer->start();
     emit log(QStringLiteral("relayerd listening on %1:%2")
                  .arg(serverAddress().toString(), QString::number(serverPort())));
+    emit log(m_token.isEmpty() ? QStringLiteral("authentication disabled (no --token)")
+                               : QStringLiteral("authentication enabled (--token required)"));
     return true;
 }
 
