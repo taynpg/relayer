@@ -564,6 +564,7 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
         targetColumn = sourceMode == QStringLiteral("remote") ? 4 : 3;
 
     int row = dropRow < 0 ? m_table->rowCount() : dropRow;
+    int dropped = 0;
     for (const QJsonValue& value : root.value(QStringLiteral("entries")).toArray()) {
         const QJsonObject item = value.toObject();
         const QString sourcePath = item.value(QStringLiteral("sourcePath")).toString();
@@ -581,26 +582,42 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
                                    ? QStringLiteral("File")
                                    : QFileInfo(name).suffix().toLower());
 
+        // Existing rows: only replace the directory column the drop landed on,
+        // leaving the file name / type / mark / peer untouched.
+        QTableWidgetItem* nameCell = m_table->item(row, 0);
+        const bool rowOccupied = nameCell && !nameCell->text().trimmed().isEmpty();
+
         m_table->blockSignals(true);
-        m_table->setItem(row, 0, new QTableWidgetItem(name));
-        m_table->setItem(row, 1, new QTableWidgetItem(isDir ? QStringLiteral("Dir")
-                                                            : QStringLiteral("File")));
-        m_table->setItem(row, 2, new QTableWidgetItem(mark));
-        m_table->setItem(row, targetColumn, new QTableWidgetItem(dirPart));
-        m_table->setItem(row, targetColumn == 3 ? 4 : 3,
-                         new QTableWidgetItem(QString()));
-        const QString peer = targetColumn == 4 && sourceMode == QStringLiteral("remote")
-                ? sourcePeer : QString();
-        m_table->setItem(row, 5, new QTableWidgetItem(peer));
+        if (rowOccupied) {
+            QTableWidgetItem* dirCell = m_table->item(row, targetColumn);
+            if (!dirCell) {
+                dirCell = new QTableWidgetItem();
+                m_table->setItem(row, targetColumn, dirCell);
+            }
+            dirCell->setText(dirPart);
+        } else {
+            m_table->setItem(row, 0, new QTableWidgetItem(name));
+            m_table->setItem(row, 1, new QTableWidgetItem(isDir ? QStringLiteral("Dir")
+                                                                : QStringLiteral("File")));
+            m_table->setItem(row, 2, new QTableWidgetItem(mark));
+            m_table->setItem(row, targetColumn, new QTableWidgetItem(dirPart));
+            m_table->setItem(row, targetColumn == 3 ? 4 : 3,
+                             new QTableWidgetItem(QString()));
+            const QString peer = targetColumn == 4 && sourceMode == QStringLiteral("remote")
+                    ? sourcePeer : QString();
+            m_table->setItem(row, 5, new QTableWidgetItem(peer));
+        }
         m_table->blockSignals(false);
-        makeReadOnly(row, 1); // type is derived, not user-editable
+        if (!rowOccupied)
+            makeReadOnly(row, 1); // type is derived, not user-editable
+        ++dropped;
         ++row;
     }
     m_dirty = true;
     rebuildTags();
     applyFilter();
     emit statusMessage(QStringLiteral("已从文件浏览拖入 %1 项到%2")
-                           .arg(root.value(QStringLiteral("entries")).toArray().size())
+                           .arg(dropped)
                            .arg(targetColumn == 3 ? QStringLiteral("本地目录")
                                                   : QStringLiteral("远端目录")));
 }
