@@ -37,6 +37,10 @@ public:
     explicit FileService(RelayClient* client, QObject* parent = nullptr);
     ~FileService() override;
 
+    // A second FileService sharing the same RelayClient acts as the receiving
+    // peer for self-transfers, so they use the exact same code path as a real
+    // peer transfer (including same-name conflict prompts).
+
     void listRemote(const QString& peerId, const QString& path, const QString& filter = {});
     void createRemoteDir(const QString& peerId, const QString& path);
     void renameRemote(const QString& peerId, const QString& from, const QString& to);
@@ -60,7 +64,7 @@ public:
 
     // Same-name policy comes from the local settings dialog, not from the
     // sender's offer. The CLI sets Overwrite to stay unattended.
-    void setConflictPolicy(ConflictPolicy policy) { m_conflictPolicy = policy; }
+    void setConflictPolicy(ConflictPolicy policy);
     ConflictPolicy conflictPolicy() const { return m_conflictPolicy; }
 
     static QList<FileEntry> listLocal(const QString& path, const QString& filter,
@@ -98,6 +102,10 @@ signals:
     void log(const QString& message);
 
 private:
+    // Internal constructor used for the loopback half; it never creates
+    // another peer, so only the top-level service owns one.
+    FileService(RelayClient* client, bool isLoopbackPeer, QObject* parent);
+
     struct TransferState {
         QUuid id;
         QString peerId;
@@ -112,7 +120,6 @@ private:
         bool awaitingOfferResponse = false;
         bool awaitingAccept = false;
         bool cancelled = false;
-        bool localCopy = false; // self-transfer: copy on this host, no network loopback
         ConflictPolicy conflict = ConflictPolicy::Ask;
         QFile* file = nullptr;
         QFile* sourceFile = nullptr; // source side of a local copy
@@ -120,8 +127,16 @@ private:
         // A conflict prompt pauses this transfer; later data chunks are held
         // until the user answers so no bytes are lost or written prematurely.
         bool awaitingConflict = false;
+        // FileEnd can arrive while a conflict prompt is still open; remember it
+        // and finish only after buffered chunks have been replayed.
+        bool endReceived = false;
+        bool endOk = true;
+        QString endError;
         QList<core::TransferData> pendingData;
         QSet<QString> skippedFiles;
+        // Paths the user explicitly approved in a single "overwrite" answer;
+        // replayed chunks for these must not trigger a second prompt.
+        QSet<QString> approvedOverwrites;
         QElapsedTimer timer;
     };
 
@@ -141,8 +156,6 @@ private:
 
     void startSending(const QUuid& id);
     void sendNextChunk(const QUuid& id);
-    void startLocalCopy(const QUuid& id);
-    void copyNextLocalChunk(const QUuid& id);
     void prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
     void createDirectories(const TransferState& state);
     void emitProgress(const TransferState& state);
@@ -154,6 +167,10 @@ private:
     bool isSelfTransfer(const QString& peerId) const;
 
     RelayClient* m_client;
+    // Receiving half of a self-transfer. It shares the client/sockets but owns
+    // its own transfer states, so one transfer id can have both a sender and a
+    // receiver in this process.
+    FileService* m_loopbackPeer = nullptr;
     QHash<QUuid, TransferState> m_transfers;
     ConflictPolicy m_conflictPolicy = ConflictPolicy::Ask;
 };

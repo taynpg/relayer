@@ -48,18 +48,67 @@ QString resolveRemotePath(const QString& path)
 {
     return path.isEmpty() ? QDir::homePath() : path;
 }
+
+// Only transfer frames are handed to the loopback peer; directory browsing
+// and path operations are answered by the primary service on both ends.
+bool isTransferMessage(PeerMessageType type)
+{
+    switch (type) {
+    case PeerMessageType::FileOffer:
+    case PeerMessageType::FileAccept:
+    case PeerMessageType::FileData:
+    case PeerMessageType::FileEnd:
+    case PeerMessageType::FileCancel:
+        return true;
+    default:
+        return false;
+    }
+}
 } // namespace
 
 FileService::FileService(RelayClient* client, QObject* parent)
+    : FileService(client, false, parent)
+{
+}
+
+FileService::FileService(RelayClient* client, bool isLoopbackPeer, QObject* parent)
     : QObject(parent)
     , m_client(client)
 {
+    if (!isLoopbackPeer && client) {
+        m_loopbackPeer = new FileService(client, true, this);
+        // The receiving half decides the same-name policy for an incoming
+        // transfer, so it must follow the same local setting.
+        connect(m_loopbackPeer, &FileService::conflictPrompt,
+                this, &FileService::conflictPrompt);
+        // The loopback half owns the receiving side; its completion and final
+        // per-file states are the ones callers care about for a self-transfer.
+        connect(m_loopbackPeer, &FileService::transferFinished,
+                this, [this](const QUuid& id, bool, const QString&) {
+                    // Drop the sender husk left behind by a self-transfer.
+                    if (auto sender = m_transfers.find(id); sender != m_transfers.end()) {
+                        closeFile(*sender);
+                        m_transfers.erase(sender);
+                    }
+                });
+        connect(m_loopbackPeer, &FileService::transferFinished,
+                this, &FileService::transferFinished);
+        connect(m_loopbackPeer, &FileService::transferFileState,
+                this, &FileService::transferFileState);
+    }
 }
 
 FileService::~FileService()
 {
     for (TransferState& state : m_transfers)
         closeFile(state);
+}
+
+void FileService::setConflictPolicy(ConflictPolicy policy)
+{
+    m_conflictPolicy = policy;
+    if (m_loopbackPeer)
+        m_loopbackPeer->setConflictPolicy(policy);
 }
 
 QList<FileEntry> FileService::listLocal(const QString& path, const QString& filter,
@@ -143,7 +192,14 @@ QList<TransferEntry> FileService::expandLocalPaths(const QStringList& paths)
 
 void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
 {
-    Q_UNUSED(channel)
+    // Frames a client sends to itself come back from the server with fromId
+    // rewritten to this client's id. Hand only transfer frames to the loopback
+    // half; the primary half ignores its own offers so each id has exactly one
+    // sender and one receiver, just like a real two-client transfer.
+    if (m_loopbackPeer && isSelfTransfer(envelope.fromId)
+        && isTransferMessage(envelope.type))
+        m_loopbackPeer->onEnvelopeReceived(envelope, channel);
+
     switch (envelope.type) {
     case PeerMessageType::ListDirRequest: {
         ListDirRequest request;
@@ -362,22 +418,12 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
     state.conflict = policy;
     state.totalBytes = totalSizeOf(offer.entries);
     state.timer.start();
-    state.localCopy = isSelfTransfer(peerId);
     m_transfers.insert(offer.id, state);
 
     emit transferCreated(offer.id, offer, true);
     announceFiles(state);
-    if (state.localCopy) {
-        // A single service cannot be both sender and receiver over the relay
-        // loopback. When the peer is this client, copy on disk instead.
-        emit log(QStringLiteral("自通信：本地复制 %1 个条目到 %2")
-                     .arg(offer.entries.size()).arg(targetDir));
-        emit transferAccepted(offer.id, true, {});
-        startLocalCopy(offer.id);
-    } else {
-        m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
-        scheduleAcceptFallback(offer.id);
-    }
+    m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
+    scheduleAcceptFallback(offer.id);
     return offer.id;
 }
 
@@ -393,34 +439,32 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
     offer.targetDir = targetDir;
     offer.conflict = policy;
     offer.entries = entries;
+    // For a self-pull the entries name local files. Fingerprint them here so
+    // the receiving half can run the same rough check as a network transfer.
+    if (isSelfTransfer(peerId)) {
+        for (TransferEntry& entry : offer.entries) {
+            if (!entry.isDir && !entry.sourcePath.isEmpty())
+                entry.fingerprint = quickFingerprint(entry.sourcePath);
+        }
+    }
 
     TransferState state;
     state.id = offer.id;
     state.peerId = peerId;
     state.targetDir = targetDir;
-    state.entries = entries;
+    state.entries = offer.entries;
     state.weAreSender = false;
     state.outgoing = true;
     state.awaitingAccept = true;
     state.conflict = policy;
-    state.totalBytes = totalSizeOf(entries);
+    state.totalBytes = totalSizeOf(offer.entries);
     state.timer.start();
-    state.localCopy = isSelfTransfer(peerId);
     m_transfers.insert(offer.id, state);
 
     emit transferCreated(offer.id, offer, true);
     announceFiles(state);
-    if (state.localCopy) {
-        // Downloading from ourselves: entries carry real local source paths,
-        // so copy them straight into targetDir without a network round trip.
-        emit log(QStringLiteral("自通信：本地下载 %1 个条目到 %2")
-                     .arg(entries.size()).arg(targetDir));
-        emit transferAccepted(offer.id, true, {});
-        startLocalCopy(offer.id);
-    } else {
-        m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
-        scheduleAcceptFallback(offer.id);
-    }
+    m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
+    scheduleAcceptFallback(offer.id);
     return offer.id;
 }
 
@@ -459,12 +503,11 @@ void FileService::acceptTransferLocally(const QUuid& id)
 void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
 {
     if (m_transfers.contains(offer.id)) {
-        // A local-copy self-transfer never sends an offer, so a loopback here
-        // is a stale/duplicate frame — ignore it and let the local copy run.
-        // Legacy loopback (no local copy) is accepted so it cannot stall.
-        TransferState& existing = m_transfers[offer.id];
-        if (existing.localCopy)
+        // Our own offer looped back from the server. The loopback peer owns
+        // the receiving half; ignoring it here keeps one state per side.
+        if (isSelfTransfer(peerId))
             return;
+        // A duplicate from a real peer: resolve it so the transfer cannot stall.
         acceptTransferLocally(offer.id);
         return;
     }
@@ -592,7 +635,10 @@ void FileService::sendNextChunk(const QUuid& id)
             // TCP connections do not preserve ordering relative to each other.
             m_client->sendTo(state.peerId, PeerMessageType::FileEnd,
                              msg::encode(end), Channel::Data);
-            finishTransfer(id, true, {});
+            // A self-transfer must not report completion before the loopback
+            // half has written the echoed chunks; its echoed FileEnd does that.
+            if (!isSelfTransfer(state.peerId))
+                finishTransfer(id, true, {});
             return;
         }
     }
@@ -629,96 +675,6 @@ void FileService::sendNextChunk(const QUuid& id)
     QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
 }
 
-// Self-transfer runs entirely on this host. Source paths in the entries are
-// real local paths (the "remote" browser was this machine), so we stream each
-// file to targetDir/relativePath using the same conflict policy and progress
-// signals as a network transfer, without bouncing a frame off the server.
-void FileService::startLocalCopy(const QUuid& id)
-{
-    auto it = m_transfers.find(id);
-    if (it == m_transfers.end() || !it->localCopy)
-        return;
-    it->currentIndex = 0;
-    it->fileOffset = 0;
-    createDirectories(*it);
-    QMetaObject::invokeMethod(this, [this, id]() { copyNextLocalChunk(id); },
-                              Qt::QueuedConnection);
-}
-
-void FileService::copyNextLocalChunk(const QUuid& id)
-{
-    auto it = m_transfers.find(id);
-    if (it == m_transfers.end() || it->cancelled || !it->localCopy)
-        return;
-    TransferState& state = *it;
-
-    if (!state.sourceFile || !state.sourceFile->isOpen()) {
-        delete state.sourceFile;
-        state.sourceFile = nullptr;
-        while (state.currentIndex < state.entries.size()) {
-            const TransferEntry& entry = state.entries.at(state.currentIndex);
-            if (entry.isDir) {
-                ++state.currentIndex;
-                continue;
-            }
-            auto* source = new QFile(entry.sourcePath);
-            if (!source->open(QIODevice::ReadOnly)) {
-                emit log(QStringLiteral("无法读取文件：%1").arg(entry.sourcePath));
-                emitFileState(id, entry.relativePath, TransferFileStatus::Failed, 0, entry.size);
-                delete source;
-                ++state.currentIndex;
-                continue;
-            }
-            state.sourceFile = source;
-            state.fileOffset = 0;
-            prepareOutputFile(state, entry.relativePath, 0);
-            if (!state.file) {
-                // Skipped (conflict policy) or rejected as an unsafe path.
-                emitFileState(id, entry.relativePath, TransferFileStatus::Skipped, 0, entry.size);
-                delete state.sourceFile;
-                state.sourceFile = nullptr;
-                closeFile(state);
-                ++state.currentIndex;
-                continue;
-            }
-            emitFileState(id, entry.relativePath, TransferFileStatus::Transferring, 0, entry.size);
-            break;
-        }
-        if (!state.sourceFile) {
-            finishTransfer(id, true, {});
-            return;
-        }
-    }
-
-    const QByteArray chunk = state.sourceFile->read(core::kChunkSize);
-    if (chunk.isEmpty()) {
-        const TransferEntry& doneEntry = state.entries.at(state.currentIndex);
-        emitFileState(id, doneEntry.relativePath, TransferFileStatus::Done,
-                      doneEntry.size, doneEntry.size);
-        delete state.sourceFile;
-        state.sourceFile = nullptr;
-        closeFile(state);
-        ++state.currentIndex;
-        QMetaObject::invokeMethod(this, [this, id]() { copyNextLocalChunk(id); },
-                                  Qt::QueuedConnection);
-        return;
-    }
-
-    if (state.file->write(chunk) != chunk.size()) {
-        emitFileState(id, state.currentRelativePath, TransferFileStatus::Failed,
-                      state.fileOffset, state.entries.at(state.currentIndex).size);
-        finishTransfer(id, false, QStringLiteral("写入文件失败"));
-        return;
-    }
-    state.fileOffset += static_cast<quint64>(chunk.size());
-    state.transferredBytes += static_cast<quint64>(chunk.size());
-    emitProgress(state);
-    emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
-                  state.fileOffset, state.entries.at(state.currentIndex).size);
-    QMetaObject::invokeMethod(this, [this, id]() { copyNextLocalChunk(id); },
-                              Qt::QueuedConnection);
-}
-
 void FileService::prepareOutputFile(TransferState& state, const QString& relativePath,
                                     quint64 offset)
 {
@@ -742,7 +698,8 @@ void FileService::prepareOutputFile(TransferState& state, const QString& relativ
     if (state.conflict == ConflictPolicy::Skip && exists)
         return;
 
-    if (state.conflict == ConflictPolicy::Ask && exists && !state.localCopy) {
+    if (state.conflict == ConflictPolicy::Ask && exists
+        && !state.approvedOverwrites.contains(relativePath)) {
         // Rough check: compare the sender's size/first-64KiB fingerprint with
         // the file already on disk. The prompt shows whether they probably
         // match; the user still decides what to do about it.
@@ -812,8 +769,12 @@ void FileService::handleData(const QString& peerId, const TransferData& data)
 void FileService::resolveConflict(const QUuid& id, ConflictDecision decision)
 {
     auto it = m_transfers.find(id);
-    if (it == m_transfers.end() || !it->awaitingConflict)
+    if (it == m_transfers.end() || !it->awaitingConflict) {
+        // A self-transfer's prompt belongs to the loopback half.
+        if (m_loopbackPeer)
+            m_loopbackPeer->resolveConflict(id, decision);
         return;
+    }
     TransferState& state = *it;
     const QString promptedPath = state.currentRelativePath;
     state.awaitingConflict = false;
@@ -824,7 +785,9 @@ void FileService::resolveConflict(const QUuid& id, ConflictDecision decision)
         cancelTransfer(id, QStringLiteral("用户取消同名冲突"));
         return;
     }
-    if (decision == ConflictDecision::OverwriteAll)
+    if (decision == ConflictDecision::Overwrite)
+        state.approvedOverwrites.insert(promptedPath);
+    else if (decision == ConflictDecision::OverwriteAll)
         state.conflict = ConflictPolicy::Overwrite;
     else if (decision == ConflictDecision::SkipAll)
         state.conflict = ConflictPolicy::Skip;
@@ -841,6 +804,12 @@ void FileService::resolveConflict(const QUuid& id, ConflictDecision decision)
         if (skip && data.relativePath == promptedPath)
             continue;
         processData(state, data);
+    }
+    // Replaying may open another prompt for a later file. Finish only when all
+    // buffered data is written and no new conflict is waiting.
+    if (state.endReceived && !state.awaitingConflict && state.pendingData.isEmpty()) {
+        state.endReceived = false;
+        finishTransfer(id, state.endOk, state.endError);
     }
 }
 
@@ -894,6 +863,17 @@ void FileService::handleEnd(const QString& peerId, const TransferEnd& end)
     auto it = m_transfers.find(end.id);
     if (it == m_transfers.end())
         return;
+    if (it->awaitingConflict) {
+        it->endReceived = true;
+        it->endOk = end.ok;
+        it->endError = end.error;
+        return;
+    }
+    // On a self-transfer this FileEnd is our own echo. The receiving half
+    // finishes after the last chunk is written; finishing here would report
+    // success before the file is on disk.
+    if (it->weAreSender && isSelfTransfer(peerId))
+        return;
     finishTransfer(end.id, end.ok, end.error);
 }
 
@@ -904,6 +884,10 @@ void FileService::handleCancel(const QString& peerId, const TransferCancel& canc
     if (it == m_transfers.end())
         return;
     it->cancelled = true;
+    // The echoed cancel reaches the loopback half as well; only that half
+    // reports completion for a self-transfer.
+    if (it->weAreSender && isSelfTransfer(peerId))
+        return;
     finishTransfer(cancel.id, false,
                    cancel.reason.isEmpty() ? QStringLiteral("传输已取消") : cancel.reason);
 }

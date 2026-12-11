@@ -32,6 +32,7 @@ private slots:
     void serverWithoutTokenAcceptsClients();
     void clientCanRelayToItself();
     void selfTransferCopiesFileLocally();
+    void selfTransferPromptsOnSameName();
     void transferReportsPerFileStates();
 
 private:
@@ -480,6 +481,55 @@ void TestIntegration::selfTransferCopiesFileLocally()
     QVERIFY(waitFor(finished));
     QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
     QFile copied(target.path() + QStringLiteral("/big.bin"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), payload);
+}
+
+void TestIntegration::selfTransferPromptsOnSameName()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("self-ask"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+    QCOMPARE(service.conflictPolicy(), ConflictPolicy::Ask);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(128 * 1024, char('N'));
+    QFile src(source.path() + QStringLiteral("/same.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QFile existing(target.path() + QStringLiteral("/same.bin"));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QCOMPARE(existing.write(QByteArray(8, char('O'))), qint64(8));
+    existing.close();
+
+    QSignalSpy prompt(&service, &FileService::conflictPrompt);
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("self-ask"), { source.path() + QStringLiteral("/same.bin") },
+        target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    QCOMPARE(prompt.at(0).at(1).toString(), QStringLiteral("same.bin"));
+    QCOMPARE(prompt.at(0).at(2).toString().isEmpty(), false); // incoming fingerprint
+    QCOMPARE(prompt.at(0).at(4).toString().isEmpty(), false); // existing fingerprint
+
+    service.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+    QFile copied(target.path() + QStringLiteral("/same.bin"));
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), payload);
 }
