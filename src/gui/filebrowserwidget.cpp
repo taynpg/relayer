@@ -239,6 +239,9 @@ void FileBrowserWidget::buildUi()
     m_contextMenu->addSeparator();
     m_contextMenu->addAction(QStringLiteral("详细信息"), this, &FileBrowserWidget::onDetails);
     m_contextMenu->addSeparator();
+    m_contextMenu->addAction(QStringLiteral("SHA256 校验"), this, &FileBrowserWidget::onSha256);
+    m_contextMenu->addAction(QStringLiteral("压缩目录"), this, &FileBrowserWidget::onCompress);
+    m_contextMenu->addSeparator();
     m_contextMenu->addAction(m_mode == Mode::Local ? QStringLiteral("上传到远端")
                                                    : QStringLiteral("下载到本地"),
                              this, m_mode == Mode::Local ? &FileBrowserWidget::onUpload
@@ -475,6 +478,42 @@ void FileBrowserWidget::onDownload()
     const QList<core::TransferEntry> entries = selectedTransferEntries();
     if (!entries.isEmpty())
         emit downloadRequested(entries);
+}
+
+void FileBrowserWidget::onSha256()
+{
+    const int row = selectedRow();
+    if (row < 0)
+        return;
+    const core::FileEntry entry = entryAtRow(row);
+    if (entry.isDir) {
+        emit statusMessage(QStringLiteral("SHA256 校验请选择文件"));
+        return;
+    }
+    const QString peer = m_mode == Mode::Local ? QString() : m_peerId;
+    if (m_mode == Mode::Remote && peer.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择通信对象"));
+        return;
+    }
+    emit taskRequested(core::TaskKind::Sha256, fullPath(entry.name), peer);
+}
+
+void FileBrowserWidget::onCompress()
+{
+    const int row = selectedRow();
+    if (row < 0)
+        return;
+    const core::FileEntry entry = entryAtRow(row);
+    if (!entry.isDir) {
+        emit statusMessage(QStringLiteral("压缩任务请选择文件夹"));
+        return;
+    }
+    const QString peer = m_mode == Mode::Local ? QString() : m_peerId;
+    if (m_mode == Mode::Remote && peer.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择通信对象"));
+        return;
+    }
+    emit taskRequested(core::TaskKind::CompressDir, fullPath(entry.name), peer);
 }
 
 void FileBrowserWidget::onRemoteListed(const QString& peerId, const QString& path, bool ok,

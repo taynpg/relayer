@@ -176,6 +176,17 @@ void MainWindow::buildUi()
             this, &MainWindow::onUploadRequested);
     connect(m_remoteBrowser, &FileBrowserWidget::downloadRequested,
             this, &MainWindow::onDownloadRequested);
+
+    // Both browsers feed the same task panel; an empty peer id means local.
+    auto startTask = [this](core::TaskKind kind, const QString& path,
+                            const QString& peerId) {
+        if (kind == core::TaskKind::Sha256)
+            m_taskService.requestSha256(path, peerId);
+        else
+            m_taskService.requestCompress(path, {}, peerId);
+    };
+    connect(m_localBrowser, &FileBrowserWidget::taskRequested, this, startTask);
+    connect(m_remoteBrowser, &FileBrowserWidget::taskRequested, this, startTask);
 }
 
 void MainWindow::loadSettings()
@@ -258,7 +269,6 @@ void MainWindow::selectPeer(int row, int)
     m_targetLabel->setText(QStringLiteral("当前通信对象：%1").arg(m_targetId));
     m_remoteBrowser->setPeerId(m_targetId);
     m_mappingWidget->setFallbackPeerId(m_targetId);
-    m_taskWidget->setFallbackPeerId(m_targetId);
     updateControls();
 }
 
@@ -296,7 +306,6 @@ void MainWindow::onPeerListChanged(const QList<PeerInfo>& peers)
             m_targetLabel->setText(QStringLiteral("当前通信对象：未选择"));
             m_remoteBrowser->setPeerId({});
             m_mappingWidget->setFallbackPeerId({});
-            m_taskWidget->setFallbackPeerId({});
         }
     }
     appendLog(QStringLiteral("在线客户端 %1 个").arg(peers.size()));

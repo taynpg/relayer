@@ -26,6 +26,7 @@ private slots:
     void peerListUpdatesOnDisconnect();
     void fileServiceListsPushAndPull();
     void remoteSha256Task();
+    void localSha256Task();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -291,7 +292,7 @@ void TestIntegration::remoteSha256Task()
     QCOMPARE(file.write(payload), qint64(payload.size()));
     file.close();
 
-    const QUuid id = taskA.requestSha256(QStringLiteral("B"), path);
+    const QUuid id = taskA.requestSha256(path, QStringLiteral("B"));
     QVERIFY(!id.isNull());
     QVERIFY(waitUntil([&]() {
         const auto records = taskA.records();
@@ -307,6 +308,35 @@ void TestIntegration::remoteSha256Task()
 
     a.disconnectFromServer();
     b.disconnectFromServer();
+}
+
+void TestIntegration::localSha256Task()
+{
+    // No relay client at all: a local task must work without a connection.
+    TaskService service(nullptr);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray payload = QByteArray::fromHex("deadbeefcafebabe0011223344556677");
+    const QString path = dir.path() + QStringLiteral("/local.bin");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    const QUuid id = service.requestSha256(path);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto records = service.records();
+        auto it = records.find(id);
+        return it != records.end() && it->finished;
+    }));
+
+    const TaskService::Record result = service.records().value(id);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QVERIFY(result.peerId.isEmpty());
+    QCOMPARE(result.result,
+             QString::fromUtf8(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()));
 }
 
 QTEST_MAIN(TestIntegration)

@@ -71,6 +71,9 @@ signals:
     void statusMessage(const QString& message);
     void uploadRequested(const QStringList& sourcePaths);
     void downloadRequested(const QList<core::TransferEntry>& entries);
+    // peerId is empty for a local task, otherwise it runs on that peer.
+    void taskRequested(core::TaskKind kind, const QString& path,
+                       const QString& peerId);
 
 private slots:
     void onVisit();
@@ -84,6 +87,8 @@ private slots:
     void onDetails();
     void onUpload();
     void onDownload();
+    void onSha256();
+    void onCompress();
     void onRemoteListed(const QString& peerId, const QString& path, bool ok,
                         const QString& error, const QList<core::FileEntry>& entries);
     void onPathOperationDone(const QString& peerId, core::PeerMessageType type,

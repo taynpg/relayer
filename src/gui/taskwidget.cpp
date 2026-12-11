@@ -3,9 +3,7 @@
 #include <QAbstractItemView>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QInputDialog>
 #include <QLabel>
-#include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTableWidget>
@@ -19,10 +17,10 @@ TaskWidget::TaskWidget(client::TaskService* service, QWidget* parent)
 {
     auto* root = new QVBoxLayout(this);
     root->addWidget(new QLabel(QStringLiteral(
-        "任务在对方机器上异步执行，结果回来后在此显示；双击一行查看详情。"), this));
+        "本地与远端的耗时任务都在此跟踪；从文件浏览控件的右键菜单发起，双击查看详情。"), this));
 
     m_table = new QTableWidget(0, 7, this);
-    m_table->setHorizontalHeaderLabels({ QStringLiteral("任务"), QStringLiteral("对方"),
+    m_table->setHorizontalHeaderLabels({ QStringLiteral("任务"), QStringLiteral("执行端"),
                                          QStringLiteral("类型"), QStringLiteral("路径"),
                                          QStringLiteral("状态"), QStringLiteral("耗时"),
                                          QStringLiteral("结果") });
@@ -40,17 +38,11 @@ TaskWidget::TaskWidget(client::TaskService* service, QWidget* parent)
     root->addWidget(m_table, 1);
 
     auto* actions = new QHBoxLayout();
-    auto* shaButton = new QPushButton(QStringLiteral("SHA256 校验"), this);
-    auto* compressButton = new QPushButton(QStringLiteral("压缩目录"), this);
     m_refreshButton = new QPushButton(QStringLiteral("刷新状态"), this);
-    actions->addWidget(shaButton);
-    actions->addWidget(compressButton);
     actions->addStretch(1);
     actions->addWidget(m_refreshButton);
     root->addLayout(actions);
 
-    connect(shaButton, &QPushButton::clicked, this, &TaskWidget::requestSha256);
-    connect(compressButton, &QPushButton::clicked, this, &TaskWidget::requestCompress);
     connect(m_refreshButton, &QPushButton::clicked, this, [this]() {
         const auto records = m_service->records();
         for (auto it = records.cbegin(); it != records.cend(); ++it) {
@@ -63,30 +55,6 @@ TaskWidget::TaskWidget(client::TaskService* service, QWidget* parent)
     connect(m_service, &client::TaskService::taskUpdated, this, &TaskWidget::onTaskFinished);
 }
 
-void TaskWidget::requestSha256()
-{
-    const QString path = QInputDialog::getText(
-        this, QStringLiteral("SHA256 校验"),
-        QStringLiteral("对方机器上的文件路径："), QLineEdit::Normal).trimmed();
-    if (path.isEmpty() || m_fallbackPeerId.isEmpty()) {
-        emit statusMessage(QStringLiteral("请先选择通信对象并填写路径"));
-        return;
-    }
-    m_service->requestSha256(m_fallbackPeerId, path);
-}
-
-void TaskWidget::requestCompress()
-{
-    const QString path = QInputDialog::getText(
-        this, QStringLiteral("压缩目录"),
-        QStringLiteral("对方机器上的目录路径："), QLineEdit::Normal).trimmed();
-    if (path.isEmpty() || m_fallbackPeerId.isEmpty()) {
-        emit statusMessage(QStringLiteral("请先选择通信对象并填写路径"));
-        return;
-    }
-    m_service->requestCompress(m_fallbackPeerId, path);
-}
-
 void TaskWidget::onTaskCreated(const QUuid& id, const QString& peerId, TaskKind kind,
                                const QString& path)
 {
@@ -95,7 +63,8 @@ void TaskWidget::onTaskCreated(const QUuid& id, const QString& peerId, TaskKind 
     const QString shortId = id.toString(QUuid::WithoutBraces).left(8);
     const QString type = kind == TaskKind::Sha256 ? QStringLiteral("SHA256")
                                                   : QStringLiteral("压缩目录");
-    const QList<QString> values { shortId, peerId, type, path,
+    const QString executor = peerId.isEmpty() ? QStringLiteral("本地") : peerId;
+    const QList<QString> values { shortId, executor, type, path,
                                   QStringLiteral("执行中"), QStringLiteral("-"),
                                   QStringLiteral("-") };
     for (int column = 0; column < values.size(); ++column) {
@@ -109,7 +78,6 @@ void TaskWidget::onTaskCreated(const QUuid& id, const QString& peerId, TaskKind 
 void TaskWidget::onTaskFinished(const QUuid& id, bool ok, const QString& resultOrError,
                                 quint64 elapsedMs)
 {
-    const QString shortId = id.toString(QUuid::WithoutBraces).left(8);
     for (int row = 0; row < m_table->rowCount(); ++row) {
         QTableWidgetItem* item = m_table->item(row, 0);
         if (!item || item->data(Qt::UserRole).toUuid() != id)
@@ -119,7 +87,6 @@ void TaskWidget::onTaskFinished(const QUuid& id, bool ok, const QString& resultO
         m_table->item(row, 6)->setText(resultOrError);
         return;
     }
-    Q_UNUSED(shortId)
 }
 
 void TaskWidget::showResult(int row, int)

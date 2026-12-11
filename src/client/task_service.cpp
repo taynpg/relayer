@@ -107,7 +107,7 @@ TaskService::Record& TaskService::createRecord(const QString& peerId, TaskKind k
 QUuid TaskService::submit(const QString& peerId, TaskKind kind, const QString& path,
                           const QString& options)
 {
-    if (peerId.isEmpty() || path.isEmpty())
+    if (path.isEmpty())
         return {};
 
     Record& record = createRecord(peerId, kind, path);
@@ -116,8 +116,11 @@ QUuid TaskService::submit(const QString& peerId, TaskKind kind, const QString& p
     request.kind = kind;
     request.path = path;
     request.options = options;
-    if (!m_client->sendTo(peerId, PeerMessageType::TaskRequest,
-                          msg::encode(request), Channel::Control)) {
+
+    if (peerId.isEmpty()) {
+        executeLocally({}, request);
+    } else if (!m_client->sendTo(peerId, PeerMessageType::TaskRequest,
+                                 msg::encode(request), Channel::Control)) {
         record.finished = true;
         record.error = QStringLiteral("任务请求发送失败");
         emit taskUpdated(record.id, false, record.error, 0);
@@ -125,13 +128,13 @@ QUuid TaskService::submit(const QString& peerId, TaskKind kind, const QString& p
     return record.id;
 }
 
-QUuid TaskService::requestSha256(const QString& peerId, const QString& path)
+QUuid TaskService::requestSha256(const QString& path, const QString& peerId)
 {
     return submit(peerId, TaskKind::Sha256, path, {});
 }
 
-QUuid TaskService::requestCompress(const QString& peerId, const QString& path,
-                                   const QString& options)
+QUuid TaskService::requestCompress(const QString& path, const QString& options,
+                                   const QString& peerId)
 {
     return submit(peerId, TaskKind::CompressDir, path, options);
 }
@@ -163,28 +166,45 @@ void TaskService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
     }
 }
 
-void TaskService::handleRequest(const QString& peerId, const TaskRequest& request)
+void TaskService::executeLocally(const QString& targetPeer, const TaskRequest& request)
 {
-    auto* runner = new TaskRunner(peerId, request);
+    auto* runner = new TaskRunner(targetPeer, request);
     connect(runner, &TaskRunner::completed, this,
             [this](const QString& target, const QUuid& id, bool ok,
                    const QString& result, quint64 elapsedMs) {
-                TaskResponse response;
-                response.id = id;
-                response.ok = ok;
-                if (ok)
-                    response.result = result.toUtf8();
-                else
-                    response.error = result;
-                response.elapsedMs = elapsedMs;
-                m_client->sendTo(target, PeerMessageType::TaskResponse,
-                                 msg::encode(response), Channel::Control);
-                emit log(QStringLiteral("任务 %1 已回送结果给 %2（%3）")
-                             .arg(id.toString(QUuid::WithoutBraces), target,
-                                  ok ? QStringLiteral("成功") : QStringLiteral("失败")));
+                if (!target.isEmpty()) {
+                    TaskResponse response;
+                    response.id = id;
+                    response.ok = ok;
+                    if (ok)
+                        response.result = result.toUtf8();
+                    else
+                        response.error = result;
+                    response.elapsedMs = elapsedMs;
+                    m_client->sendTo(target, PeerMessageType::TaskResponse,
+                                     msg::encode(response), Channel::Control);
+                    emit log(QStringLiteral("任务 %1 已回送结果给 %2（%3）")
+                                 .arg(id.toString(QUuid::WithoutBraces), target,
+                                      ok ? QStringLiteral("成功") : QStringLiteral("失败")));
+                } else {
+                    auto it = m_records.find(id);
+                    if (it != m_records.end() && !it->finished) {
+                        it->finished = true;
+                        it->ok = ok;
+                        it->result = ok ? result : QString();
+                        it->error = ok ? QString() : result;
+                        it->elapsedMs = elapsedMs;
+                        emit taskUpdated(id, ok, result, elapsedMs);
+                    }
+                }
             },
             Qt::QueuedConnection);
     QThreadPool::globalInstance()->start(runner);
+}
+
+void TaskService::handleRequest(const QString& peerId, const TaskRequest& request)
+{
+    executeLocally(peerId, request);
     emit log(QStringLiteral("收到 %1 的任务请求：%2，%3")
                  .arg(peerId, taskKindName(request.kind), request.path));
 }

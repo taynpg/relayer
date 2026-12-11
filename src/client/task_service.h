@@ -24,9 +24,11 @@ public:
     explicit TaskService(RelayClient* client, QObject* parent = nullptr);
     ~TaskService() override;
 
-    QUuid requestSha256(const QString& peerId, const QString& path);
-    QUuid requestCompress(const QString& peerId, const QString& path,
-                          const QString& options = {});
+    // An empty peerId means the task runs on this machine; a non-empty id
+    // sends the request to that peer. Both kinds are tracked in records().
+    QUuid requestSha256(const QString& path, const QString& peerId = {});
+    QUuid requestCompress(const QString& path, const QString& options = {},
+                          const QString& peerId = {});
 
     struct Record {
         QUuid id;
@@ -56,6 +58,7 @@ private:
     Record& createRecord(const QString& peerId, TaskKind kind, const QString& path);
     QUuid submit(const QString& peerId, TaskKind kind, const QString& path,
                  const QString& options);
+    void executeLocally(const QString& targetPeer, const core::TaskRequest& request);
     void handleRequest(const QString& peerId, const core::TaskRequest& request);
     void handleResponse(const core::TaskResponse& response);
 

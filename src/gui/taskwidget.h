@@ -20,14 +20,10 @@ class TaskWidget : public QWidget
 public:
     explicit TaskWidget(client::TaskService* service, QWidget* parent = nullptr);
 
-    void setFallbackPeerId(const QString& id) { m_fallbackPeerId = id; }
-
 signals:
     void statusMessage(const QString& message);
 
 private slots:
-    void requestSha256();
-    void requestCompress();
     void showResult(int row, int column);
     void onTaskCreated(const QUuid& id, const QString& peerId, TaskKind kind,
                        const QString& path);
@@ -36,7 +32,6 @@ private slots:
 
 private:
     client::TaskService* m_service;
-    QString m_fallbackPeerId;
     QTableWidget* m_table = nullptr;
     QPushButton* m_refreshButton = nullptr;
 };
