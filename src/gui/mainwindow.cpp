@@ -207,6 +207,16 @@ void MainWindow::buildUi()
     bottomSplit->setStretchFactor(1, 1);
     bottomSplit->setSizes({ 100000, 100000 });
 
+    // "访问目录" actions in the mapping table drive the sibling browsers.
+    connect(m_mappingWidget, &MappingWidget::exploreLocal,
+            m_localBrowser, &FileBrowserWidget::navigateTo);
+    connect(m_mappingWidget, &MappingWidget::exploreRemote, this,
+            [this](const QString& path, const QString& peerId) {
+                if (!peerId.isEmpty() && peerId != m_remoteBrowser->peerId())
+                    m_remoteBrowser->setPeerId(peerId);
+                m_remoteBrowser->navigateTo(path);
+            });
+
     m_rootSplit->addWidget(topSplit);
     m_rootSplit->addWidget(bottomSplit);
     // Bottom file browsers take 2/3 of the height; top takes 1/3.

@@ -3,11 +3,17 @@
 #include "platform.h"
 
 #include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileInfo>
 #include <QGroupBox>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -18,17 +24,81 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPushButton>
+#include <QSet>
 #include <QSettings>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 namespace relayer::gui {
 namespace {
+
+// Same MIME type the file browsers put on their drags; shared by literal to
+// avoid a cross-module dependency.
+constexpr char kMappingDragMime[] = "application/x-relayer-files";
+
+// Table that accepts drops from the sibling file browsers. The actual row
+// filling is delegated back to MappingWidget, which knows the column layout.
+class MappingTable : public QTableWidget
+{
+    Q_OBJECT
+
+public:
+    explicit MappingTable(QWidget* parent = nullptr) : QTableWidget(parent)
+    {
+        setAcceptDrops(true);
+        setSelectionBehavior(QAbstractItemView::SelectRows);
+        setSelectionMode(QAbstractItemView::ExtendedSelection);
+        setEditTriggers(QAbstractItemView::DoubleClicked
+                        | QAbstractItemView::EditKeyPressed);
+        setContextMenuPolicy(Qt::CustomContextMenu);
+    }
+
+signals:
+    void filesDropped(int row, int column, const QMimeData* mime);
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(QString::fromLatin1(kMappingDragMime)))
+            event->acceptProposedAction();
+        else
+            QTableWidget::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(QString::fromLatin1(kMappingDragMime)))
+            event->acceptProposedAction();
+        else
+            QTableWidget::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (!event->mimeData()->hasFormat(QString::fromLatin1(kMappingDragMime))) {
+            QTableWidget::dropEvent(event);
+            return;
+        }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        const QPoint pos = event->position().toPoint();
+#else
+        const QPoint pos = event->pos();
+#endif
+        const int row = rowAt(pos.y());
+        const int column = columnAt(pos.x());
+        emit filesDropped(row, column, event->mimeData());
+        event->acceptProposedAction();
+    }
+};
 
 QString settingsPath()
 {
@@ -140,14 +210,12 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     tagGroup->setMaximumWidth(170);
     body->addWidget(tagGroup);
 
-    m_table = new QTableWidget(0, 6, this);
+    auto* dropTable = new MappingTable(this);
+    m_table = dropTable;
+    m_table->setColumnCount(6);
     m_table->setHorizontalHeaderLabels({ QStringLiteral("文件名"), QStringLiteral("类型"),
                                          QStringLiteral("标记"), QStringLiteral("本地目录"),
                                          QStringLiteral("远端目录"), QStringLiteral("远端ID") });
-    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_table->setEditTriggers(QAbstractItemView::DoubleClicked
-                             | QAbstractItemView::EditKeyPressed);
     m_table->verticalHeader()->setVisible(false);
     // relayFile column policy: short columns are Fixed (not draggable), the
     // two directory columns are Stretch so they share the remaining width and
@@ -191,6 +259,10 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     connect(uploadButton, &QPushButton::clicked, this, &MappingWidget::uploadSelected);
     connect(downloadButton, &QPushButton::clicked, this, &MappingWidget::downloadSelected);
     connect(m_table, &QTableWidget::cellChanged, this, &MappingWidget::onCellChanged);
+    connect(m_table, &QTableWidget::customContextMenuRequested,
+            this, &MappingWidget::onTableContextMenu);
+    connect(dropTable, &MappingTable::filesDropped,
+            this, &MappingWidget::fillDroppedEntries);
 
     loadProfiles();
 }
@@ -381,6 +453,7 @@ void MappingWidget::setTableEntries(const QList<MappingEntry>& entries)
                                    entry.remotePath, entry.remoteId };
         for (int column = 0; column < values.size(); ++column)
             m_table->setItem(row, column, new QTableWidgetItem(values.at(column)));
+        makeReadOnly(row, 1); // type column
     }
     m_table->blockSignals(false);
 }
@@ -467,6 +540,71 @@ void MappingWidget::onCellChanged(int, int)
     m_dirty = true;
 }
 
+void MappingWidget::makeReadOnly(int row, int column)
+{
+    QTableWidgetItem* item = m_table->item(row, column);
+    if (!item)
+        return;
+    item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+}
+
+void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeData* mime)
+{
+    if (!mime)
+        return;
+    const QJsonObject root = QJsonDocument::fromJson(
+        mime->data(QString::fromLatin1(kMappingDragMime))).object();
+    const QString sourceMode = root.value(QStringLiteral("sourceMode")).toString();
+    const QString sourcePeer = root.value(QStringLiteral("sourcePeer")).toString();
+
+    // Column 3 = 本地目录, column 4 = 远端目录. A drop on either column fills
+    // that column; a drop elsewhere follows the drag source's mode.
+    int targetColumn = dropColumn;
+    if (targetColumn != 3 && targetColumn != 4)
+        targetColumn = sourceMode == QStringLiteral("remote") ? 4 : 3;
+
+    int row = dropRow < 0 ? m_table->rowCount() : dropRow;
+    for (const QJsonValue& value : root.value(QStringLiteral("entries")).toArray()) {
+        const QJsonObject item = value.toObject();
+        const QString sourcePath = item.value(QStringLiteral("sourcePath")).toString();
+        const bool isDir = item.value(QStringLiteral("isDir")).toBool();
+        if (sourcePath.isEmpty())
+            continue;
+
+        while (row >= m_table->rowCount())
+            m_table->insertRow(m_table->rowCount());
+
+        const QString name = fileNamePart(sourcePath);
+        const QString dirPart = isDir ? sourcePath : parentPathPart(sourcePath);
+        const QString mark = isDir ? QStringLiteral("Dir") :
+                              (QFileInfo(name).suffix().isEmpty()
+                                   ? QStringLiteral("File")
+                                   : QFileInfo(name).suffix().toLower());
+
+        m_table->blockSignals(true);
+        m_table->setItem(row, 0, new QTableWidgetItem(name));
+        m_table->setItem(row, 1, new QTableWidgetItem(isDir ? QStringLiteral("Dir")
+                                                            : QStringLiteral("File")));
+        m_table->setItem(row, 2, new QTableWidgetItem(mark));
+        m_table->setItem(row, targetColumn, new QTableWidgetItem(dirPart));
+        m_table->setItem(row, targetColumn == 3 ? 4 : 3,
+                         new QTableWidgetItem(QString()));
+        const QString peer = targetColumn == 4 && sourceMode == QStringLiteral("remote")
+                ? sourcePeer : QString();
+        m_table->setItem(row, 5, new QTableWidgetItem(peer));
+        m_table->blockSignals(false);
+        makeReadOnly(row, 1); // type is derived, not user-editable
+        ++row;
+    }
+    m_dirty = true;
+    rebuildTags();
+    applyFilter();
+    emit statusMessage(QStringLiteral("已从文件浏览拖入 %1 项到%2")
+                           .arg(root.value(QStringLiteral("entries")).toArray().size())
+                           .arg(targetColumn == 3 ? QStringLiteral("本地目录")
+                                                  : QStringLiteral("远端目录")));
+}
+
 void MappingWidget::addRow()
 {
     m_table->blockSignals(true);
@@ -476,6 +614,7 @@ void MappingWidget::addRow()
     for (int column = 0; column < values.size(); ++column)
         m_table->setItem(row, column, new QTableWidgetItem(values.at(column)));
     m_table->blockSignals(false);
+    makeReadOnly(row, 1);
     m_dirty = true;
     m_table->setCurrentCell(row, 0);
 }
@@ -620,6 +759,127 @@ void MappingWidget::collectRemoteTree(const QString& peerId, const QString& remo
                 m_service->pullFiles(peerId, entries, localDir, ConflictPolicy::Overwrite);
             });
     expander->start();
+}
+
+void MappingWidget::onTableContextMenu(const QPoint& point)
+{
+    const int clickedRow = m_table->indexAt(point).row();
+    if (clickedRow >= 0 && m_table->currentRow() != clickedRow)
+        m_table->setCurrentCell(clickedRow, m_table->currentColumn());
+
+    const QList<QTableWidgetItem*> selected = m_table->selectedItems();
+    const bool hasSelection = !selected.isEmpty();
+
+    QMenu menu(m_table);
+    QAction* upload = menu.addAction(QStringLiteral("上传选中"));
+    QAction* download = menu.addAction(QStringLiteral("下载选中"));
+    menu.addSeparator();
+    QAction* newRow = menu.addAction(QStringLiteral("新行"));
+    QAction* deleteRows = menu.addAction(QStringLiteral("删除选中行"));
+    QAction* openLocal = menu.addAction(QStringLiteral("打开本地所在目录"));
+    QAction* gotoLocal = menu.addAction(QStringLiteral("在文件浏览中访问本地目录"));
+    QAction* gotoRemote = menu.addAction(QStringLiteral("在文件浏览中访问远端目录"));
+
+    // Batch fill is only meaningful when more than one row is selected.
+    QHash<QAction*, int> fillActions;
+    QSet<int> selectedRows;
+    for (QTableWidgetItem* item : selected)
+        selectedRows.insert(item->row());
+    if (selectedRows.size() > 1) {
+        QMenu* fillMenu = menu.addMenu(QStringLiteral("批量填充列"));
+        struct Column { int index; const char* label; };
+        const QList<Column> columns {
+            { 0, "文件名" }, { 2, "标记" }, { 3, "本地目录" },
+            { 4, "远端目录" }, { 5, "远端ID" },
+        };
+        for (const Column& column : columns) {
+            QAction* action = fillMenu->addAction(
+                QString::fromUtf8(column.label));
+            fillActions.insert(action, column.index);
+        }
+    }
+
+    QAction* chosen = menu.exec(m_table->viewport()->mapToGlobal(point));
+    if (!chosen)
+        return;
+
+    if (chosen == upload) {
+        uploadSelected();
+        return;
+    }
+    if (chosen == download) {
+        downloadSelected();
+        return;
+    }
+    if (chosen == newRow) {
+        addRow();
+        return;
+    }
+    if (chosen == deleteRows) {
+        if (!hasSelection)
+            return;
+        m_table->blockSignals(true);
+        for (int row = m_table->rowCount() - 1; row >= 0; --row) {
+            if (selectedRows.contains(row))
+                m_table->removeRow(row);
+        }
+        m_table->blockSignals(false);
+        m_dirty = true;
+        rebuildTags();
+        applyFilter();
+        emit statusMessage(QStringLiteral("已删除 %1 行").arg(selectedRows.size()));
+        return;
+    }
+    if (chosen == openLocal) {
+        const int row = m_table->currentRow();
+        QTableWidgetItem* item = row >= 0 ? m_table->item(row, 3) : nullptr;
+        if (!item || item->text().trimmed().isEmpty())
+            return;
+        const QString path = item->text().trimmed();
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+        return;
+    }
+    if (chosen == gotoLocal || chosen == gotoRemote) {
+        const int row = m_table->currentRow();
+        QTableWidgetItem* item = row >= 0 ? m_table->item(row, chosen == gotoLocal ? 3 : 4)
+                                          : nullptr;
+        if (!item || item->text().trimmed().isEmpty())
+            return;
+        if (chosen == gotoLocal)
+            emit exploreLocal(item->text().trimmed());
+        else
+            emit exploreRemote(item->text().trimmed(),
+                               row >= 0 && m_table->item(row, 5)
+                                   ? m_table->item(row, 5)->text().trimmed()
+                                   : QString());
+        return;
+    }
+
+    // Batch fill: identify which column action was triggered.
+    if (fillActions.contains(chosen)) {
+        const int column = fillActions.value(chosen);
+        const QString label = chosen->text();
+        bool ok = false;
+        const QString value = QInputDialog::getText(
+            m_table, QStringLiteral("批量填充 %1").arg(label),
+            QStringLiteral("将选中行的「%1」统一设为：").arg(label),
+            QLineEdit::Normal, QString(), &ok);
+        if (!ok)
+            return;
+        m_table->blockSignals(true);
+        for (int row : selectedRows) {
+            QTableWidgetItem* cell = m_table->item(row, column);
+            if (!cell) {
+                cell = new QTableWidgetItem();
+                m_table->setItem(row, column, cell);
+            }
+            cell->setText(value);
+        }
+        m_table->blockSignals(false);
+        m_dirty = true;
+        rebuildTags();
+        applyFilter();
+    }
 }
 
 } // namespace relayer::gui

@@ -7,9 +7,11 @@
 #include <QWidget>
 
 class QComboBox;
+class QMimeData;
 class QListWidget;
 class QPushButton;
 class QTableWidget;
+class QPoint;
 
 namespace relayer::gui {
 
@@ -50,6 +52,9 @@ public:
 
 signals:
     void statusMessage(const QString& message);
+    // Ask the main window to navigate a file browser to a path.
+    void exploreLocal(const QString& path);
+    void exploreRemote(const QString& path, const QString& peerId);
 
 private slots:
     void onProfileChanged();
@@ -63,6 +68,7 @@ private slots:
     void uploadSelected();
     void downloadSelected();
     void onCellChanged(int row, int column);
+    void onTableContextMenu(const QPoint& point);
 
 private:
     void loadProfiles();
@@ -74,6 +80,9 @@ private:
     void applyFilter();
     void collectRemoteTree(const QString& peerId, const QString& remotePath,
                            const QString& localName, const QString& localDir);
+    // Fill rows from a file-browser drag: column 3 = local dir, 4 = remote dir.
+    void fillDroppedEntries(int dropRow, int dropColumn, const QMimeData* mime);
+    void makeReadOnly(int row, int column);
 
     client::FileService* m_service;
     QString m_fallbackPeerId;
