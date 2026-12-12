@@ -11,17 +11,39 @@ constexpr quint32 kMaxEntries = 100000;
 
 // QDataStream is non-copyable, so these small holders create it in place.
 struct Reader {
-    explicit Reader(const QByteArray& bytes) : in(bytes)
+    explicit Reader(const QByteArray& bytes) : in(bytes), source(&bytes)
     {
         in.setByteOrder(QDataStream::BigEndian);
     }
     QDataStream in;
+    const QByteArray* source = nullptr;
 };
 
+// Decode a length-prefixed blob as a view into the source buffer instead of a
+// deep copy. The view is valid as long as `source` lives; hot-path callers
+// consume it synchronously before the source frame is released.
+bool readBlobView(QDataStream& in, const QByteArray& source, QByteArray* out)
+{
+    quint32 length = 0;
+    in >> length;
+    if (length > kMaxPayloadSize || !in.device())
+        return false;
+    const qint64 pos = in.device()->pos();
+    if (pos < 0 || pos + static_cast<qint64>(length) > source.size())
+        return false;
+    *out = QByteArray::fromRawData(source.constData() + static_cast<qsizetype>(pos),
+                                   static_cast<qsizetype>(length));
+    in.skipRawData(static_cast<int>(length));
+    return in.status() == QDataStream::Ok;
+}
+
 struct Writer {
-    explicit Writer(QByteArray* bytes) : out(bytes, QIODevice::WriteOnly)
+    explicit Writer(QByteArray* bytes, qsizetype reserve = 0)
+        : out(bytes, QIODevice::WriteOnly)
     {
         out.setByteOrder(QDataStream::BigEndian);
+        if (reserve > 0)
+            bytes->reserve(reserve);
     }
     QDataStream out;
 };
@@ -274,7 +296,7 @@ bool decode(const QByteArray& bytes, PeerList* out)
 QByteArray encode(const Envelope& value)
 {
     QByteArray bytes;
-    Writer stream(&bytes);
+    Writer stream(&bytes, kHeaderSize + 32 + value.body.size());
     if (!writeString(stream.out, value.fromId) || !writeString(stream.out, value.toId))
         return {};
     if (value.type == PeerMessageType::Invalid)
@@ -296,6 +318,32 @@ bool decode(const QByteArray& bytes, Envelope* out)
     stream.in >> type;
     out->type = static_cast<PeerMessageType>(type);
     return readBlob(stream.in, &out->body) && stream.in.status() == QDataStream::Ok;
+}
+
+bool decodeView(const QByteArray& bytes, Envelope* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->fromId) || !readString(stream.in, &out->toId))
+        return false;
+    quint16 type = 0;
+    stream.in >> type;
+    out->type = static_cast<PeerMessageType>(type);
+    return readBlobView(stream.in, bytes, &out->body) && stream.in.status() == QDataStream::Ok;
+}
+
+bool decodeEnvelopeRoute(const QByteArray& bytes, EnvelopeRoute* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->fromId) || !readString(stream.in, &out->toId))
+        return false;
+    quint16 type = 0;
+    stream.in >> type;
+    out->type = static_cast<PeerMessageType>(type);
+    return stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const ErrorInfo& value)
@@ -711,7 +759,7 @@ bool decode(const QByteArray& bytes, TransferAccept* out)
 QByteArray encode(const TransferData& value)
 {
     QByteArray bytes;
-    Writer stream(&bytes);
+    Writer stream(&bytes, 64 + value.data.size());
     stream.out << value.id;
     if (!writeString(stream.out, value.relativePath))
         return {};
@@ -736,6 +784,22 @@ bool decode(const QByteArray& bytes, TransferData* out)
     // `sequence` was added with window flow control. Peers on an older build
     // omit it: keep their data (sequence stays 0) rather than dropping the
     // whole chunk. They simply get no ack-driven window, which is fine.
+    if (stream.in.status() == QDataStream::Ok)
+        stream.in >> out->sequence;
+    return true;
+}
+
+bool decodeView(const QByteArray& bytes, TransferData* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id;
+    if (!readString(stream.in, &out->relativePath))
+        return false;
+    stream.in >> out->offset >> out->totalSize;
+    if (!readBlobView(stream.in, bytes, &out->data))
+        return false;
     if (stream.in.status() == QDataStream::Ok)
         stream.in >> out->sequence;
     return true;

@@ -269,7 +269,10 @@ void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
     }
     case PeerMessageType::FileData: {
         TransferData data;
-        if (msg::decode(envelope.body, &data))
+        // View decode: data.data points into the frame's decoder buffer. The
+        // whole handle->write->ack chain runs synchronously inside this call,
+        // so the view stays valid until the byte is on disk.
+        if (msg::decodeView(envelope.body, &data))
             handleData(envelope.fromId, data);
         break;
     }
@@ -1000,15 +1003,8 @@ bool FileService::sendNextChunk(const QUuid& id)
         return true;
     }
 
-    TransferData data;
-    data.id = id;
-    data.relativePath = state.currentRelativePath;
-    data.offset = state.fileOffset;
-    data.totalSize = entry.size;
-    data.data = chunk;
-    data.sequence = state.nextSequence;
-    if (!m_client->sendTo(state.peerId, PeerMessageType::FileData,
-                          msg::encode(data), Channel::Data)) {
+    if (!m_client->sendFileData(state.peerId, id, state.currentRelativePath,
+                                state.fileOffset, entry.size, chunk, state.nextSequence)) {
         finishTransfer(id, false, QStringLiteral("数据通道发送失败"));
         return false;
     }
@@ -1261,13 +1257,22 @@ void FileService::processData(TransferState& state, const TransferData& data)
     // Chunk is safely on disk: acknowledge it cumulatively so the sender can
     // slide its window forward. Ordered delivery on the data socket guarantees
     // acks arrive in sequence; take max to be robust against duplicates.
-    core::TransferAck ack;
-    ack.id = data.id;
-    ack.ackedSequence = data.sequence;
+    //
+    // Acknowledge in batches rather than per chunk. Each ACK is a separate
+    // frame relayed through the server and dispatched on the event loop; at
+    // 4 MiB/chunk one ACK per chunk made that round trip dominate throughput.
+    // The last chunk of each file is always acked so a short file is not left
+    // waiting for the next batch boundary.
     if (data.sequence > state.ackedSequence)
         state.ackedSequence = data.sequence;
-    m_client->sendTo(state.peerId, PeerMessageType::FileAck,
-                     msg::encode(ack), Channel::Data);
+    const bool batchBoundary = (data.sequence + 1) % core::kAckEveryChunks == 0;
+    if (batchBoundary || done >= data.totalSize) {
+        core::TransferAck ack;
+        ack.id = data.id;
+        ack.ackedSequence = state.ackedSequence;
+        m_client->sendTo(state.peerId, PeerMessageType::FileAck,
+                         msg::encode(ack), Channel::Data);
+    }
 }
 
 void FileService::handleEnd(const QString& peerId, const TransferEnd& end)

@@ -33,11 +33,15 @@ inline constexpr int kConnectionTimeoutMs = 45'000;
 // (well under the 64 MiB payload cap), but does a quarter of the work per MB.
 inline constexpr int kChunkSize = 4 * 1024 * 1024;
 // Sliding-window flow control: a sender keeps at most this many chunks in
-// flight until the receiver acknowledges them. 16 * 4 MiB = 64 MiB in flight
+// flight until the receiver acknowledges them. 28 * 4 MiB = 112 MiB in flight
 // per transfer: bounded (well under a whole large file, and below the relay's
 // 96 MiB per-socket backstop) while giving enough pipelining to saturate a
 // loopback link. Larger windows hit the relay backstop and stall the transfer.
-inline constexpr int kTransferWindowChunks = 16;
+// Receiver batches acknowledgements: one cumulative ACK per this many chunks.
+// A per-chunk ACK made the event loop relay two tiny frames per 4 MiB block
+// and capped loopback throughput far below the wire's capacity.
+inline constexpr int kAckEveryChunks = 8;
+inline constexpr int kTransferWindowChunks = 28;
 // Fail a transfer if the receiver stops acknowledging entirely. A slow disk
 // can easily pause longer than the old 15 s limit; 60 s still detects a dead
 // peer without killing a large transfer that is merely writing slowly.

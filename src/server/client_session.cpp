@@ -14,7 +14,7 @@ namespace {
 // Hard backstop: even with end-to-end acks, a broken/malicious peer that never
 // reads could still grow a socket's queued bytes. Refuse to relay more once a
 // connection is this far behind and drop it, rather than buffer without bound.
-constexpr qint64 kMaxQueuedWriteBytes = 96 * 1024 * 1024;
+constexpr qint64 kMaxQueuedWriteBytes = 160 * 1024 * 1024;
 } // namespace
 
 ClientSession::ClientSession(QTcpSocket* socket, RelayServer* server, quint64 internalId)
@@ -26,8 +26,8 @@ ClientSession::ClientSession(QTcpSocket* socket, RelayServer* server, quint64 in
     // Match relayFile's transport tuning: a larger kernel buffer avoids the
     // tiny-window throughput ceiling, and disabling Nagle keeps small control
     // frames (acks, cancel, end) from stalling behind unacked data segments.
-    socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4 * 1024 * 1024);
-    socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 4 * 1024 * 1024);
+    socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 8 * 1024 * 1024);
+    socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 8 * 1024 * 1024);
     socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
     connect(socket, &QTcpSocket::readyRead, this, &ClientSession::onReadyRead);
     connect(socket, &QTcpSocket::disconnected, this, &ClientSession::onDisconnected);
@@ -137,7 +137,7 @@ void ClientSession::onReadyRead()
         return;
 
     while (m_socket->bytesAvailable() > 0) {
-        m_decoder.feed(m_socket->readAll());
+        m_decoder.feed(m_socket->readAll()); // rvalue -> move overload
         Frame frame;
         while (m_decoder.next(&frame)) {
             m_lastActivity.restart();
@@ -239,28 +239,43 @@ void ClientSession::handleRegister(const QByteArray& payload)
 
 void ClientSession::handleSend(const QByteArray& payload, quint64 sequence)
 {
-    Envelope envelope;
-    if (!msg::decode(payload, &envelope)) {
+    // Only the routing prefix is needed. Decoding the whole Envelope copied the
+    // 4 MiB body, re-encoding copied it again, then encodeFrame copied a third
+    // time — three 4 MiB copies per chunk on the relay hot path alone.
+    EnvelopeRoute route;
+    if (!msg::decodeEnvelopeRoute(payload, &route)) {
         sendError(ErrorCode::BadRequest, QStringLiteral("malformed envelope"), sequence);
         return;
     }
     // A client may address itself: the server loops the frame back on the same
     // channel, which lets a peer browse its own files through the relay.
-    if (envelope.toId.isEmpty() || envelope.type == PeerMessageType::Invalid) {
+    if (route.toId.isEmpty() || route.type == PeerMessageType::Invalid) {
         sendError(ErrorCode::BadRequest, QStringLiteral("invalid envelope target"), sequence);
         return;
     }
 
-    ClientSession* target = m_server->registry().find(envelope.toId, m_channel);
+    ClientSession* target = m_server->registry().find(route.toId, m_channel);
     if (!target) {
-        const ErrorCode code = m_server->registry().contains(envelope.toId)
+        const ErrorCode code = m_server->registry().contains(route.toId)
                 ? ErrorCode::PeerHasNoDataChannel
                 : ErrorCode::PeerOffline;
         sendError(code, {}, sequence);
         return;
     }
 
-    // The recipient must never be able to trust a self-declared fromId.
+    // The recipient must never be able to trust a self-declared fromId. When
+    // the declared id already matches this session's registered id (the normal
+    // case), the payload is already correct — forward it verbatim with zero
+    // body copies. Only a spoofed fromId needs the slow re-encode path.
+    if (route.fromId == m_id) {
+        target->sendFrame(MessageType::S2cDeliver, payload);
+        return;
+    }
+    Envelope envelope;
+    if (!msg::decode(payload, &envelope)) {
+        sendError(ErrorCode::BadRequest, QStringLiteral("malformed envelope"), sequence);
+        return;
+    }
     envelope.fromId = m_id;
     target->sendFrame(MessageType::S2cDeliver, msg::encode(envelope));
 }

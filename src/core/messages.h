@@ -54,6 +54,16 @@ struct Envelope {
     QByteArray body;
 };
 
+// Routing prefix of an Envelope, parsed without touching (or copying) the body.
+// The relay uses this to forward data frames verbatim when the sender's declared
+// fromId already matches its registered identity.
+struct EnvelopeRoute {
+    QString fromId;
+    QString toId;
+    PeerMessageType type = PeerMessageType::Invalid;
+};
+
+
 struct ErrorInfo {
     ErrorCode code = ErrorCode::BadRequest;
     QString text;
@@ -280,6 +290,10 @@ bool decode(const QByteArray& bytes, PeerList* out);
 
 QByteArray encode(const Envelope& value);
 bool decode(const QByteArray& bytes, Envelope* out);
+// Zero-copy variant: out->body is a view into `bytes`, valid while `bytes`
+// (and the buffer it views) is alive. For the data-channel hot path only.
+bool decodeView(const QByteArray& bytes, Envelope* out);
+bool decodeEnvelopeRoute(const QByteArray& bytes, EnvelopeRoute* out);
 
 QByteArray encode(const ErrorInfo& value);
 bool decode(const QByteArray& bytes, ErrorInfo* out);
@@ -337,6 +351,9 @@ bool decode(const QByteArray& bytes, TransferAccept* out);
 
 QByteArray encode(const TransferData& value);
 bool decode(const QByteArray& bytes, TransferData* out);
+// Zero-copy variant: out->data is a view into `bytes`. Valid while the
+// enclosing Envelope body buffer is alive during synchronous handling.
+bool decodeView(const QByteArray& bytes, TransferData* out);
 
 QByteArray encode(const TransferAck& value);
 bool decode(const QByteArray& bytes, TransferAck* out);

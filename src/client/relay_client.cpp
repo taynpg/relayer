@@ -47,8 +47,8 @@ void RelayClient::connectToServer(const QString& host, quint16 port, const QStri
         // Match the relay's socket tuning. Without a large send buffer an 8 MiB
         // window is chopped into kernel-default-sized writes, each needing its
         // own event-loop turn; Nagle also delays small acks behind data.
-        socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4 * 1024 * 1024);
-        socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 4 * 1024 * 1024);
+        socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 8 * 1024 * 1024);
+        socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 8 * 1024 * 1024);
         socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         current.socket = socket;
         current.decoder = FrameDecoder();
@@ -116,6 +116,72 @@ bool RelayClient::sendTo(const QString& toId, PeerMessageType type, const QByteA
     return sendFrame(channel, MessageType::C2sSend, payload);
 }
 
+bool RelayClient::sendFileData(const QString& toId, const QUuid& id,
+                               const QString& relativePath, quint64 offset,
+                               quint64 totalSize, const QByteArray& data, quint64 sequence)
+{
+    Link& current = m_data;
+    if (!isChannelReady(Channel::Data) || toId.isEmpty())
+        return false;
+
+    // One allocation for the whole wire frame: 24-byte header + envelope
+    // prefix + TransferData prefix + raw chunk. writeRawData appends straight
+    // into the reserved buffer, so the 4 MiB chunk is copied exactly once
+    // (into the socket by QTcpSocket::write).
+    const QByteArray from = m_id.toUtf8();
+    const QByteArray to = toId.toUtf8();
+    const QByteArray path = relativePath.toUtf8();
+    const qsizetype headerSize = core::kHeaderSize;
+    const qsizetype estimate = headerSize + 8 + from.size() + 4 + to.size() + 2
+            + 4 + static_cast<qsizetype>(sizeof(QUuid)) + 4 + path.size() + 8 + 8 + 4
+            + data.size() + 8;
+
+    QByteArray wire;
+    wire.reserve(estimate);
+    QDataStream out(&wire, QIODevice::WriteOnly | QIODevice::Append);
+    out.setByteOrder(QDataStream::BigEndian);
+
+    // Frame header (filled after we know the payload length).
+    out << core::kMagic << core::kProtocolVersion
+        << static_cast<quint16>(MessageType::C2sSend)
+        << static_cast<quint32>(0) << current.nextSequence
+        << static_cast<quint32>(0);
+
+    // Envelope prefix: fromId, toId, type (body blob length written below).
+    out << static_cast<quint32>(from.size());
+    out.writeRawData(from.constData(), from.size());
+    out << static_cast<quint32>(to.size());
+    out.writeRawData(to.constData(), to.size());
+    out << static_cast<quint16>(PeerMessageType::FileData);
+    const qsizetype bodyLenOffset = wire.size();
+    out << static_cast<quint32>(0); // body length placeholder
+
+    // TransferData body.
+    out << id;
+    out << static_cast<quint32>(path.size());
+    out.writeRawData(path.constData(), path.size());
+    out << offset << totalSize;
+    out << static_cast<quint32>(data.size());
+    out.writeRawData(data.constData(), data.size());
+    out << sequence;
+
+    // Patch frame payload length and Envelope body length in place.
+    const quint32 bodyLen = static_cast<quint32>(wire.size()
+                                                 - bodyLenOffset - 4);
+    const quint32 payloadLen = static_cast<quint32>(wire.size() - headerSize);
+    auto patchU32 = [&wire](qsizetype at, quint32 value) {
+        wire[at] = static_cast<char>((value >> 24) & 0xFF);
+        wire[at + 1] = static_cast<char>((value >> 16) & 0xFF);
+        wire[at + 2] = static_cast<char>((value >> 8) & 0xFF);
+        wire[at + 3] = static_cast<char>(value & 0xFF);
+    };
+    patchU32(8, payloadLen);
+    patchU32(bodyLenOffset, bodyLen);
+
+    current.socket->write(wire);
+    return true;
+}
+
 void RelayClient::processChannel(Channel channel)
 {
     Link& current = link(channel);
@@ -123,7 +189,7 @@ void RelayClient::processChannel(Channel channel)
         return;
 
     while (current.socket->bytesAvailable() > 0) {
-        current.decoder.feed(current.socket->readAll());
+        current.decoder.feed(current.socket->readAll()); // rvalue -> move overload
         Frame frame;
         while (current.decoder.next(&frame)) {
             handleFrame(channel, frame);
@@ -196,7 +262,10 @@ void RelayClient::handleFrame(Channel channel, const Frame& frame)
 
     case MessageType::S2cDeliver: {
         Envelope envelope;
-        if (!msg::decode(frame.payload, &envelope)) {
+        // View decoding avoids copying the 4 MiB file body. envelopeReceived
+        // is a direct, synchronous signal: handlers consume the view before
+        // the decoder buffer is reused on the next feed().
+        if (!msg::decodeView(frame.payload, &envelope)) {
             emit errorOccurred(QStringLiteral("malformed envelope"));
             return;
         }

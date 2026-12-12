@@ -46,6 +46,11 @@ public:
     void requestPeerList();
     bool sendTo(const QString& toId, PeerMessageType type, const QByteArray& body,
                 Channel channel = Channel::Control);
+    // Zero-copy file-chunk send: assembles envelope + TransferData + frame
+    // header into one buffer with a single reserve, avoiding the three deep
+    // copies of the generic sendTo/encode/encodeFrame chain.
+    bool sendFileData(const QString& toId, const QUuid& id, const QString& relativePath,
+                      quint64 offset, quint64 totalSize, const QByteArray& data, quint64 sequence);
 
 signals:
     void connected();

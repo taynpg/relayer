@@ -55,6 +55,7 @@ private slots:
     void messageBoxButtonMappingMatchesMainWindow();
     void progressBarHandlesFilesLargerThanTwoGiB();
     void probeTimeoutReportsVersionHint();
+    void benchmarkLoopbackThroughput();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -1327,6 +1328,52 @@ void TestIntegration::probeTimeoutReportsVersionHint()
     QVERIFY(waitFor(finished, 12000));
     QCOMPARE(finished.at(0).at(1).toBool(), false);
     QVERIFY(finished.at(0).at(2).toString().contains(QStringLiteral("未响应文件探测")));
+}
+
+void TestIntegration::benchmarkLoopbackThroughput()
+{
+    // Throughput regression guard for the zero-copy data path. This is a
+    // self-transfer: the chunk travels sender -> relay -> receiver through the
+    // real TCP loopback, exercising both ends' encode/decode and the relay.
+    // Kept as a test (with a conservative floor) so a future copy creeping
+    // back into the hot path is caught. The measured figure is printed too.
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("bench"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    const qint64 size = 512LL * 1024 * 1024; // 512 MiB keeps CI time bounded
+    QFile file(source.path() + QStringLiteral("/bench.bin"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QVERIFY(file.resize(size));
+    file.close();
+
+    QElapsedTimer timer;
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    timer.start();
+    service.pushFiles(QStringLiteral("bench"),
+                      { source.path() + QStringLiteral("/bench.bin") },
+                      target.path(), ConflictPolicy::Overwrite);
+    QVERIFY(waitFor(finished, 120000));
+    const double sec = std::max<qint64>(1, timer.elapsed()) / 1000.0;
+    const double mbps = size / sec / (1024.0 * 1024);
+    qWarning("BENCH loopback: %.1f MB/s (%lld bytes in %.3fs)",
+             mbps, static_cast<long long>(size), sec);
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+    // Generous floor: catches a regression to the old ~150 MB/s path without
+    // failing on a busy/slower CI runner.
+    QVERIFY2(mbps >= 200.0, qPrintable(QStringLiteral("loopback throughput regressed: %1 MB/s").arg(mbps)));
 }
 
 QTEST_MAIN(TestIntegration)
