@@ -95,6 +95,10 @@ FileService::FileService(RelayClient* client, bool isLoopbackPeer, QObject* pare
                 this, &FileService::transferFinished);
         connect(m_loopbackPeer, &FileService::transferFileState,
                 this, &FileService::transferFileState);
+        // For a self-transfer the dialog must follow the writing half's real
+        // progress, not the sender's "bytes left the socket" count.
+        connect(m_loopbackPeer, &FileService::transferProgress,
+                this, &FileService::transferProgress);
     }
 }
 
@@ -602,6 +606,10 @@ void FileService::sendNextChunk(const QUuid& id)
     if (it == m_transfers.end() || it->cancelled)
         return;
     TransferState& state = *it;
+    // Self-transfers have both halves in this process. The dialog follows the
+    // receiving half's real write progress (relayed above), so the sender must
+    // not overwrite it with "bytes handed to the socket" numbers.
+    const bool reportProgress = !(isSelfTransfer(state.peerId) && state.weAreSender);
 
     if (!state.file || !state.file->isOpen()) {
         closeFile(state);
@@ -622,7 +630,9 @@ void FileService::sendNextChunk(const QUuid& id)
             state.file = file;
             state.fileOffset = 0;
             state.currentRelativePath = entry.relativePath;
-            emitFileState(id, entry.relativePath, TransferFileStatus::Transferring, 0, entry.size);
+            if (reportProgress)
+                emitFileState(id, entry.relativePath, TransferFileStatus::Transferring,
+                              0, entry.size);
             break;
         }
 
@@ -646,8 +656,14 @@ void FileService::sendNextChunk(const QUuid& id)
     const TransferEntry& entry = state.entries.at(state.currentIndex);
     const QByteArray chunk = state.file->read(core::kChunkSize);
     if (chunk.isEmpty()) {
-        emitFileState(id, state.currentRelativePath, TransferFileStatus::Done,
-                      entry.size, entry.size);
+        // For a real two-client transfer this side is the only one reporting
+        // per-file state, so it must mark Done after sending. For a
+        // self-transfer the receiver's real write state is relayed instead,
+        // and reporting Done here would show "complete" while the same-name
+        // dialog is still buffering the whole file without writing a byte.
+        if (reportProgress)
+            emitFileState(id, state.currentRelativePath, TransferFileStatus::Done,
+                          entry.size, entry.size);
         closeFile(state);
         ++state.currentIndex;
         state.currentRelativePath.clear();
@@ -669,9 +685,11 @@ void FileService::sendNextChunk(const QUuid& id)
 
     state.fileOffset += static_cast<quint64>(chunk.size());
     state.transferredBytes += static_cast<quint64>(chunk.size());
-    emitProgress(state);
-    emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
-                  state.fileOffset, entry.size);
+    if (reportProgress) {
+        emitProgress(state);
+        emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
+                      state.fileOffset, entry.size);
+    }
     QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
 }
 

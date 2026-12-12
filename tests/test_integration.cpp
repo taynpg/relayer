@@ -43,6 +43,7 @@ private slots:
     void selfPullPromptedOverwriteReplacesExistingFile();
     void chineseNameOverwriteReplacesDifferentContent();
     void conflictAnswerDuringPromptAppliesCurrentChunk();
+    void selfTransferWaitsForDecisionBeforeReportingDone();
     void peerPromptedOverwriteReplacesExistingFile();
     void unwritableTargetFailsTransferInsteadOfSilentlySkipping();
     void passiveResponderReportsIncomingTransfer();
@@ -710,6 +711,72 @@ void TestIntegration::conflictAnswerDuringPromptAppliesCurrentChunk()
     QFile result(targetDir.path() + QStringLiteral("/") + name);
     QVERIFY(result.open(QIODevice::ReadOnly));
     QCOMPARE(result.readAll(), incoming);
+}
+
+// While the same-name dialog is open the receiver has buffered the data but
+// written nothing, so the dialog must not show Done/100% yet.
+void TestIntegration::selfTransferWaitsForDecisionBeforeReportingDone()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("wait-choice"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir sourceDir;
+    QTemporaryDir targetDir;
+    QVERIFY(sourceDir.isValid() && targetDir.isValid());
+    const QByteArray payload(512 * 1024, char('W'));
+    QFile src(sourceDir.path() + QStringLiteral("/wait.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QFile dst(targetDir.path() + QStringLiteral("/wait.bin"));
+    QVERIFY(dst.open(QIODevice::WriteOnly));
+    QCOMPARE(dst.write(QByteArray(4, char('O'))), qint64(4));
+    dst.close();
+
+    QList<int> seenStates;
+    QObject::connect(&service, &FileService::transferFileState,
+                     [&](const QUuid&, const QString&, int status, quint64, quint64) {
+                         seenStates.append(status);
+                     });
+    QList<quint64> progressDone;
+    QObject::connect(&service, &FileService::transferProgress,
+                     [&](const QUuid&, const QString&, quint64 done, quint64, double) {
+                         progressDone.append(done);
+                     });
+
+    QSignalSpy prompt(&service, &FileService::conflictPrompt);
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("wait-choice"), { sourceDir.path() + QStringLiteral("/wait.bin") },
+        targetDir.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+
+    // Flush any queued sender-side progress before asserting.
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    const int doneStatus = static_cast<int>(TransferFileStatus::Done);
+    QVERIFY(!seenStates.contains(doneStatus));
+    for (quint64 done : progressDone)
+        QVERIFY(done < static_cast<quint64>(payload.size()));
+    QVERIFY(finished.isEmpty());
+
+    service.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finished));
+    QVERIFY(seenStates.contains(doneStatus));
+    QFile result(targetDir.path() + QStringLiteral("/wait.bin"));
+    QVERIFY(result.open(QIODevice::ReadOnly));
+    QCOMPARE(result.readAll(), payload);
 }
 
 // Two real clients (no loopback): the receiving side asks, then the user
