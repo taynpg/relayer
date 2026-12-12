@@ -668,13 +668,13 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
                                    ? QStringLiteral("File")
                                    : QFileInfo(name).suffix().toLower());
 
-        // Existing rows: only replace the directory column the drop landed on,
-        // leaving the file name / type / mark / peer untouched.
-        QTableWidgetItem* nameCell = m_table->item(row, 0);
-        const bool rowOccupied = nameCell && !nameCell->text().trimmed().isEmpty();
-
+        // Dragging a folder only replaces the directory column the drop landed
+        // on, leaving the row's file name / type / mark / peer untouched (that
+        // is how you repoint an existing mapping at another folder). Dragging
+        // a file overwrites the whole row with that file, whether or not the
+        // row already had content.
         m_table->blockSignals(true);
-        if (rowOccupied) {
+        if (isDir) {
             QTableWidgetItem* dirCell = m_table->item(row, targetColumn);
             if (!dirCell) {
                 dirCell = new QTableWidgetItem();
@@ -683,8 +683,7 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
             dirCell->setText(dirPart);
         } else {
             m_table->setItem(row, 0, new QTableWidgetItem(name));
-            m_table->setItem(row, 1, new QTableWidgetItem(isDir ? QStringLiteral("Dir")
-                                                                : QStringLiteral("File")));
+            m_table->setItem(row, 1, new QTableWidgetItem(QStringLiteral("File")));
             m_table->setItem(row, 2, new QTableWidgetItem(mark));
             m_table->setItem(row, targetColumn, new QTableWidgetItem(dirPart));
             m_table->setItem(row, targetColumn == 3 ? 4 : 3,
@@ -692,10 +691,9 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
             const QString peer = targetColumn == 4 && sourceMode == QStringLiteral("remote")
                     ? sourcePeer : QString();
             m_table->setItem(row, 5, new QTableWidgetItem(peer));
+            makeReadOnly(row, 1); // type is derived, not user-editable
         }
         m_table->blockSignals(false);
-        if (!rowOccupied)
-            makeReadOnly(row, 1); // type is derived, not user-editable
         ++dropped;
         ++row;
     }
