@@ -716,8 +716,17 @@ bool FileService::prepareOutputFile(TransferState& state, const QString& relativ
         const QString localFingerprint = quickFingerprint(target, &localSize);
         state.currentRelativePath = relativePath;
         state.awaitingConflict = true;
-        emit conflictPrompt(state.id, relativePath, incomingFingerprint,
-                            incomingSize, localFingerprint, localSize);
+        // The GUI answers from inside this signal's call stack: its modal box
+        // runs a nested event loop and calls resolveConflict() before the
+        // triggering chunk has been queued by processData(). Defer the prompt
+        // to the next event-loop turn so resolveConflict() always sees the
+        // chunk in pendingData and actually writes it on "overwrite".
+        QMetaObject::invokeMethod(this, [this, id = state.id, relativePath,
+                                          incomingFingerprint, incomingSize,
+                                          localFingerprint, localSize]() {
+            emit conflictPrompt(id, relativePath, incomingFingerprint, incomingSize,
+                                localFingerprint, localSize);
+        }, Qt::QueuedConnection);
         return true; // no output file: handleData buffers the chunk until the answer
     }
 

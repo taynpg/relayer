@@ -38,6 +38,8 @@ private slots:
     void selfTransferCopiesFileLocally();
     void selfTransferPromptsOnSameName();
     void selfPullPromptedOverwriteReplacesExistingFile();
+    void chineseNameOverwriteReplacesDifferentContent();
+    void conflictAnswerDuringPromptAppliesCurrentChunk();
     void peerPromptedOverwriteReplacesExistingFile();
     void unwritableTargetFailsTransferInsteadOfSilentlySkipping();
     void passiveResponderReportsIncomingTransfer();
@@ -592,6 +594,118 @@ void TestIntegration::selfPullPromptedOverwriteReplacesExistingFile()
     QFile copied(target.path() + QStringLiteral("/pull.bin"));
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), payload);
+}
+
+// Reproduce the reported case: source D:/你好.txt pushed into a folder that
+// already has a same-name file with different content (Chinese name, UTF-8).
+void TestIntegration::chineseNameOverwriteReplacesDifferentContent()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("中文用户"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir sourceDir;
+    QTemporaryDir targetDir;
+    QVERIFY(sourceDir.isValid() && targetDir.isValid());
+    const QString name = QStringLiteral("你好.txt");
+    const QByteArray incoming(300 * 1024, char('N'));
+    const QByteArray existing(9, char('X'));
+
+    QFile src(sourceDir.path() + QStringLiteral("/") + name);
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(incoming), qint64(incoming.size()));
+    src.close();
+    QFile dst(targetDir.path() + QStringLiteral("/") + name);
+    QVERIFY(dst.open(QIODevice::WriteOnly));
+    QCOMPARE(dst.write(existing), qint64(existing.size()));
+    dst.close();
+
+    QSignalSpy prompt(&service, &FileService::conflictPrompt);
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("中文用户"), { sourceDir.path() + QStringLiteral("/") + name },
+        targetDir.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    QCOMPARE(prompt.at(0).at(1).toString(), name);
+    // Content differs, so the rough check must report a mismatch.
+    QVERIFY(prompt.at(0).at(2).toString() != prompt.at(0).at(4).toString());
+
+    service.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+
+    QFile result(targetDir.path() + QStringLiteral("/") + name);
+    QVERIFY(result.open(QIODevice::ReadOnly));
+    QCOMPARE(result.readAll(), incoming);
+}
+
+// The GUI answers from inside conflictPrompt's call stack (modal box runs a
+// nested event loop). Replaying that timing: the chunk that raised the prompt
+// must still be written, not silently dropped.
+void TestIntegration::conflictAnswerDuringPromptAppliesCurrentChunk()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("reentrant"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir sourceDir;
+    QTemporaryDir targetDir;
+    QVERIFY(sourceDir.isValid() && targetDir.isValid());
+    const QString name = QStringLiteral("你好.txt");
+    const QByteArray incoming("ABCB");
+    const QByteArray existing("ABC");
+
+    QFile src(sourceDir.path() + QStringLiteral("/") + name);
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(incoming), qint64(incoming.size()));
+    src.close();
+    QFile dst(targetDir.path() + QStringLiteral("/") + name);
+    QVERIFY(dst.open(QIODevice::WriteOnly));
+    QCOMPARE(dst.write(existing), qint64(existing.size()));
+    dst.close();
+
+    int prompts = 0;
+    QObject::connect(&service, &FileService::conflictPrompt,
+                     [&](const QUuid& id, const QString&, const QString&, quint64,
+                         const QString&, quint64) {
+                         ++prompts;
+                         // Same-thread direct call, as MainWindow::onConflictPrompt does
+                         // after its modal QMessageBox returns.
+                         service.resolveConflict(id, ConflictDecision::Overwrite);
+                     });
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("reentrant"), { sourceDir.path() + QStringLiteral("/") + name },
+        targetDir.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finished));
+    QCOMPARE(prompts, 1);
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+
+    QFile result(targetDir.path() + QStringLiteral("/") + name);
+    QVERIFY(result.open(QIODevice::ReadOnly));
+    QCOMPARE(result.readAll(), incoming);
 }
 
 // Two real clients (no loopback): the receiving side asks, then the user
