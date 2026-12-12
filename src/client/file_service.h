@@ -24,6 +24,7 @@ using core::PeerMessageType;
 using core::TransferEntry;
 using core::TransferFileStatus;
 using core::TransferOffer;
+using core::TransferResolution;
 using core::TransferRole;
 
 // Shared by the GUI and relayer-cli. Handles inbound file-system requests and
@@ -58,14 +59,23 @@ public:
     QUuid pullFiles(const QString& peerId, const QList<TransferEntry>& entries,
                     const QString& targetDir,
                     ConflictPolicy policy = ConflictPolicy::Ask);
-    void respondToOffer(const QUuid& id, bool accepted,
-                        ConflictPolicy policy = ConflictPolicy::Overwrite);
+    void respondToOffer(const QUuid& id, bool accepted, ConflictPolicy policy,
+                        const QList<core::TransferResolution>& resolutions = {});
     void cancelTransfer(const QUuid& id, const QString& reason = {});
+
+    // Precheck runs before any data is sent: the receiving side resolves every
+    // same-name conflict and returns one decision per entry. Transfers started
+    // with Overwrite/Skip/Rename skip the prompt; Ask fires conflictPrompt.
+    void beginPrecheck(const QUuid& id);
 
     // Same-name policy comes from the local settings dialog, not from the
     // sender's offer. The CLI sets Overwrite to stay unattended.
     void setConflictPolicy(ConflictPolicy policy);
     ConflictPolicy conflictPolicy() const { return m_conflictPolicy; }
+
+    // True while a transfer is waiting for the user to decide a same-name
+    // conflict. Useful for tests and for suppressing premature "done" states.
+    bool isAwaitingConflict(const QUuid& id) const;
 
     static QList<FileEntry> listLocal(const QString& path, const QString& filter,
                                       QString* error = nullptr);
@@ -106,6 +116,16 @@ private:
     // another peer, so only the top-level service owns one.
     FileService(RelayClient* client, bool isLoopbackPeer, QObject* parent);
 
+    // One unresolved same-name file from the precheck queue. The fingerprint
+    // pair is captured up front so the dialog can show the rough-check result.
+    struct PendingConflict {
+        int entryIndex = 0;
+        QString incomingFingerprint;
+        quint64 incomingSize = 0;
+        QString localFingerprint;
+        quint64 localSize = 0;
+    };
+
     struct TransferState {
         QUuid id;
         QString peerId;
@@ -117,6 +137,7 @@ private:
         quint64 transferredBytes = 0;
         bool weAreSender = false;
         bool outgoing = false;
+        TransferRole role = TransferRole::Push;
         bool awaitingOfferResponse = false;
         bool awaitingAccept = false;
         bool cancelled = false;
@@ -124,19 +145,15 @@ private:
         QFile* file = nullptr;
         QFile* sourceFile = nullptr; // source side of a local copy
         QString currentRelativePath;
-        // A conflict prompt pauses this transfer; later data chunks are held
-        // until the user answers so no bytes are lost or written prematurely.
-        bool awaitingConflict = false;
-        // FileEnd can arrive while a conflict prompt is still open; remember it
-        // and finish only after buffered chunks have been replayed.
-        bool endReceived = false;
-        bool endOk = true;
-        QString endError;
-        QList<core::TransferData> pendingData;
+
+        // Precheck (offer stage, before any FileData): the receiving side
+        // resolves every existing target, then sends one decision per entry.
+        bool prechecking = false;
+        QList<PendingConflict> precheckQueue;
+        int precheckCursor = 0;
+        QList<TransferResolution> resolutions; // aligned with entries
+        QHash<QString, QString> renames;        // relativePath -> final name
         QSet<QString> skippedFiles;
-        // Paths the user explicitly approved in a single "overwrite" answer;
-        // replayed chunks for these must not trigger a second prompt.
-        QSet<QString> approvedOverwrites;
         QElapsedTimer timer;
     };
 
@@ -147,8 +164,11 @@ private:
 
     void handleOffer(const QString& peerId, const core::TransferOffer& offer);
     void handleAccept(const QString& peerId, const core::TransferAccept& accept);
-    void acceptTransferLocally(const QUuid& id);
-    void scheduleAcceptFallback(const QUuid& id);
+    void emitNextPrecheckPrompt(const QUuid& id);
+    void finishPrecheck(const QUuid& id);
+    void applyResolutions(TransferState& state,
+                          const QList<core::TransferResolution>& resolutions);
+    void sendOffer(const QUuid& id);
     void handleData(const QString& peerId, const core::TransferData& data);
     void processData(TransferState& state, const core::TransferData& data);
     void handleEnd(const QString& peerId, const core::TransferEnd& end);
@@ -156,9 +176,9 @@ private:
 
     void startSending(const QUuid& id);
     void sendNextChunk(const QUuid& id);
-    // Returns false only for hard errors (illegal path or failed open). An
-    // open conflict or a deliberate Skip is not an error: callers check
-    // state.awaitingConflict / state.file afterwards.
+    // Precheck decisions are already fixed before data arrives. Returns false
+    // only for hard errors (illegal path or failed open); a deliberate Skip is
+    // signalled by leaving state.file null.
     bool prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
     void createDirectories(const TransferState& state);
     void emitProgress(const TransferState& state);

@@ -547,6 +547,34 @@ bool decode(const QByteArray& bytes, TransferEntry* out)
     return stream.in.status() == QDataStream::Ok;
 }
 
+QByteArray encode(const TransferResolution& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.relativePath)
+        || !writeString(stream.out, value.targetName))
+        return {};
+    stream.out << static_cast<quint8>(value.action);
+    return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
+}
+
+bool decode(const QByteArray& bytes, TransferResolution* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->relativePath)
+        || !readString(stream.in, &out->targetName))
+        return false;
+    quint8 action = 0;
+    stream.in >> action;
+    if (action != static_cast<quint8>(TransferAction::Send)
+        && action != static_cast<quint8>(TransferAction::Skip))
+        return false;
+    out->action = static_cast<TransferAction>(action);
+    return stream.in.status() == QDataStream::Ok;
+}
+
 QByteArray encode(const TransferOffer& value)
 {
     QByteArray bytes;
@@ -556,7 +584,8 @@ QByteArray encode(const TransferOffer& value)
         return {};
     }
     stream.out << static_cast<quint8>(value.conflict);
-    if (!writeEntryList(stream.out, value.entries))
+    if (!writeEntryList(stream.out, value.entries)
+        || !writeEntryList(stream.out, value.resolutions))
         return {};
     return bytes;
 }
@@ -577,7 +606,9 @@ bool decode(const QByteArray& bytes, TransferOffer* out)
         return false;
     stream.in >> conflict;
     out->conflict = static_cast<ConflictPolicy>(conflict);
-    return readEntryList(stream.in, &out->entries) && stream.in.status() == QDataStream::Ok;
+    return readEntryList(stream.in, &out->entries)
+            && readEntryList(stream.in, &out->resolutions)
+            && stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const TransferAccept& value)
@@ -585,7 +616,8 @@ QByteArray encode(const TransferAccept& value)
     QByteArray bytes;
     Writer stream(&bytes);
     stream.out << value.id << value.accepted << static_cast<quint8>(value.conflict);
-    if (!writeString(stream.out, value.reason))
+    if (!writeString(stream.out, value.reason)
+        || !writeEntryList(stream.out, value.resolutions))
         return {};
     return bytes;
 }
@@ -598,7 +630,9 @@ bool decode(const QByteArray& bytes, TransferAccept* out)
     quint8 conflict = 0;
     stream.in >> out->id >> out->accepted >> conflict;
     out->conflict = static_cast<ConflictPolicy>(conflict);
-    return readString(stream.in, &out->reason) && stream.in.status() == QDataStream::Ok;
+    return readString(stream.in, &out->reason)
+            && readEntryList(stream.in, &out->resolutions)
+            && stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const TransferData& value)

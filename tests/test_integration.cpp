@@ -47,6 +47,8 @@ private slots:
     void peerPromptedOverwriteReplacesExistingFile();
     void unwritableTargetFailsTransferInsteadOfSilentlySkipping();
     void passiveResponderReportsIncomingTransfer();
+    void noDataMovesBeforeSameNameDecision();
+    void skippedFileNeverReachesDataChannel();
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
     void progressBarHandlesFilesLargerThanTwoGiB();
@@ -933,6 +935,133 @@ void TestIntegration::passiveResponderReportsIncomingTransfer()
     QFile copied(targetA.path() + QStringLiteral("/from-b.bin"));
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), payload);
+}
+
+// The core of the reported bug: while the same-name dialog is open, not a
+// single byte may reach the receiver's data channel (and the target stays
+// untouched). Decisions happen in the offer handshake, before FileData.
+void TestIntegration::noDataMovesBeforeSameNameDecision()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "gate-a", QString());
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "gate-b", QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray incoming(2 * 1024 * 1024, char('N'));
+    const QByteArray stale(6, char('O'));
+    QFile src(source.path() + QStringLiteral("/gate.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(incoming), qint64(incoming.size()));
+    src.close();
+    QFile dst(target.path() + QStringLiteral("/gate.bin"));
+    QVERIFY(dst.open(QIODevice::WriteOnly));
+    QCOMPARE(dst.write(stale), qint64(stale.size()));
+    dst.close();
+
+    QSignalSpy prompt(&fsB, &FileService::conflictPrompt);
+    QSignalSpy progressB(&fsB, &FileService::transferProgress);
+    QSignalSpy finishedB(&fsB, &FileService::transferFinished);
+    const QUuid id = fsA.pushFiles(QStringLiteral("gate-b"),
+                                   { source.path() + QStringLiteral("/gate.bin") },
+                                   target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    QCOMPARE(prompt.at(0).at(1).toString(), QStringLiteral("gate.bin"));
+    QVERIFY(fsB.isAwaitingConflict(id));
+
+    // Let any queued precheck events settle. Nothing may have been written.
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 80);
+    QVERIFY(progressB.isEmpty());
+    QVERIFY(finishedB.isEmpty());
+    QFile untouched(target.path() + QStringLiteral("/gate.bin"));
+    QVERIFY(untouched.open(QIODevice::ReadOnly));
+    QCOMPARE(untouched.readAll(), stale);
+
+    fsB.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finishedB));
+    QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
+    QFile replaced(target.path() + QStringLiteral("/gate.bin"));
+    QVERIFY(replaced.open(QIODevice::ReadOnly));
+    QCOMPARE(replaced.readAll(), incoming);
+}
+
+// A file the receiver chose to skip is filtered out in the handshake: it
+// never occupies the data channel and the existing target is left as-is.
+void TestIntegration::skippedFileNeverReachesDataChannel()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "skip-a", QString());
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "skip-b", QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(64 * 1024, char('S'));
+    const QByteArray stale(5, char('X'));
+    QFile src(source.path() + QStringLiteral("/skip.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QFile dst(target.path() + QStringLiteral("/skip.bin"));
+    QVERIFY(dst.open(QIODevice::WriteOnly));
+    QCOMPARE(dst.write(stale), qint64(stale.size()));
+    dst.close();
+
+    QSet<int> states;
+    QObject::connect(&fsB, &FileService::transferFileState,
+                     [&](const QUuid&, const QString& path, int status, quint64, quint64) {
+                         if (path == QStringLiteral("skip.bin"))
+                             states.insert(status);
+                     });
+    QSignalSpy prompt(&fsB, &FileService::conflictPrompt);
+    QSignalSpy finishedB(&fsB, &FileService::transferFinished);
+    const QUuid id = fsA.pushFiles(QStringLiteral("skip-b"),
+                                   { source.path() + QStringLiteral("/skip.bin") },
+                                   target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    fsB.resolveConflict(id, ConflictDecision::Skip);
+    QVERIFY(waitFor(finishedB));
+    QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
+
+    QVERIFY(states.contains(static_cast<int>(TransferFileStatus::Skipped)));
+    QVERIFY(!states.contains(static_cast<int>(TransferFileStatus::Transferring)));
+    QVERIFY(!states.contains(static_cast<int>(TransferFileStatus::Done)));
+    QFile kept(target.path() + QStringLiteral("/skip.bin"));
+    QVERIFY(kept.open(QIODevice::ReadOnly));
+    QCOMPARE(kept.readAll(), stale);
 }
 
 void TestIntegration::transferReportsPerFileStates()

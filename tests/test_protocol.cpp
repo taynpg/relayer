@@ -273,18 +273,28 @@ void TestProtocol::fileMessagesRoundTrip()
     offer.targetDir = QStringLiteral("D:/downloads");
     offer.conflict = ConflictPolicy::Rename;
     offer.entries.append({ QStringLiteral("/remote/a.bin"), QStringLiteral("a.bin"), false, 99, {} });
+    offer.resolutions.append({ QStringLiteral("a.bin"), TransferAction::Send,
+                               QStringLiteral("a_1.bin") });
+    offer.resolutions.append({ QStringLiteral("b.bin"), TransferAction::Skip, QString() });
     TransferOffer decodedOffer;
     QVERIFY(msg::decode(msg::encode(offer), &decodedOffer));
     QCOMPARE(decodedOffer.id, offer.id);
     QCOMPARE(decodedOffer.role, TransferRole::Pull);
     QCOMPARE(decodedOffer.targetDir, offer.targetDir);
     QCOMPARE(decodedOffer.entries.at(0).relativePath, QStringLiteral("a.bin"));
+    QCOMPARE(decodedOffer.resolutions.size(), 2);
+    QCOMPARE(decodedOffer.resolutions.at(0).action, TransferAction::Send);
+    QCOMPARE(decodedOffer.resolutions.at(0).targetName, QStringLiteral("a_1.bin"));
+    QCOMPARE(decodedOffer.resolutions.at(1).action, TransferAction::Skip);
 
-    TransferAccept accept { offer.id, true, {}, ConflictPolicy::Overwrite };
+    TransferAccept accept { offer.id, true, {}, ConflictPolicy::Overwrite,
+                            { { QStringLiteral("a.bin"), TransferAction::Skip, QString() } } };
     TransferAccept decodedAccept;
     QVERIFY(msg::decode(msg::encode(accept), &decodedAccept));
     QVERIFY(decodedAccept.accepted);
     QCOMPARE(decodedAccept.conflict, ConflictPolicy::Overwrite);
+    QCOMPARE(decodedAccept.resolutions.size(), 1);
+    QCOMPARE(decodedAccept.resolutions.at(0).action, TransferAction::Skip);
 
     TransferData data { offer.id, QStringLiteral("a.bin"), 4096, 8192,
                         QByteArray::fromHex("000102ff00") };

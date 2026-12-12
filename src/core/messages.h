@@ -143,12 +143,31 @@ struct TransferEntry {
     QString fingerprint;
 };
 
+// The receiving side decides each file before any bytes are sent (see
+// PROTOCOL §11.11: the overwrite decision must happen before transfer). A
+// resolution travels with FileOffer (pull) or FileAccept (push) so the sender
+// never sends a file the receiver chose to skip, and knows the final name.
+enum class TransferAction : quint8 {
+    Send = 1,
+    Skip = 2,
+};
+
+struct TransferResolution {
+    QString relativePath;
+    TransferAction action = TransferAction::Send;
+    QString targetName; // used only for Rename: the new relative path
+};
+
 struct TransferOffer {
     QUuid id;
     TransferRole role = TransferRole::Push;
     QString targetDir;
     QList<TransferEntry> entries;
     ConflictPolicy conflict = ConflictPolicy::Ask;
+    // Pull: the receiver (offer initiator) prechecks locally and sends its
+    // per-file decisions along with the offer so the sender never sends a
+    // file the receiver chose to skip.
+    QList<TransferResolution> resolutions;
 };
 
 struct TransferAccept {
@@ -156,6 +175,8 @@ struct TransferAccept {
     bool accepted = false;
     QString reason;
     ConflictPolicy conflict = ConflictPolicy::Ask;
+    // Push: the receiver prechecks before accepting and returns each decision.
+    QList<TransferResolution> resolutions;
 };
 
 struct TransferData {
@@ -262,6 +283,9 @@ bool decode(const QByteArray& bytes, TransferEntry* out);
 
 QByteArray encode(const TransferOffer& value);
 bool decode(const QByteArray& bytes, TransferOffer* out);
+
+QByteArray encode(const TransferResolution& value);
+bool decode(const QByteArray& bytes, TransferResolution* out);
 
 QByteArray encode(const TransferAccept& value);
 bool decode(const QByteArray& bytes, TransferAccept* out);
