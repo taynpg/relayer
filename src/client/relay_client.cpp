@@ -44,6 +44,12 @@ void RelayClient::connectToServer(const QString& host, quint16 port, const QStri
     for (Channel channel : { Channel::Control, Channel::Data }) {
         Link& current = link(channel);
         auto* socket = new QTcpSocket(this);
+        // Match the relay's socket tuning. Without a large send buffer an 8 MiB
+        // window is chopped into kernel-default-sized writes, each needing its
+        // own event-loop turn; Nagle also delays small acks behind data.
+        socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4 * 1024 * 1024);
+        socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 4 * 1024 * 1024);
+        socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         current.socket = socket;
         current.decoder = FrameDecoder();
         current.challenge.clear();

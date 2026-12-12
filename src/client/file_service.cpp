@@ -17,6 +17,11 @@ using namespace relayer::core;
 namespace relayer::client {
 
 namespace {
+// Coalesce progress signals to at most ~10 updates/sec. With 1 MiB chunks a
+// loopback transfer can finish a chunk in a few milliseconds; emitting per
+// chunk makes the dialog's speed labels flicker and burns event-loop cycles.
+constexpr qint64 kProgressEmitIntervalMs = 150;
+
 quint64 totalSizeOf(const QList<TransferEntry>& entries)
 {
     quint64 total = 0;
@@ -916,11 +921,11 @@ void FileService::startSending(const QUuid& id)
     pumpSending(id);
 }
 
-void FileService::sendNextChunk(const QUuid& id)
+bool FileService::sendNextChunk(const QUuid& id)
 {
     auto it = m_transfers.find(id);
     if (it == m_transfers.end() || it->cancelled)
-        return;
+        return false;
     TransferState& state = *it;
     // Self-transfers have both halves in this process. The dialog follows the
     // receiving half's real write progress (relayed above), so the sender must
@@ -972,7 +977,7 @@ void FileService::sendNextChunk(const QUuid& id)
             // half has written the echoed chunks; its echoed FileEnd does that.
             if (!isSelfTransfer(state.peerId))
                 finishTransfer(id, true, {});
-            return;
+            return false;
         }
     }
 
@@ -990,8 +995,9 @@ void FileService::sendNextChunk(const QUuid& id)
         closeFile(state);
         ++state.currentIndex;
         state.currentRelativePath.clear();
-        pumpSending(id);
-        return;
+        // One more pump turn opens the next file (or emits FileEnd). Kept as a
+        // "keep going" signal so the caller can fill the window in one turn.
+        return true;
     }
 
     TransferData data;
@@ -1004,7 +1010,7 @@ void FileService::sendNextChunk(const QUuid& id)
     if (!m_client->sendTo(state.peerId, PeerMessageType::FileData,
                           msg::encode(data), Channel::Data)) {
         finishTransfer(id, false, QStringLiteral("数据通道发送失败"));
-        return;
+        return false;
     }
     ++state.nextSequence;
 
@@ -1015,7 +1021,7 @@ void FileService::sendNextChunk(const QUuid& id)
         emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
                       state.fileOffset, entry.size);
     }
-    pumpSending(id);
+    return true;
 }
 
 // Keep at most core::kTransferWindowChunks unacknowledged chunks in flight.
@@ -1031,15 +1037,27 @@ void FileService::pumpSending(const QUuid& id)
     const quint64 inFlight = state.nextSequence - state.ackedSequence;
     if (inFlight >= static_cast<quint64>(core::kTransferWindowChunks))
         return; // window full: wait for the next cumulative ack
-    // Only one pump may be queued per transfer. Without this, ack arrivals and
-    // chunk sends enqueue parallel callbacks that race on the same file and
-    // sequence counters, skipping chunks or reading EOF too early.
+    // Only one pump may be queued per transfer. Acks and chunk sends both call
+    // pumpSending; without de-duplication several callbacks race on the same
+    // QFile and sequence counters, skipping chunks or hitting EOF too early.
     if (m_sendScheduled.contains(id))
         return;
     m_sendScheduled.insert(id);
     QMetaObject::invokeMethod(this, [this, id]() {
         m_sendScheduled.remove(id);
-        sendNextChunk(id);
+        // Fill the whole window in one event-loop turn instead of queueing a
+        // callback per chunk. sendNextChunk no longer re-queues a pump; this
+        // loop is the single driver, so acks only trigger one new pump pass.
+        while (true) {
+            auto current = m_transfers.find(id);
+            if (current == m_transfers.end() || current->cancelled || !current->weAreSender)
+                return;
+            const quint64 nowInFlight = current->nextSequence - current->ackedSequence;
+            if (nowInFlight >= static_cast<quint64>(core::kTransferWindowChunks))
+                return; // window full: wait for the next cumulative ack
+            if (!sendNextChunk(id))
+                return; // transfer finished or failed
+        }
     }, Qt::QueuedConnection);
 }
 
@@ -1310,8 +1328,13 @@ void FileService::closeFile(TransferState& state)
     state.file = nullptr;
 }
 
-void FileService::emitProgress(const TransferState& state)
+void FileService::emitProgress(TransferState& state)
 {
+    // emitFileState owns the refresh tick: both signals are emitted together
+    // so the dialog's overall bar and per-file rows stay in sync.
+    if (state.progressEmitStarted
+        && state.lastProgressEmit.elapsed() < kProgressEmitIntervalMs)
+        return;
     const double elapsed = std::max<qint64>(1, state.timer.elapsed()) / 1000.0;
     emit transferProgress(state.id, state.currentRelativePath, state.transferredBytes,
                           state.totalBytes, state.transferredBytes / elapsed);
@@ -1320,6 +1343,17 @@ void FileService::emitProgress(const TransferState& state)
 void FileService::emitFileState(const QUuid& id, const QString& relativePath,
                                 TransferFileStatus status, quint64 fileDone, quint64 fileTotal)
 {
+    if (status == TransferFileStatus::Transferring) {
+        auto it = m_transfers.find(id);
+        if (it != m_transfers.end()) {
+            TransferState& state = *it;
+            if (state.progressEmitStarted
+                && state.lastProgressEmit.elapsed() < kProgressEmitIntervalMs)
+                return;
+            state.progressEmitStarted = true;
+            state.lastProgressEmit.restart();
+        }
+    }
     emit transferFileState(id, relativePath, static_cast<int>(status), fileDone, fileTotal);
 }
 

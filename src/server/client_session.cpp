@@ -14,7 +14,7 @@ namespace {
 // Hard backstop: even with end-to-end acks, a broken/malicious peer that never
 // reads could still grow a socket's queued bytes. Refuse to relay more once a
 // connection is this far behind and drop it, rather than buffer without bound.
-constexpr qint64 kMaxQueuedWriteBytes = 16 * 1024 * 1024;
+constexpr qint64 kMaxQueuedWriteBytes = 96 * 1024 * 1024;
 } // namespace
 
 ClientSession::ClientSession(QTcpSocket* socket, RelayServer* server, quint64 internalId)

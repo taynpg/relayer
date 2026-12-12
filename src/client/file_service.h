@@ -170,6 +170,13 @@ private:
         quint64 ackedSequence = 0;
         QElapsedTimer lastAckTimer;
 
+        // UI throttling: a 1 MiB chunk can arrive every few milliseconds on a
+        // loopback transfer. Emitting a signal per chunk makes the dialog's
+        // speed labels flicker and wastes event-loop cycles; intermediate
+        // Transferring reports are coalesced into one per refresh interval.
+        QElapsedTimer lastProgressEmit;
+        bool progressEmitStarted = false;
+
         QElapsedTimer timer;
     };
 
@@ -201,13 +208,16 @@ private:
     void handleCancel(const QString& peerId, const core::TransferCancel& cancel);
 
     void startSending(const QUuid& id);
-    void sendNextChunk(const QUuid& id);
+    // Sends at most one chunk. Returns true when the pump should keep going
+    // (a chunk was sent, or the current file ended and the next should open);
+    // false when the transfer ended or failed.
+    bool sendNextChunk(const QUuid& id);
     // Precheck decisions are already fixed before data arrives. Returns false
     // only for hard errors (illegal path or failed open); a deliberate Skip is
     // signalled by leaving state.file null.
     bool prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
     void createDirectories(const TransferState& state);
-    void emitProgress(const TransferState& state);
+    void emitProgress(TransferState& state);
     void emitFileState(const QUuid& id, const QString& relativePath,
                        TransferFileStatus status, quint64 fileDone, quint64 fileTotal);
     void announceFiles(const TransferState& state);
@@ -223,9 +233,9 @@ private:
     QHash<QUuid, TransferState> m_transfers;
     ConflictPolicy m_conflictPolicy = ConflictPolicy::Ask;
     QTimer m_ackWatchdog;
-    // At most one queued sendNextChunk per transfer. Acks and chunk sends both
+    // At most one queued pump per transfer. Ack arrivals and window fills both
     // call pumpSending; without de-duplication several callbacks race on the
-    // same QFile/nextSequence and can hit EOF early or skip blocks.
+    // same QFile/nextSequence and can skip chunks or read EOF too early.
     QSet<QUuid> m_sendScheduled;
 };
 

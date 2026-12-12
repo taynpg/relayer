@@ -363,7 +363,10 @@ void TestProtocol::transferAckRoundTrip()
     // Flow-control constants must describe a bounded window of whole chunks,
     // with enough slack for a slow receiver and a generous ack timeout.
     QVERIFY(kTransferWindowChunks > 0);
-    QCOMPARE(kTransferWindowChunks * kChunkSize, 8 * 1024 * 1024);
+    // In-flight bytes must stay below the relay's 96 MiB per-socket backstop;
+    // larger windows hit the gate and stall the transfer (measured).
+    QCOMPARE(kTransferWindowChunks * kChunkSize, 64 * 1024 * 1024);
+    QVERIFY(static_cast<quint64>(kTransferWindowChunks) * kChunkSize < 96ULL * 1024 * 1024);
     QVERIFY(kAckTimeoutMs >= 60'000);
     QVERIFY(kProbeTimeoutMs > 0 && kProbeTimeoutMs < kAckTimeoutMs);
 }

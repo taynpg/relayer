@@ -28,12 +28,16 @@ inline constexpr quint32 kMaxStringBytes = 4096;
 inline constexpr quint16 kDefaultPort = 9868;
 inline constexpr int kHeartbeatIntervalMs = 15'000;
 inline constexpr int kConnectionTimeoutMs = 45'000;
-inline constexpr int kChunkSize = 256 * 1024;
+// Larger chunks amortise per-frame encode/decode, socket writes, disk writes
+// and ack round-trips. With a 1 MiB chunk the relay still sees bounded frames
+// (well under the 64 MiB payload cap), but does a quarter of the work per MB.
+inline constexpr int kChunkSize = 4 * 1024 * 1024;
 // Sliding-window flow control: a sender keeps at most this many chunks in
-// flight until the receiver acknowledges them. 32 * 256 KiB = 8 MiB in flight
-// per transfer, still well below the relay's 16 MiB per-socket backstop while
-// giving slow disks enough parallelism to keep a useful transfer rate.
-inline constexpr int kTransferWindowChunks = 32;
+// flight until the receiver acknowledges them. 16 * 4 MiB = 64 MiB in flight
+// per transfer: bounded (well under a whole large file, and below the relay's
+// 96 MiB per-socket backstop) while giving enough pipelining to saturate a
+// loopback link. Larger windows hit the relay backstop and stall the transfer.
+inline constexpr int kTransferWindowChunks = 16;
 // Fail a transfer if the receiver stops acknowledging entirely. A slow disk
 // can easily pause longer than the old 15 s limit; 60 s still detects a dead
 // peer without killing a large transfer that is merely writing slowly.
