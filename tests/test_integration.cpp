@@ -2,6 +2,7 @@
 
 #include "file_service.h"
 #include "relay_client.h"
+#include "transferdialog.h"
 #include "relay_server.h"
 #include "task_service.h"
 
@@ -12,6 +13,7 @@
 #include <QHostAddress>
 #include <QAbstractButton>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSet>
 #include <QTimer>
@@ -20,6 +22,7 @@
 using namespace relayer::client;
 using namespace relayer::core;
 using namespace relayer::server;
+using relayer::gui::TransferDialog;
 
 class TestIntegration : public QObject
 {
@@ -45,6 +48,7 @@ private slots:
     void passiveResponderReportsIncomingTransfer();
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
+    void progressBarHandlesFilesLargerThanTwoGiB();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -923,6 +927,20 @@ void TestIntegration::messageBoxButtonMappingMatchesMainWindow()
     QTimer::singleShot(0, &box, [&]() { overwrite->click(); });
     box.exec();
     QCOMPARE(box.clickedButton(), overwrite);
+}
+
+void TestIntegration::progressBarHandlesFilesLargerThanTwoGiB()
+{
+    TransferDialog dialog(QUuid::createUuid(), QStringLiteral("peer"), false);
+    auto* bar = dialog.findChild<QProgressBar*>();
+    QVERIFY(bar);
+    const quint64 big = 4ULL * 1024 * 1024 * 1024 + 300ULL * 1024 * 1024; // ~4.29 GiB
+    dialog.updateProgress(QStringLiteral("big.rar"), big / 2, big, 0);
+    QCOMPARE(bar->value(), 50);
+    dialog.updateProgress(QStringLiteral("big.rar"), big, big, 0);
+    QCOMPARE(bar->value(), 100);
+    dialog.finish(true, {});
+    QCOMPARE(bar->value(), 100);
 }
 
 QTEST_MAIN(TestIntegration)

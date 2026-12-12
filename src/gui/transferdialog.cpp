@@ -9,7 +9,6 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <climits>
 
 namespace relayer::gui {
 
@@ -133,9 +132,12 @@ void TransferDialog::updateProgress(const QString& file, quint64 done, quint64 t
 {
     if (!file.isEmpty())
         m_fileLabel->setText(QStringLiteral("正在传输：%1").arg(file));
-    const quint64 maximum = std::max<quint64>(1, total);
-    m_bar->setRange(0, static_cast<int>(std::min<quint64>(maximum, INT_MAX)));
-    m_bar->setValue(static_cast<int>(std::min<quint64>(done, maximum)));
+    // Compute the percentage in floating point. Casting byte counts straight
+    // to int overflows above 2 GiB (e.g. a 4.27 GB file showed 13% when done).
+    const double ratio = total ? std::min(1.0, static_cast<double>(done)
+                                          / static_cast<double>(total)) : 0.0;
+    m_bar->setRange(0, 100);
+    m_bar->setValue(static_cast<int>(ratio * 100.0));
     m_detailLabel->setText(QStringLiteral("%1 / %2 · %3 MB/s")
                                .arg(formatSize(done), formatSize(total))
                                .arg(speed / (1024.0 * 1024), 0, 'f', 2));
@@ -240,6 +242,12 @@ void TransferDialog::finish(bool ok, const QString& error)
                                    static_cast<int>(core::TransferFileStatus::Failed));
             }
         }
+    }
+    if (ok) {
+        // Skipped/failed rows can leave the byte counter below the total; a
+        // successful task must still end with a full bar.
+        m_bar->setRange(0, 100);
+        m_bar->setValue(100);
     }
     m_detailLabel->setText(ok ? QStringLiteral("传输完成") : QStringLiteral("传输失败：") + error);
     m_cancel->setEnabled(false);

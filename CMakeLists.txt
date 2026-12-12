@@ -130,6 +130,7 @@ if(RELAYER_BUILD_TESTS)
     add_test(NAME protocol COMMAND test_protocol)
 
     add_executable(test_integration tests/test_integration.cpp
+        src/gui/transferdialog.cpp
         src/client/relay_client.cpp
         src/client/file_service.cpp
         src/client/task_service.cpp
@@ -138,7 +139,8 @@ if(RELAYER_BUILD_TESTS)
         src/server/relay_server.cpp)
     target_include_directories(test_integration PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/server")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/server"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gui")
     target_link_libraries(test_integration PRIVATE relayer_core Qt6::Test Qt6::Widgets)
     add_test(NAME integration COMMAND test_integration)
 endif()
