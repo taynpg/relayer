@@ -104,8 +104,7 @@ private slots:
 
 private:
     void buildUi();
-    void loadHistory();
-    void saveHistory();
+    void fillPathRoots();
     void cacheEntries(const QList<core::FileEntry>& entries);
     void rebuildView();
     void updateExtensionOptions();
@@ -117,7 +116,6 @@ private:
     client::FileService* m_service;
     QString m_peerId;
     QString m_currentPath;
-    QStringList m_history;
     QFileIconProvider m_icons;
     QComboBox* m_pathCombo = nullptr;
     QPushButton* m_filterButton = nullptr;

@@ -2,6 +2,7 @@
 
 #include "MenuIcons.h"
 #include "client_id.h"
+#include "config_path.h"
 #include "protocol.h"
 
 #include <QApplication>
@@ -248,8 +249,7 @@ void MainWindow::buildUi()
 
 void MainWindow::loadSettings()
 {
-    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
-    QSettings settings(iniPath, QSettings::IniFormat);
+    QSettings settings(core::configFilePath(), QSettings::IniFormat);
     const QStringList history = settings.value(QStringLiteral("connections")).toStringList();
     m_serverCombo->addItems(history);
     m_portSpin->setValue(settings.value(QStringLiteral("port"), kDefaultPort).toInt());
@@ -273,8 +273,7 @@ void MainWindow::loadSettings()
 
 void MainWindow::restoreWindowGeometry()
 {
-    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
-    QSettings settings(iniPath, QSettings::IniFormat);
+    QSettings settings(core::configFilePath(), QSettings::IniFormat);
     const QByteArray saved = settings.value(QStringLiteral("windowGeometry")).toByteArray();
     if (!saved.isEmpty() && restoreGeometry(saved))
         return;
@@ -296,8 +295,7 @@ void MainWindow::restoreWindowGeometry()
 
 void MainWindow::saveConnection()
 {
-    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
-    QSettings settings(iniPath, QSettings::IniFormat);
+    QSettings settings(core::configFilePath(), QSettings::IniFormat);
     const QString entry = m_serverCombo->currentText().trimmed();
     QStringList history = settings.value(QStringLiteral("connections")).toStringList();
     history.removeAll(entry);
@@ -402,9 +400,7 @@ void MainWindow::showSettings()
         m_clientId = id;
         const auto policy = static_cast<ConflictPolicy>(policyCombo->currentData().toInt());
         m_service.setConflictPolicy(policy);
-        const QString iniPath = QCoreApplication::applicationDirPath()
-                              + QStringLiteral("/relayer.ini");
-        QSettings settings(iniPath, QSettings::IniFormat);
+        QSettings settings(core::configFilePath(), QSettings::IniFormat);
         settings.setValue(QStringLiteral("id"), m_clientId);
         settings.setValue(QStringLiteral("conflictPolicy"), static_cast<int>(policy));
         settings.sync();
@@ -679,8 +675,7 @@ void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
 void MainWindow::closeEvent(QCloseEvent* event)
 {
     m_mappingWidget->persist();
-    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
-    QSettings settings(iniPath, QSettings::IniFormat);
+    QSettings settings(core::configFilePath(), QSettings::IniFormat);
     settings.setValue(QStringLiteral("windowGeometry"), saveGeometry());
     QMainWindow::closeEvent(event);
 }

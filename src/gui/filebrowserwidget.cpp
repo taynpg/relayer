@@ -6,7 +6,6 @@
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
-#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QDrag>
@@ -26,9 +25,9 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
-#include <QSettings>
 #include <QStandardItem>
 #include <QStandardItemModel>
+#include <QStandardPaths>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -194,7 +193,7 @@ FileBrowserWidget::FileBrowserWidget(Mode mode, client::FileService* service, QW
     , m_service(service)
 {
     buildUi();
-    loadHistory();
+    fillPathRoots();
 
     connect(m_pathCombo->lineEdit(), &QLineEdit::returnPressed, this, &FileBrowserWidget::onVisit);
     connect(m_filterButton, &QPushButton::toggled, this, &FileBrowserWidget::onFilterToggled);
@@ -318,28 +317,18 @@ void FileBrowserWidget::buildUi()
                    &FileBrowserWidget::onDownload);
 }
 
-void FileBrowserWidget::loadHistory()
+void FileBrowserWidget::fillPathRoots()
 {
-    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
-    QSettings settings(iniPath, QSettings::IniFormat);
-    m_history = settings.value(modeKey() + QStringLiteral("History")).toStringList();
-    m_pathCombo->addItems(m_history);
+    // Same starting points as relayFile's ExplorerControl::fillLocalRoots():
+    // the home directory plus every drive (QDir::drives() includes mapped
+    // network drives). These are the only entries in the dropdown — visited
+    // paths are typed/pasted in, not accumulated into the list.
+    const QString home = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
+    m_pathCombo->clear();
+    m_pathCombo->addItem(home.isEmpty() ? QDir::homePath() : home);
+    for (const QFileInfo& drive : QDir::drives())
+        m_pathCombo->addItem(drive.absoluteFilePath());
     goHome();
-}
-
-void FileBrowserWidget::saveHistory()
-{
-    if (m_currentPath.isEmpty())
-        return;
-    m_history.removeAll(m_currentPath);
-    m_history.prepend(m_currentPath);
-    while (m_history.size() > 10)
-        m_history.removeLast();
-    if (m_pathCombo->findText(m_currentPath) < 0)
-        m_pathCombo->insertItem(0, m_currentPath);
-    const QString iniPath = QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
-    QSettings settings(iniPath, QSettings::IniFormat);
-    settings.setValue(modeKey() + QStringLiteral("History"), m_history);
 }
 
 void FileBrowserWidget::setPeerId(const QString& peerId)
@@ -371,7 +360,6 @@ void FileBrowserWidget::navigateTo(const QString& path)
             return;
         }
         cacheEntries(entries);
-        saveHistory();
     } else {
         if (m_peerId.isEmpty()) {
             m_allEntries.clear();
@@ -380,7 +368,6 @@ void FileBrowserWidget::navigateTo(const QString& path)
             return;
         }
         m_service->listRemote(m_peerId, m_currentPath);
-        saveHistory();
     }
 }
 

@@ -2,13 +2,16 @@
 
 #include "auth.h"
 #include "client_id.h"
+#include "config_path.h"
 #include "framecodec.h"
 #include "messages.h"
 #include "path_util.h"
 #include "protocol.h"
 #include "quick_check.h"
 
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 
 using namespace relayer::core;
@@ -31,6 +34,7 @@ private slots:
     void generatedClientIdIsValid();
     void mappingPathsResolveName();
     void quickFingerprintBasics();
+    void configPathIsUnderHome();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -411,6 +415,17 @@ void TestProtocol::quickFingerprintBasics()
     TransferEntry decoded;
     QVERIFY(msg::decode(msg::encode(entry), &decoded));
     QCOMPARE(decoded.fingerprint, fingerprint);
+}
+
+void TestProtocol::configPathIsUnderHome()
+{
+    const QString path = configFilePath();
+    QVERIFY(path.endsWith(QStringLiteral("/.config/relayer/relayer.ini")));
+    const QFileInfo info(path);
+    QCOMPARE(info.fileName(), QStringLiteral("relayer.ini"));
+    // configFilePath() creates the parent directory on demand.
+    QVERIFY(QDir(info.absolutePath()).exists());
+    QVERIFY(!QFileInfo(path).isBundle());
 }
 
 QTEST_MAIN(TestProtocol)

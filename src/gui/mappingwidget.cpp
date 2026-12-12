@@ -1,6 +1,7 @@
 #include "mappingwidget.h"
 
 #include "MenuIcons.h"
+#include "config_path.h"
 #include "platform.h"
 
 #include <QAbstractItemView>
@@ -108,7 +109,7 @@ protected:
 
 QString settingsPath()
 {
-    return QCoreApplication::applicationDirPath() + QStringLiteral("/relayer.ini");
+    return core::configFilePath();
 }
 
 QString profileKey(const QString& name)
