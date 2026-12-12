@@ -30,12 +30,18 @@ inline constexpr int kHeartbeatIntervalMs = 15'000;
 inline constexpr int kConnectionTimeoutMs = 45'000;
 inline constexpr int kChunkSize = 256 * 1024;
 // Sliding-window flow control: a sender keeps at most this many chunks in
-// flight until the receiver acknowledges them. 8 * 256 KiB = 2 MiB in flight
-// per transfer, so the relay never buffers an entire large file.
-inline constexpr int kTransferWindowChunks = 8;
-// Fail a transfer if the receiver stops acknowledging entirely (e.g. it
-// disappears without the server noticing a channel change).
-inline constexpr int kAckTimeoutMs = 15'000;
+// flight until the receiver acknowledges them. 32 * 256 KiB = 8 MiB in flight
+// per transfer, still well below the relay's 16 MiB per-socket backstop while
+// giving slow disks enough parallelism to keep a useful transfer rate.
+inline constexpr int kTransferWindowChunks = 32;
+// Fail a transfer if the receiver stops acknowledging entirely. A slow disk
+// can easily pause longer than the old 15 s limit; 60 s still detects a dead
+// peer without killing a large transfer that is merely writing slowly.
+inline constexpr int kAckTimeoutMs = 60'000;
+// A push initiator first asks the passive peer for destination metadata. An
+// old peer (or a peer that silently dropped the probe) would otherwise leave
+// the transfer stuck at 0% forever, so fail it with a version hint instead.
+inline constexpr int kProbeTimeoutMs = 10'000;
 
 enum class Channel : quint8 {
     Control = 1,
@@ -89,6 +95,10 @@ enum class PeerMessageType : quint16 {
     FileEnd = 23,
     FileCancel = 24,
     FileAck = 25,       // receiver -> sender: cumulative chunk ack (flow control)
+    // Push initiator asks the peer for target-file metadata only. The peer
+    // never prompts or decides; all conflict UI stays on the initiator.
+    FileProbeRequest = 26,
+    FileProbeResponse = 27,
 
     TaskRequest = 30,
     TaskResponse = 31,

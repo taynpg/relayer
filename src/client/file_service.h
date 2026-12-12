@@ -24,6 +24,8 @@ using core::PeerMessageType;
 using core::TransferEntry;
 using core::TransferFileStatus;
 using core::TransferOffer;
+using core::TransferProbeRequest;
+using core::TransferProbeResponse;
 using core::TransferResolution;
 using core::TransferRole;
 
@@ -40,7 +42,8 @@ public:
 
     // A second FileService sharing the same RelayClient acts as the receiving
     // peer for self-transfers, so they use the exact same code path as a real
-    // peer transfer (including same-name conflict prompts).
+    // peer transfer. Same-name prompts are always raised by the initiating
+    // half; the passive half only writes logs.
 
     void listRemote(const QString& peerId, const QString& path, const QString& filter = {});
     void createRemoteDir(const QString& peerId, const QString& path);
@@ -63,9 +66,9 @@ public:
                         const QList<core::TransferResolution>& resolutions = {});
     void cancelTransfer(const QUuid& id, const QString& reason = {});
 
-    // Precheck runs before any data is sent: the receiving side resolves every
-    // same-name conflict and returns one decision per entry. Transfers started
-    // with Overwrite/Skip/Rename skip the prompt; Ask fires conflictPrompt.
+    // Precheck runs before any data is sent. It always belongs to the
+    // initiator: local paths for pull, remote probe results for push. Ask
+    // fires conflictPrompt on the initiator; other policies resolve silently.
     void beginPrecheck(const QUuid& id);
 
     // Same-name policy comes from the local settings dialog, not from the
@@ -87,9 +90,8 @@ public slots:
     void resolveConflict(const QUuid& id, ConflictDecision decision);
 
 signals:
-    // Raised for each existing destination file when the local policy is Ask.
-    // The GUI shows the rough-check result from both sides and calls
-    // resolveConflict(); incoming data is buffered until that happens.
+    // Raised on the initiating side only. The GUI shows the rough-check
+    // result and calls resolveConflict(); no data is sent before that.
     void conflictPrompt(const QUuid& id, const QString& relativePath,
                         const QString& incomingFingerprint, quint64 incomingSize,
                         const QString& localFingerprint, quint64 localSize);
@@ -140,15 +142,19 @@ private:
         TransferRole role = TransferRole::Push;
         bool awaitingOfferResponse = false;
         bool awaitingAccept = false;
+        bool awaitingProbeResponse = false;
         bool cancelled = false;
         ConflictPolicy conflict = ConflictPolicy::Ask;
         QFile* file = nullptr;
         QFile* sourceFile = nullptr; // source side of a local copy
         QString currentRelativePath;
 
-        // Precheck (offer stage, before any FileData): the receiving side
-        // resolves every existing target, then sends one decision per entry.
+        // Precheck (before any FileData): the initiator resolves every
+        // existing target, then puts one decision per entry into FileOffer.
         bool prechecking = false;
+        // Push initiator: the passive peer only reports target metadata.
+        bool probeBased = false;
+        QList<core::TransferProbeEntry> probeEntries;
         QList<PendingConflict> precheckQueue;
         int precheckCursor = 0;
         QList<TransferResolution> resolutions; // aligned with entries
@@ -172,12 +178,19 @@ private:
     void respondRename(const QString& peerId, const core::RenameRequest& request);
     void respondInfo(const QString& peerId, const QString& path);
 
+    void beginRemoteProbe(const QUuid& id);
+    void handleProbeRequest(const QString& peerId, const core::TransferProbeRequest& request);
+    void respondProbe(const QString& peerId, const TransferProbeRequest& request);
+    void handleProbeResponse(const QString& peerId, const TransferProbeResponse& response);
     void handleOffer(const QString& peerId, const core::TransferOffer& offer);
     void handleAccept(const QString& peerId, const core::TransferAccept& accept);
     void emitNextPrecheckPrompt(const QUuid& id);
     void finishPrecheck(const QUuid& id);
     void applyResolutions(TransferState& state,
                           const QList<core::TransferResolution>& resolutions);
+    QList<core::TransferResolution> completeResolutions(
+            const QList<TransferEntry>& entries,
+            const QList<core::TransferResolution>& supplied) const;
     void sendOffer(const QUuid& id);
     void handleData(const QString& peerId, const core::TransferData& data);
     void processData(TransferState& state, const core::TransferData& data);

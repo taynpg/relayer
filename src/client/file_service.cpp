@@ -59,6 +59,8 @@ bool isTransferMessage(PeerMessageType type)
     case PeerMessageType::FileData:
     case PeerMessageType::FileEnd:
     case PeerMessageType::FileCancel:
+    case PeerMessageType::FileProbeRequest:
+    case PeerMessageType::FileProbeResponse:
         return true;
     default:
         return false;
@@ -77,10 +79,6 @@ FileService::FileService(RelayClient* client, bool isLoopbackPeer, QObject* pare
 {
     if (!isLoopbackPeer && client) {
         m_loopbackPeer = new FileService(client, true, this);
-        // The receiving half decides the same-name policy for an incoming
-        // transfer, so it must follow the same local setting.
-        connect(m_loopbackPeer, &FileService::conflictPrompt,
-                this, &FileService::conflictPrompt);
         // The loopback half owns the receiving side; its completion and final
         // per-file states are the ones callers care about for a self-transfer.
         connect(m_loopbackPeer, &FileService::transferFinished,
@@ -99,11 +97,14 @@ FileService::FileService(RelayClient* client, bool isLoopbackPeer, QObject* pare
         // progress, not the sender's "bytes left the socket" count.
         connect(m_loopbackPeer, &FileService::transferProgress,
                 this, &FileService::transferProgress);
+        connect(m_loopbackPeer, &FileService::log, this, &FileService::log);
     }
     // Periodically detect transfers whose receiver has stopped acknowledging.
     // Only the primary (sender-capable) instance runs the watchdog.
     if (!isLoopbackPeer) {
-        m_ackWatchdog.setInterval(core::kAckTimeoutMs / 3);
+        // The probe stage has a shorter deadline than the ack stage, so drive
+        // both from the faster tick rather than waiting a full ack interval.
+        m_ackWatchdog.setInterval(qMin(core::kAckTimeoutMs, core::kProbeTimeoutMs) / 3);
         connect(&m_ackWatchdog, &QTimer::timeout, this, &FileService::checkAckTimeouts);
         m_ackWatchdog.start();
     }
@@ -235,6 +236,18 @@ void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
         PathRequest request;
         if (msg::decode(envelope.body, &request))
             respondInfo(envelope.fromId, request.path);
+        break;
+    }
+    case PeerMessageType::FileProbeRequest: {
+        TransferProbeRequest request;
+        if (msg::decode(envelope.body, &request))
+            handleProbeRequest(envelope.fromId, request);
+        break;
+    }
+    case PeerMessageType::FileProbeResponse: {
+        TransferProbeResponse response;
+        if (msg::decode(envelope.body, &response))
+            handleProbeResponse(envelope.fromId, response);
         break;
     }
     case PeerMessageType::FileOffer: {
@@ -414,14 +427,16 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
         return {};
     }
 
+    const QString resolvedTarget = resolveRemotePath(targetDir);
+
     TransferOffer offer;
     offer.id = QUuid::createUuid();
     offer.role = TransferRole::Push;
-    offer.targetDir = targetDir;
+    offer.targetDir = resolvedTarget;
     offer.conflict = policy;
     offer.entries = entries;
-    // Send the rough-check fingerprint along with each file so the receiver
-    // can tell whether an existing same-name file is probably the same data.
+    // The rough-check fingerprint travels with the offer so the initiator can
+    // show it next to the target metadata reported by the passive peer.
     for (TransferEntry& entry : offer.entries) {
         if (!entry.isDir && !entry.sourcePath.isEmpty())
             entry.fingerprint = quickFingerprint(entry.sourcePath);
@@ -430,12 +445,14 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
     TransferState state;
     state.id = offer.id;
     state.peerId = peerId;
-    state.targetDir = targetDir;
+    state.targetDir = resolvedTarget;
     state.entries = offer.entries;
     state.weAreSender = true;
     state.outgoing = true;
     state.role = TransferRole::Push;
     state.awaitingAccept = true;
+    state.awaitingProbeResponse = true;
+    state.probeBased = true;
     state.conflict = policy;
     state.totalBytes = totalSizeOf(offer.entries);
     state.timer.start();
@@ -443,9 +460,9 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
 
     emit transferCreated(offer.id, offer, true);
     announceFiles(state);
-    m_client->sendTo(peerId, PeerMessageType::FileOffer, msg::encode(offer), Channel::Control);
-    // No accept fallback: the sender must wait for the receiver's precheck
-    // decisions before a single byte goes on the data channel.
+    // Ask the passive peer what is already at the destination. It reports
+    // metadata only; this side applies its own policy and prompts its own user.
+    beginRemoteProbe(offer.id);
     return offer.id;
 }
 
@@ -500,9 +517,7 @@ bool FileService::isSelfTransfer(const QString& peerId) const
 bool FileService::isAwaitingConflict(const QUuid& id) const
 {
     auto it = m_transfers.constFind(id);
-    if (it != m_transfers.constEnd() && it->prechecking)
-        return true;
-    return m_loopbackPeer && m_loopbackPeer->isAwaitingConflict(id);
+    return it != m_transfers.constEnd() && it->prechecking;
 }
 
 void FileService::applyResolutions(TransferState& state,
@@ -518,9 +533,128 @@ void FileService::applyResolutions(TransferState& state,
     }
 }
 
-// Send the offer held in state. For a pull the receiver has already prechecked
-// locally, so the offer carries its decisions; the sender applies them on
-// receipt and never sends a skipped file.
+QList<TransferResolution> FileService::completeResolutions(
+        const QList<TransferEntry>& entries,
+        const QList<TransferResolution>& supplied) const
+{
+    QList<TransferResolution> result = supplied;
+    QSet<QString> seen;
+    for (const TransferResolution& res : result)
+        seen.insert(res.relativePath);
+    for (const TransferEntry& entry : entries) {
+        if (seen.contains(entry.relativePath))
+            continue;
+        TransferResolution res;
+        res.relativePath = entry.relativePath;
+        res.action = TransferAction::Send;
+        result.append(res);
+        seen.insert(entry.relativePath);
+    }
+    return result;
+}
+
+void FileService::beginRemoteProbe(const QUuid& id)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || !it->weAreSender || !it->probeBased
+        || !it->awaitingProbeResponse)
+        return;
+
+    TransferProbeRequest request;
+    request.id = id;
+    request.targetDir = it->targetDir;
+    request.conflict = it->conflict;
+    for (const TransferEntry& entry : it->entries) {
+        TransferEntry probeEntry;
+        probeEntry.relativePath = entry.relativePath;
+        probeEntry.isDir = entry.isDir;
+        probeEntry.size = entry.size;
+        request.entries.append(probeEntry);
+    }
+    emit log(QStringLiteral("检查 %1 的目标文件（同名策略：%2）")
+                 .arg(it->peerId, QString::fromUtf8(policyName(it->conflict))));
+    m_client->sendTo(it->peerId, PeerMessageType::FileProbeRequest,
+                     msg::encode(request), Channel::Control);
+}
+
+void FileService::handleProbeRequest(const QString& peerId,
+                                     const TransferProbeRequest& request)
+{
+    // A self-transfer's echo belongs to the loopback receiver. The primary
+    // half owns the sender state with this id and must not answer twice.
+    auto own = m_transfers.constFind(request.id);
+    if (own != m_transfers.constEnd() && own->weAreSender)
+        return;
+    respondProbe(peerId, request);
+}
+
+void FileService::respondProbe(const QString& peerId, const TransferProbeRequest& request)
+{
+    TransferProbeResponse response;
+    response.id = request.id;
+    response.targetDir = resolveRemotePath(request.targetDir);
+    response.ok = true;
+
+    const QString base = QDir::cleanPath(response.targetDir);
+    for (const TransferEntry& entry : request.entries) {
+        TransferProbeEntry result;
+        result.relativePath = entry.relativePath;
+        if (!entry.isDir) {
+            QString relative = entry.relativePath;
+            relative.replace(QLatin1Char('\\'), QLatin1Char('/'));
+            while (relative.startsWith(QLatin1Char('/')))
+                relative.remove(0, 1);
+            const QString target = QDir::cleanPath(base + QStringLiteral("/") + relative);
+            const QFileInfo info(target);
+            if (info.exists()) {
+                result.exists = true;
+                quint64 localSize = 0;
+                result.fingerprint = quickFingerprint(target, &localSize);
+                result.size = localSize;
+                if (request.conflict == ConflictPolicy::Rename) {
+                    for (int n = 1; n < 10000; ++n) {
+                        const QString candidate = info.absolutePath() + QStringLiteral("/")
+                                + info.completeBaseName() + QStringLiteral("_")
+                                + QString::number(n)
+                                + (info.suffix().isEmpty() ? QString()
+                                                           : QStringLiteral(".") + info.suffix());
+                        if (!QFileInfo::exists(candidate)) {
+                            result.targetName = QDir(base).relativeFilePath(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        response.entries.append(result);
+    }
+
+    emit log(QStringLiteral("收到 %1 的目标检查请求：%2 个条目（仅返回文件信息，不弹窗）")
+                 .arg(peerId).arg(request.entries.size()));
+    m_client->sendTo(peerId, PeerMessageType::FileProbeResponse,
+                     msg::encode(response), Channel::Control);
+}
+
+void FileService::handleProbeResponse(const QString& peerId,
+                                      const TransferProbeResponse& response)
+{
+    Q_UNUSED(peerId)
+    auto it = m_transfers.find(response.id);
+    if (it == m_transfers.end() || !it->awaitingProbeResponse)
+        return;
+    it->awaitingProbeResponse = false;
+    if (!response.ok) {
+        finishTransfer(response.id, false,
+                       response.error.isEmpty() ? QStringLiteral("读取远端目标信息失败")
+                                                : response.error);
+        return;
+    }
+    it->probeEntries = response.entries;
+    beginPrecheck(response.id);
+}
+
+// Send the offer held in state. Precheck has already filled `resolutions`, so
+// the passive side never needs to ask its own user anything.
 void FileService::sendOffer(const QUuid& id)
 {
     auto it = m_transfers.find(id);
@@ -556,46 +690,51 @@ void FileService::handleOffer(const QString& peerId, const TransferOffer& offer)
     state.weAreSender = offer.role == TransferRole::Pull;
     state.outgoing = false;
     state.awaitingOfferResponse = true;
-    // The same-name policy is a local setting; the sender's value is only a
-    // hint and must not override what this user chose in Settings.
-    state.conflict = m_conflictPolicy;
+    // All same-name decisions were made by the initiator. The passive side
+    // follows them and must never substitute its own local setting or prompt.
+    state.conflict = offer.conflict;
+    const QList<TransferResolution> resolutions = completeResolutions(offer.entries,
+                                                                     offer.resolutions);
+    applyResolutions(state, resolutions);
+    for (const TransferResolution& res : resolutions) {
+        if (res.action == TransferAction::Skip)
+            emitFileState(offer.id, res.relativePath, TransferFileStatus::Skipped, 0, 0);
+    }
     state.totalBytes = totalSizeOf(offer.entries);
     state.timer.start();
-    // Pull offers carry the receiver's decisions from its local precheck.
-    if (state.weAreSender)
-        applyResolutions(state, offer.resolutions);
     m_transfers.insert(offer.id, state);
 
-    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节（同名策略：%4）")
+    emit log(QStringLiteral("收到 %1 的传输请求：%2 个条目，%3 字节（被动应答，不弹窗）")
                  .arg(peerId)
                  .arg(offer.entries.size())
-                 .arg(state.totalBytes)
-                 .arg(policyName(state.conflict)));
+                 .arg(state.totalBytes));
     emit transferCreated(offer.id, offer, false);
     announceFiles(state);
 
-    if (state.weAreSender) {
-        // Pull responder: decisions came with the offer, so accept immediately.
-        respondToOffer(offer.id, true, state.conflict);
-    } else {
-        // Push receiver: precheck locally before replying. The accept carries
-        // the decisions so the sender cannot stream a file we will skip.
-        beginPrecheck(offer.id);
-    }
+    respondToOffer(offer.id, true, offer.conflict, resolutions);
 }
 
-// Build one decision per entry by inspecting every target path on disk. Ask
-// is the only policy that needs the user; the others resolve synchronously.
+// Build one decision per entry on the initiating side. Pull inspects a local
+// directory; push uses the passive peer's metadata probe. Ask is the only
+// policy that needs the user, and that user is always the initiator.
 void FileService::beginPrecheck(const QUuid& id)
 {
     auto it = m_transfers.find(id);
-    if (it == m_transfers.end() || it->weAreSender)
+    if (it == m_transfers.end() || !it->outgoing)
         return;
     TransferState& state = *it;
     state.prechecking = true;
     state.precheckQueue.clear();
     state.precheckCursor = 0;
     state.resolutions.clear();
+
+    auto findProbe = [&state](const QString& relativePath) -> const TransferProbeEntry* {
+        for (const TransferProbeEntry& probe : state.probeEntries) {
+            if (probe.relativePath == relativePath)
+                return &probe;
+        }
+        return nullptr;
+    };
 
     for (int i = 0; i < state.entries.size(); ++i) {
         const TransferEntry& entry = state.entries.at(i);
@@ -604,47 +743,67 @@ void FileService::beginPrecheck(const QUuid& id)
         res.action = TransferAction::Send;
         res.targetName = state.renames.value(entry.relativePath);
 
-        if (!entry.isDir && state.targetDir.isEmpty() == false) {
-            QString relative = entry.relativePath;
-            relative.replace(QLatin1Char('\\'), QLatin1Char('/'));
-            while (relative.startsWith(QLatin1Char('/')))
-                relative.remove(0, 1);
-            const QString target = QDir::cleanPath(
-                    QDir::cleanPath(state.targetDir) + QStringLiteral("/") + relative);
-            if (QFileInfo::exists(target)) {
-                switch (state.conflict) {
-                case ConflictPolicy::Skip:
-                    res.action = TransferAction::Skip;
-                    break;
-                case ConflictPolicy::Rename: {
-                    const QFileInfo info(target);
-                    for (int n = 1; n < 10000; ++n) {
-                        const QString candidate = info.absolutePath() + QStringLiteral("/")
-                                + info.completeBaseName() + QStringLiteral("_")
-                                + QString::number(n)
-                                + (info.suffix().isEmpty() ? QString()
-                                                           : QStringLiteral(".") + info.suffix());
-                        if (!QFileInfo::exists(candidate)) {
-                            res.targetName = QDir(state.targetDir).relativeFilePath(candidate);
-                            break;
+        bool exists = false;
+        QString localFingerprint;
+        quint64 localSize = 0;
+
+        if (!entry.isDir) {
+            if (state.probeBased) {
+                if (const TransferProbeEntry* probe = findProbe(entry.relativePath)) {
+                    exists = probe->exists;
+                    localFingerprint = probe->fingerprint;
+                    localSize = probe->size;
+                    if (exists && state.conflict == ConflictPolicy::Rename
+                        && !probe->targetName.isEmpty())
+                        res.targetName = probe->targetName;
+                }
+            } else if (!state.targetDir.isEmpty()) {
+                QString relative = entry.relativePath;
+                relative.replace(QLatin1Char('\\'), QLatin1Char('/'));
+                while (relative.startsWith(QLatin1Char('/')))
+                    relative.remove(0, 1);
+                const QString target = QDir::cleanPath(
+                        QDir::cleanPath(state.targetDir) + QStringLiteral("/") + relative);
+                const QFileInfo info(target);
+                exists = info.exists();
+                if (exists) {
+                    localFingerprint = quickFingerprint(target, &localSize);
+                    if (state.conflict == ConflictPolicy::Rename) {
+                        for (int n = 1; n < 10000; ++n) {
+                            const QString candidate = info.absolutePath() + QStringLiteral("/")
+                                    + info.completeBaseName() + QStringLiteral("_")
+                                    + QString::number(n)
+                                    + (info.suffix().isEmpty() ? QString()
+                                                               : QStringLiteral(".") + info.suffix());
+                            if (!QFileInfo::exists(candidate)) {
+                                res.targetName = QDir(state.targetDir).relativeFilePath(candidate);
+                                break;
+                            }
                         }
                     }
-                    break;
                 }
-                case ConflictPolicy::Ask: {
-                    PendingConflict pending;
-                    pending.entryIndex = i;
-                    pending.incomingFingerprint = entry.fingerprint;
-                    pending.incomingSize = entry.size;
-                    quint64 localSize = 0;
-                    pending.localFingerprint = quickFingerprint(target, &localSize);
-                    pending.localSize = localSize;
-                    state.precheckQueue.append(pending);
-                    break;
-                }
-                case ConflictPolicy::Overwrite:
-                    break;
-                }
+            }
+        }
+
+        if (exists) {
+            switch (state.conflict) {
+            case ConflictPolicy::Skip:
+                res.action = TransferAction::Skip;
+                break;
+            case ConflictPolicy::Rename:
+                break;
+            case ConflictPolicy::Ask: {
+                PendingConflict pending;
+                pending.entryIndex = i;
+                pending.incomingFingerprint = entry.fingerprint;
+                pending.incomingSize = entry.size;
+                pending.localFingerprint = localFingerprint;
+                pending.localSize = localSize;
+                state.precheckQueue.append(pending);
+                break;
+            }
+            case ConflictPolicy::Overwrite:
+                break;
             }
         }
         state.resolutions.append(res);
@@ -686,13 +845,10 @@ void FileService::finishPrecheck(const QUuid& id)
     state.prechecking = false;
     applyResolutions(state, state.resolutions);
 
-    if (state.awaitingOfferResponse) {
-        respondToOffer(id, true, state.conflict, state.resolutions);
-    } else {
-        // Pull initiator: after local precheck, send the offer with decisions.
-        state.awaitingAccept = true;
-        sendOffer(id);
-    }
+    // Only initiators run precheck. The offer always carries the final
+    // decisions so the passive side can answer without any user interaction.
+    state.awaitingAccept = true;
+    sendOffer(id);
 }
 
 void FileService::respondToOffer(const QUuid& id, bool accepted, ConflictPolicy policy,
@@ -904,17 +1060,34 @@ void FileService::handleAck(const QString& peerId, const core::TransferAck& ack)
 void FileService::checkAckTimeouts()
 {
     QList<QUuid> timedOut;
+    QList<QUuid> probeTimedOut;
     for (auto it = m_transfers.constBegin(); it != m_transfers.constEnd(); ++it) {
         const TransferState& state = it.value();
         if (!state.weAreSender || state.cancelled)
             continue;
+        if (state.awaitingProbeResponse) {
+            if (state.timer.elapsed() >= core::kProbeTimeoutMs)
+                probeTimedOut.append(it.key());
+            continue;
+        }
         if (state.nextSequence <= state.ackedSequence)
             continue; // nothing in flight
         if (state.lastAckTimer.elapsed() >= core::kAckTimeoutMs)
             timedOut.append(it.key());
     }
-    for (const QUuid& id : timedOut)
-        finishTransfer(id, false, QStringLiteral("接收端确认超时"));
+    for (const QUuid& id : probeTimedOut) {
+        emit log(QStringLiteral("%1 未响应文件探测，传输终止").arg(m_transfers.value(id).peerId));
+        finishTransfer(id, false,
+                       QStringLiteral("对端未响应文件探测（请确认两端使用相同版本；旧版本不认识 FILE_PROBE_REQ）"));
+    }
+    for (const QUuid& id : timedOut) {
+        const TransferState& state = m_transfers.value(id);
+        finishTransfer(id, false,
+                       QStringLiteral("接收端确认超时（已发送 %1/%2 字节，未确认 %3 块）")
+                           .arg(state.transferredBytes)
+                           .arg(state.totalBytes)
+                           .arg(state.nextSequence - state.ackedSequence));
+    }
 }
 
 bool FileService::prepareOutputFile(TransferState& state, const QString& relativePath,
@@ -985,12 +1158,8 @@ void FileService::handleData(const QString& peerId, const TransferData& data)
 void FileService::resolveConflict(const QUuid& id, ConflictDecision decision)
 {
     auto it = m_transfers.find(id);
-    if (it == m_transfers.end() || !it->prechecking) {
-        // A self-transfer's precheck belongs to the loopback half.
-        if (m_loopbackPeer)
-            m_loopbackPeer->resolveConflict(id, decision);
+    if (it == m_transfers.end() || !it->prechecking)
         return;
-    }
     TransferState& state = *it;
     if (state.precheckCursor >= state.precheckQueue.size())
         return;

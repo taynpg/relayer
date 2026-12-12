@@ -138,15 +138,15 @@ struct TransferEntry {
     QString relativePath;
     bool isDir = false;
     quint64 size = 0;
-    // Sender-side quick fingerprint (size + first 64 KiB). Used when a
-    // receiver finds an existing file with the same name and asks the user.
+    // Initiator-side quick fingerprint (size + first 64 KiB). Used when the
+    // initiator finds an existing target and asks its own user.
     QString fingerprint;
 };
 
-// The receiving side decides each file before any bytes are sent (see
-// PROTOCOL §11.11: the overwrite decision must happen before transfer). A
-// resolution travels with FileOffer (pull) or FileAccept (push) so the sender
-// never sends a file the receiver chose to skip, and knows the final name.
+// The initiating side decides every file before any bytes are sent. The
+// passive side only answers a metadata probe and then follows the resolutions
+// carried by FileOffer. This keeps all prompts on the machine the user is
+// operating and still guarantees the decision happens before FileData.
 enum class TransferAction : quint8 {
     Send = 1,
     Skip = 2,
@@ -158,15 +158,41 @@ struct TransferResolution {
     QString targetName; // used only for Rename: the new relative path
 };
 
+// Push initiator asks the passive peer to inspect target paths. This is a
+// metadata probe only: the peer reports what exists and a rename candidate,
+// but never shows UI or makes a conflict decision. The initiator applies its
+// own policy and sends the final resolutions inside FileOffer.
+struct TransferProbeEntry {
+    QString relativePath;
+    bool exists = false;
+    quint64 size = 0;
+    QString fingerprint;
+    QString targetName;
+};
+
+struct TransferProbeRequest {
+    QUuid id;
+    QString targetDir;
+    ConflictPolicy conflict = ConflictPolicy::Ask;
+    QList<TransferEntry> entries;
+};
+
+struct TransferProbeResponse {
+    QUuid id;
+    QString targetDir;
+    bool ok = false;
+    QString error;
+    QList<TransferProbeEntry> entries;
+};
+
 struct TransferOffer {
     QUuid id;
     TransferRole role = TransferRole::Push;
     QString targetDir;
     QList<TransferEntry> entries;
     ConflictPolicy conflict = ConflictPolicy::Ask;
-    // Pull: the receiver (offer initiator) prechecks locally and sends its
-    // per-file decisions along with the offer so the sender never sends a
-    // file the receiver chose to skip.
+    // Always filled by the initiator after its local/remote probe. The
+    // passive side never prompts and simply follows these decisions.
     QList<TransferResolution> resolutions;
 };
 
@@ -175,7 +201,7 @@ struct TransferAccept {
     bool accepted = false;
     QString reason;
     ConflictPolicy conflict = ConflictPolicy::Ask;
-    // Push: the receiver prechecks before accepting and returns each decision.
+    // Echo of the initiator's decisions; the passive side has no prompts.
     QList<TransferResolution> resolutions;
 };
 
@@ -290,6 +316,15 @@ bool decode(const QByteArray& bytes, FileInfoResponse* out);
 
 QByteArray encode(const TransferEntry& value);
 bool decode(const QByteArray& bytes, TransferEntry* out);
+
+QByteArray encode(const TransferProbeEntry& value);
+bool decode(const QByteArray& bytes, TransferProbeEntry* out);
+
+QByteArray encode(const TransferProbeRequest& value);
+bool decode(const QByteArray& bytes, TransferProbeRequest* out);
+
+QByteArray encode(const TransferProbeResponse& value);
+bool decode(const QByteArray& bytes, TransferProbeResponse* out);
 
 QByteArray encode(const TransferOffer& value);
 bool decode(const QByteArray& bytes, TransferOffer* out);

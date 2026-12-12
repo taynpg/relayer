@@ -145,10 +145,15 @@ int main(int argc, char* argv[])
     });
     QObject::connect(&client, &RelayClient::envelopeReceived,
                      [&client](const Envelope& envelope, Channel channel) {
-                         printLog(QStringLiteral("from %1 via %2: %3 (%4 bytes)")
-                                      .arg(envelope.fromId, typeName(channel),
-                                           typeName(envelope.type),
-                                           QString::number(envelope.body.size())));
+                         // Chunk data and its ACK are high-frequency flow-control
+                         // traffic; printing every frame only floods the console.
+                         if (envelope.type != PeerMessageType::FileData
+                             && envelope.type != PeerMessageType::FileAck) {
+                             printLog(QStringLiteral("from %1 via %2: %3 (%4 bytes)")
+                                          .arg(envelope.fromId, typeName(channel),
+                                               typeName(envelope.type),
+                                               QString::number(envelope.body.size())));
+                         }
                          // Answer link probes so a GUI client can test both links.
                          if (envelope.type == PeerMessageType::EchoRequest) {
                              EchoPayload payload;
@@ -163,5 +168,6 @@ int main(int argc, char* argv[])
     client.connectToServer(parser.value(QStringLiteral("host")), port,
                            parser.value(QStringLiteral("id")), token);
     printLog(QStringLiteral("relayer-cli %1 started (Ctrl+C to quit)").arg(applicationVersion()));
+    printLog(QStringLiteral("protocol: FILE_PROBE_REQ/RESP supported (peer types 26/27)"));
     return app.exec();
 }

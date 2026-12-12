@@ -30,6 +30,7 @@ private slots:
     void messageRoundTrips();
     void envelopeKeepsBinaryBody();
     void fileMessagesRoundTrip();
+    void transferProbeRoundTrip();
     void transferAckRoundTrip();
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
@@ -317,6 +318,39 @@ void TestProtocol::fileMessagesRoundTrip()
     QCOMPARE(decodedCancel.reason, cancel.reason);
 }
 
+void TestProtocol::transferProbeRoundTrip()
+{
+    const QUuid id = QUuid::createUuid();
+    TransferProbeRequest request { id, QStringLiteral("D:/downloads"),
+                                   ConflictPolicy::Rename,
+                                   { { QStringLiteral("remote/a.bin"),
+                                       QStringLiteral("a.bin"), false, 99, {} } } };
+    TransferProbeRequest decodedRequest;
+    QVERIFY(msg::decode(msg::encode(request), &decodedRequest));
+    QCOMPARE(decodedRequest.id, id);
+    QCOMPARE(decodedRequest.conflict, ConflictPolicy::Rename);
+    QCOMPARE(decodedRequest.entries.size(), 1);
+    QCOMPARE(decodedRequest.entries.at(0).relativePath, QStringLiteral("a.bin"));
+
+    TransferProbeResponse response {
+        id, QStringLiteral("D:/downloads"), true, {},
+        { { QStringLiteral("a.bin"), true, 123,
+            QStringLiteral("fingerprint"), QStringLiteral("a_1.bin") } }
+    };
+    TransferProbeResponse decodedResponse;
+    QVERIFY(msg::decode(msg::encode(response), &decodedResponse));
+    QVERIFY(decodedResponse.ok);
+    QCOMPARE(decodedResponse.entries.at(0).size, quint64(123));
+    QCOMPARE(decodedResponse.entries.at(0).fingerprint, QStringLiteral("fingerprint"));
+    QCOMPARE(decodedResponse.entries.at(0).targetName, QStringLiteral("a_1.bin"));
+
+    // Unknown peer types must be logged with their number so an old client
+    // receiving a newer message shows UNKNOWN(26), not a misleading INVALID.
+    QCOMPARE(typeName(PeerMessageType::FileProbeRequest), QStringLiteral("FILE_PROBE_REQ"));
+    QCOMPARE(typeName(PeerMessageType::FileProbeResponse), QStringLiteral("FILE_PROBE_RESP"));
+    QCOMPARE(typeName(static_cast<PeerMessageType>(98)), QStringLiteral("UNKNOWN(98)"));
+}
+
 void TestProtocol::transferAckRoundTrip()
 {
     const QUuid id = QUuid::createUuid();
@@ -326,9 +360,12 @@ void TestProtocol::transferAckRoundTrip()
     QCOMPARE(decoded.id, id);
     QCOMPARE(decoded.ackedSequence, quint64(12345));
 
-    // Flow-control constants must describe a bounded window of whole chunks.
+    // Flow-control constants must describe a bounded window of whole chunks,
+    // with enough slack for a slow receiver and a generous ack timeout.
     QVERIFY(kTransferWindowChunks > 0);
-    QCOMPARE(kTransferWindowChunks * kChunkSize, 2 * 1024 * 1024);
+    QCOMPARE(kTransferWindowChunks * kChunkSize, 8 * 1024 * 1024);
+    QVERIFY(kAckTimeoutMs >= 60'000);
+    QVERIFY(kProbeTimeoutMs > 0 && kProbeTimeoutMs < kAckTimeoutMs);
 }
 
 void TestProtocol::taskMessagesRoundTrip()

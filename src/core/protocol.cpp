@@ -67,12 +67,17 @@ QString typeName(PeerMessageType type)
     case PeerMessageType::FileEnd: return QStringLiteral("FILE_END");
     case PeerMessageType::FileCancel: return QStringLiteral("FILE_CANCEL");
     case PeerMessageType::FileAck: return QStringLiteral("FILE_ACK");
+    case PeerMessageType::FileProbeRequest: return QStringLiteral("FILE_PROBE_REQ");
+    case PeerMessageType::FileProbeResponse: return QStringLiteral("FILE_PROBE_RESP");
     case PeerMessageType::TaskRequest: return QStringLiteral("TASK_REQ");
     case PeerMessageType::TaskResponse: return QStringLiteral("TASK_RESP");
     case PeerMessageType::Error: return QStringLiteral("PEER_ERROR");
     case PeerMessageType::Invalid: break;
     }
-    return QStringLiteral("INVALID");
+    // Print the numeric value for unknown peer types: an older peer will
+    // decode a newer message as UNKNOWN(26) instead of a misleading INVALID,
+    // which makes version mismatches obvious in the log.
+    return QStringLiteral("UNKNOWN(%1)").arg(static_cast<int>(type));
 }
 
 QString typeName(Channel channel)

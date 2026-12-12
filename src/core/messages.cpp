@@ -575,6 +575,79 @@ bool decode(const QByteArray& bytes, TransferResolution* out)
     return stream.in.status() == QDataStream::Ok;
 }
 
+QByteArray encode(const TransferProbeEntry& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeString(stream.out, value.relativePath)
+        || !writeString(stream.out, value.fingerprint)
+        || !writeString(stream.out, value.targetName))
+        return {};
+    stream.out << value.exists << value.size;
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferProbeEntry* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    if (!readString(stream.in, &out->relativePath)
+        || !readString(stream.in, &out->fingerprint)
+        || !readString(stream.in, &out->targetName))
+        return false;
+    stream.in >> out->exists >> out->size;
+    return stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferProbeRequest& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << static_cast<quint8>(value.conflict);
+    if (!writeString(stream.out, value.targetDir)
+        || !writeEntryList(stream.out, value.entries))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferProbeRequest* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    quint8 conflict = 0;
+    stream.in >> out->id >> conflict;
+    out->conflict = static_cast<ConflictPolicy>(conflict);
+    return readString(stream.in, &out->targetDir)
+            && readEntryList(stream.in, &out->entries)
+            && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const TransferProbeResponse& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << value.ok;
+    if (!writeString(stream.out, value.error)
+        || !writeString(stream.out, value.targetDir)
+        || !writeEntryList(stream.out, value.entries))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferProbeResponse* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id >> out->ok;
+    return readString(stream.in, &out->error)
+            && readString(stream.in, &out->targetDir)
+            && readEntryList(stream.in, &out->entries)
+            && stream.in.status() == QDataStream::Ok;
+}
+
 QByteArray encode(const TransferOffer& value)
 {
     QByteArray bytes;

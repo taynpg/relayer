@@ -54,6 +54,7 @@ private slots:
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
     void progressBarHandlesFilesLargerThanTwoGiB();
+    void probeTimeoutReportsVersionHint();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -783,8 +784,8 @@ void TestIntegration::selfTransferWaitsForDecisionBeforeReportingDone()
     QCOMPARE(result.readAll(), payload);
 }
 
-// Two real clients (no loopback): the receiving side asks, then the user
-// chooses overwrite. The destination must actually contain the new bytes.
+// Two real clients (no loopback): the initiating side asks, the passive side
+// stays silent, and the destination must actually contain the new bytes.
 void TestIntegration::peerPromptedOverwriteReplacesExistingFile()
 {
     RelayServer server;
@@ -819,17 +820,19 @@ void TestIntegration::peerPromptedOverwriteReplacesExistingFile()
     QCOMPARE(existing.write(QByteArray(16, char('O'))), qint64(16));
     existing.close();
 
-    QSignalSpy prompt(&fsB, &FileService::conflictPrompt);
+    QSignalSpy promptA(&fsA, &FileService::conflictPrompt);
+    QSignalSpy promptB(&fsB, &FileService::conflictPrompt);
     QSignalSpy finishedA(&fsA, &FileService::transferFinished);
     QSignalSpy finishedB(&fsB, &FileService::transferFinished);
     const QUuid id = fsA.pushFiles(QStringLiteral("receiver"),
                                    { source.path() + QStringLiteral("/same.bin") },
                                    target.path(), ConflictPolicy::Ask);
     QVERIFY(!id.isNull());
-    QVERIFY(waitFor(prompt));
-    QCOMPARE(prompt.at(0).at(1).toString(), QStringLiteral("same.bin"));
+    QVERIFY(waitFor(promptA));
+    QCOMPARE(promptA.at(0).at(1).toString(), QStringLiteral("same.bin"));
+    QVERIFY(promptB.isEmpty()); // passive side never prompts
 
-    fsB.resolveConflict(id, ConflictDecision::Overwrite);
+    fsA.resolveConflict(id, ConflictDecision::Overwrite);
     QVERIFY(waitFor(finishedB));
     QVERIFY(waitFor(finishedA));
     QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
@@ -977,7 +980,8 @@ void TestIntegration::noDataMovesBeforeSameNameDecision()
     QCOMPARE(dst.write(stale), qint64(stale.size()));
     dst.close();
 
-    QSignalSpy prompt(&fsB, &FileService::conflictPrompt);
+    QSignalSpy prompt(&fsA, &FileService::conflictPrompt);
+    QSignalSpy promptB(&fsB, &FileService::conflictPrompt);
     QSignalSpy progressB(&fsB, &FileService::transferProgress);
     QSignalSpy finishedB(&fsB, &FileService::transferFinished);
     const QUuid id = fsA.pushFiles(QStringLiteral("gate-b"),
@@ -986,7 +990,8 @@ void TestIntegration::noDataMovesBeforeSameNameDecision()
     QVERIFY(!id.isNull());
     QVERIFY(waitFor(prompt));
     QCOMPARE(prompt.at(0).at(1).toString(), QStringLiteral("gate.bin"));
-    QVERIFY(fsB.isAwaitingConflict(id));
+    QVERIFY(fsA.isAwaitingConflict(id));
+    QVERIFY(promptB.isEmpty());
 
     // Let any queued precheck events settle. Nothing may have been written.
     QCoreApplication::processEvents(QEventLoop::AllEvents, 80);
@@ -996,7 +1001,7 @@ void TestIntegration::noDataMovesBeforeSameNameDecision()
     QVERIFY(untouched.open(QIODevice::ReadOnly));
     QCOMPARE(untouched.readAll(), stale);
 
-    fsB.resolveConflict(id, ConflictDecision::Overwrite);
+    fsA.resolveConflict(id, ConflictDecision::Overwrite);
     QVERIFY(waitFor(finishedB));
     QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
     QFile replaced(target.path() + QStringLiteral("/gate.bin"));
@@ -1047,14 +1052,16 @@ void TestIntegration::skippedFileNeverReachesDataChannel()
                          if (path == QStringLiteral("skip.bin"))
                              states.insert(status);
                      });
-    QSignalSpy prompt(&fsB, &FileService::conflictPrompt);
+    QSignalSpy prompt(&fsA, &FileService::conflictPrompt);
+    QSignalSpy promptB(&fsB, &FileService::conflictPrompt);
     QSignalSpy finishedB(&fsB, &FileService::transferFinished);
     const QUuid id = fsA.pushFiles(QStringLiteral("skip-b"),
                                    { source.path() + QStringLiteral("/skip.bin") },
                                    target.path(), ConflictPolicy::Ask);
     QVERIFY(!id.isNull());
     QVERIFY(waitFor(prompt));
-    fsB.resolveConflict(id, ConflictDecision::Skip);
+    QVERIFY(promptB.isEmpty());
+    fsA.resolveConflict(id, ConflictDecision::Skip);
     QVERIFY(waitFor(finishedB));
     QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
 
@@ -1097,7 +1104,14 @@ void TestIntegration::slidingWindowBoundsInFlightData()
     bool ackEnabled = false;
     QObject::connect(&clientB, &RelayClient::envelopeReceived,
                      [&](const Envelope& env, Channel channel) {
-        if (env.type == PeerMessageType::FileOffer) {
+        if (env.type == PeerMessageType::FileProbeRequest) {
+            TransferProbeRequest request;
+            if (!msg::decode(env.body, &request))
+                return;
+            const TransferProbeResponse response { request.id, request.targetDir, true, {}, {} };
+            clientB.sendTo(env.fromId, PeerMessageType::FileProbeResponse,
+                           msg::encode(response), Channel::Control);
+        } else if (env.type == PeerMessageType::FileOffer) {
             TransferOffer offer;
             if (!msg::decode(env.body, &offer))
                 return;
@@ -1288,6 +1302,31 @@ void TestIntegration::progressBarHandlesFilesLargerThanTwoGiB()
     QCOMPARE(bar->value(), 100);
     dialog.finish(true, {});
     QCOMPARE(bar->value(), 100);
+}
+
+void TestIntegration::probeTimeoutReportsVersionHint()
+{
+    // An old client that never answers FILE_PROBE_REQ used to leave the
+    // transfer stuck at 0% forever. The watchdog must fail it with a hint
+    // pointing at a version mismatch instead.
+    RelayClient client; // deliberately not connected to a server
+    FileService service(&client);
+
+    QTemporaryDir source;
+    QVERIFY(source.isValid());
+    QFile file(source.path() + QStringLiteral("/stuck.bin"));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("x");
+    file.close();
+
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(QStringLiteral("old-peer"),
+                                       { source.path() + QStringLiteral("/stuck.bin") },
+                                       QDir::tempPath(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finished, 12000));
+    QCOMPARE(finished.at(0).at(1).toBool(), false);
+    QVERIFY(finished.at(0).at(2).toString().contains(QStringLiteral("未响应文件探测")));
 }
 
 QTEST_MAIN(TestIntegration)

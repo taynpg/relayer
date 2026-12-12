@@ -531,9 +531,11 @@ void MainWindow::onEnvelopeReceived(const Envelope& envelope, Channel channel)
         }
         return;
     }
-    // FileData is one frame per ~256 KB chunk; logging every frame floods the
-    // log view and slows large transfers. Per-file progress lives in the dialog.
-    if (envelope.type == PeerMessageType::FileData)
+    // FileData and FileAck are one frame per ~256 KB chunk. Logging every
+    // frame floods the log view and slows large transfers; per-file progress
+    // lives in the dialog and ACKs are only flow-control noise.
+    if (envelope.type == PeerMessageType::FileData
+        || envelope.type == PeerMessageType::FileAck)
         return;
     appendLog(QStringLiteral("收到 %1 的 %2（%3 字节，%4）")
                   .arg(envelope.fromId, typeName(envelope.type),
@@ -602,9 +604,9 @@ void MainWindow::onStatusMessage(const QString& message)
 void MainWindow::onTransferCreated(const QUuid& id, const TransferOffer& offer, bool outgoing)
 {
     // Only the peer that initiated the transfer shows a progress dialog.
-    // A passive responder serves files unattended: it has no dialog to show
-    // and must not pop one up (same-name prompts are a separate, local policy
-    // on the receiving side and are still raised via conflictPrompt).
+    // A passive responder serves files unattended: no progress dialog and no
+    // same-name prompt. The initiator owns every interaction, including the
+    // overwrite decision; the passive side only logs.
     if (!outgoing)
         return;
 
