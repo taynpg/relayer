@@ -30,6 +30,7 @@ private slots:
     void messageRoundTrips();
     void envelopeKeepsBinaryBody();
     void fileMessagesRoundTrip();
+    void transferAckRoundTrip();
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
     void mappingPathsResolveName();
@@ -297,12 +298,13 @@ void TestProtocol::fileMessagesRoundTrip()
     QCOMPARE(decodedAccept.resolutions.at(0).action, TransferAction::Skip);
 
     TransferData data { offer.id, QStringLiteral("a.bin"), 4096, 8192,
-                        QByteArray::fromHex("000102ff00") };
+                        QByteArray::fromHex("000102ff00"), 17 };
     TransferData decodedData;
     QVERIFY(msg::decode(msg::encode(data), &decodedData));
     QCOMPARE(decodedData.id, offer.id);
     QCOMPARE(decodedData.offset, quint64(4096));
     QCOMPARE(decodedData.data, data.data);
+    QCOMPARE(decodedData.sequence, quint64(17));
 
     TransferEnd end { offer.id, false, QStringLiteral("cancelled"), 4096 };
     TransferEnd decodedEnd;
@@ -313,6 +315,20 @@ void TestProtocol::fileMessagesRoundTrip()
     TransferCancel decodedCancel;
     QVERIFY(msg::decode(msg::encode(cancel), &decodedCancel));
     QCOMPARE(decodedCancel.reason, cancel.reason);
+}
+
+void TestProtocol::transferAckRoundTrip()
+{
+    const QUuid id = QUuid::createUuid();
+    TransferAck ack { id, 12345 };
+    TransferAck decoded;
+    QVERIFY(msg::decode(msg::encode(ack), &decoded));
+    QCOMPARE(decoded.id, id);
+    QCOMPARE(decoded.ackedSequence, quint64(12345));
+
+    // Flow-control constants must describe a bounded window of whole chunks.
+    QVERIFY(kTransferWindowChunks > 0);
+    QCOMPARE(kTransferWindowChunks * kChunkSize, 2 * 1024 * 1024);
 }
 
 void TestProtocol::taskMessagesRoundTrip()

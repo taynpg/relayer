@@ -100,6 +100,13 @@ FileService::FileService(RelayClient* client, bool isLoopbackPeer, QObject* pare
         connect(m_loopbackPeer, &FileService::transferProgress,
                 this, &FileService::transferProgress);
     }
+    // Periodically detect transfers whose receiver has stopped acknowledging.
+    // Only the primary (sender-capable) instance runs the watchdog.
+    if (!isLoopbackPeer) {
+        m_ackWatchdog.setInterval(core::kAckTimeoutMs / 3);
+        connect(&m_ackWatchdog, &QTimer::timeout, this, &FileService::checkAckTimeouts);
+        m_ackWatchdog.start();
+    }
 }
 
 FileService::~FileService()
@@ -246,6 +253,15 @@ void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
         TransferData data;
         if (msg::decode(envelope.body, &data))
             handleData(envelope.fromId, data);
+        break;
+    }
+    case PeerMessageType::FileAck: {
+        // An ack belongs to the sending half. On a self-transfer it is not
+        // forwarded to the loopback receiver, so it lands here where the
+        // sender state with weAreSender=true lives.
+        TransferAck ack;
+        if (msg::decode(envelope.body, &ack))
+            handleAck(envelope.fromId, ack);
         break;
     }
     case PeerMessageType::FileEnd: {
@@ -737,8 +753,11 @@ void FileService::startSending(const QUuid& id)
         return;
     it->currentIndex = 0;
     it->fileOffset = 0;
+    it->nextSequence = 0;
+    it->ackedSequence = 0;
+    it->lastAckTimer.restart();
     closeFile(*it);
-    QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
+    pumpSending(id);
 }
 
 void FileService::sendNextChunk(const QUuid& id)
@@ -815,7 +834,7 @@ void FileService::sendNextChunk(const QUuid& id)
         closeFile(state);
         ++state.currentIndex;
         state.currentRelativePath.clear();
-        QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
+        pumpSending(id);
         return;
     }
 
@@ -825,11 +844,13 @@ void FileService::sendNextChunk(const QUuid& id)
     data.offset = state.fileOffset;
     data.totalSize = entry.size;
     data.data = chunk;
+    data.sequence = state.nextSequence;
     if (!m_client->sendTo(state.peerId, PeerMessageType::FileData,
                           msg::encode(data), Channel::Data)) {
         finishTransfer(id, false, QStringLiteral("数据通道发送失败"));
         return;
     }
+    ++state.nextSequence;
 
     state.fileOffset += static_cast<quint64>(chunk.size());
     state.transferredBytes += static_cast<quint64>(chunk.size());
@@ -838,7 +859,62 @@ void FileService::sendNextChunk(const QUuid& id)
         emitFileState(id, state.currentRelativePath, TransferFileStatus::Transferring,
                       state.fileOffset, entry.size);
     }
-    QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
+    pumpSending(id);
+}
+
+// Keep at most core::kTransferWindowChunks unacknowledged chunks in flight.
+// The receiver writes each chunk to disk before returning a cumulative ack,
+// so this bounds how much data can pile up inside the relay server. Control
+// traffic is unaffected: it travels on the separate control socket.
+void FileService::pumpSending(const QUuid& id)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || it->cancelled || !it->weAreSender)
+        return;
+    TransferState& state = *it;
+    const quint64 inFlight = state.nextSequence - state.ackedSequence;
+    if (inFlight >= static_cast<quint64>(core::kTransferWindowChunks))
+        return; // window full: wait for the next cumulative ack
+    // Only one pump may be queued per transfer. Without this, ack arrivals and
+    // chunk sends enqueue parallel callbacks that race on the same file and
+    // sequence counters, skipping chunks or reading EOF too early.
+    if (m_sendScheduled.contains(id))
+        return;
+    m_sendScheduled.insert(id);
+    QMetaObject::invokeMethod(this, [this, id]() {
+        m_sendScheduled.remove(id);
+        sendNextChunk(id);
+    }, Qt::QueuedConnection);
+}
+
+void FileService::handleAck(const QString& peerId, const core::TransferAck& ack)
+{
+    Q_UNUSED(peerId)
+    auto it = m_transfers.find(ack.id);
+    if (it == m_transfers.end() || !it->weAreSender || it->cancelled)
+        return;
+    TransferState& state = *it;
+    if (ack.ackedSequence > state.ackedSequence && ack.ackedSequence <= state.nextSequence) {
+        state.ackedSequence = ack.ackedSequence;
+        state.lastAckTimer.restart();
+    }
+    pumpSending(ack.id);
+}
+
+void FileService::checkAckTimeouts()
+{
+    QList<QUuid> timedOut;
+    for (auto it = m_transfers.constBegin(); it != m_transfers.constEnd(); ++it) {
+        const TransferState& state = it.value();
+        if (!state.weAreSender || state.cancelled)
+            continue;
+        if (state.nextSequence <= state.ackedSequence)
+            continue; // nothing in flight
+        if (state.lastAckTimer.elapsed() >= core::kAckTimeoutMs)
+            timedOut.append(it.key());
+    }
+    for (const QUuid& id : timedOut)
+        finishTransfer(id, false, QStringLiteral("接收端确认超时"));
 }
 
 bool FileService::prepareOutputFile(TransferState& state, const QString& relativePath,
@@ -994,6 +1070,17 @@ void FileService::processData(TransferState& state, const TransferData& data)
     else
         emitFileState(state.id, data.relativePath, TransferFileStatus::Transferring,
                       done, data.totalSize);
+
+    // Chunk is safely on disk: acknowledge it cumulatively so the sender can
+    // slide its window forward. Ordered delivery on the data socket guarantees
+    // acks arrive in sequence; take max to be robust against duplicates.
+    core::TransferAck ack;
+    ack.id = data.id;
+    ack.ackedSequence = data.sequence;
+    if (data.sequence > state.ackedSequence)
+        state.ackedSequence = data.sequence;
+    m_client->sendTo(state.peerId, PeerMessageType::FileAck,
+                     msg::encode(ack), Channel::Data);
 }
 
 void FileService::handleEnd(const QString& peerId, const TransferEnd& end)
@@ -1081,6 +1168,7 @@ void FileService::finishTransfer(const QUuid& id, bool ok, const QString& error)
         return;
     closeFile(*it);
     m_transfers.remove(id);
+    m_sendScheduled.remove(id);
     emit transferFinished(id, ok, error);
     emit log(QStringLiteral("传输%1：%2")
                  .arg(ok ? QStringLiteral("完成") : QStringLiteral("失败"),

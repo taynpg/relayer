@@ -29,6 +29,13 @@ inline constexpr quint16 kDefaultPort = 9868;
 inline constexpr int kHeartbeatIntervalMs = 15'000;
 inline constexpr int kConnectionTimeoutMs = 45'000;
 inline constexpr int kChunkSize = 256 * 1024;
+// Sliding-window flow control: a sender keeps at most this many chunks in
+// flight until the receiver acknowledges them. 8 * 256 KiB = 2 MiB in flight
+// per transfer, so the relay never buffers an entire large file.
+inline constexpr int kTransferWindowChunks = 8;
+// Fail a transfer if the receiver stops acknowledging entirely (e.g. it
+// disappears without the server noticing a channel change).
+inline constexpr int kAckTimeoutMs = 15'000;
 
 enum class Channel : quint8 {
     Control = 1,
@@ -81,6 +88,7 @@ enum class PeerMessageType : quint16 {
     FileData = 22,
     FileEnd = 23,
     FileCancel = 24,
+    FileAck = 25,       // receiver -> sender: cumulative chunk ack (flow control)
 
     TaskRequest = 30,
     TaskResponse = 31,

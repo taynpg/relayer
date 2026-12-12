@@ -49,6 +49,8 @@ private slots:
     void passiveResponderReportsIncomingTransfer();
     void noDataMovesBeforeSameNameDecision();
     void skippedFileNeverReachesDataChannel();
+    void slidingWindowBoundsInFlightData();
+    void selfTransferSpansMultipleWindows();
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
     void progressBarHandlesFilesLargerThanTwoGiB();
@@ -1062,6 +1064,155 @@ void TestIntegration::skippedFileNeverReachesDataChannel()
     QFile kept(target.path() + QStringLiteral("/skip.bin"));
     QVERIFY(kept.open(QIODevice::ReadOnly));
     QCOMPARE(kept.readAll(), stale);
+}
+
+// The relay and the sender must not push an entire file when the receiver is
+// slow: the sender keeps at most kTransferWindowChunks blocks in flight. The
+// fake receiver below accepts the offer but withholds acks, so the sender must
+// stop after one window. Once acks are enabled the transfer must resume and
+// deliver every block.
+void TestIntegration::slidingWindowBoundsInFlightData()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+    QVERIFY(port > 0);
+
+    RelayClient clientA;
+    RelayClient clientB;
+    QSignalSpy connectedA(&clientA, &RelayClient::connected);
+    QSignalSpy connectedB(&clientB, &RelayClient::connected);
+    clientA.connectToServer(QStringLiteral("127.0.0.1"), port, QStringLiteral("wa"), QString());
+    clientB.connectToServer(QStringLiteral("127.0.0.1"), port, QStringLiteral("wb"), QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&clientA);
+    QObject::connect(&clientA, &RelayClient::envelopeReceived,
+                     &fsA, &FileService::onEnvelopeReceived);
+
+    int dataCount = 0;
+    quint64 maxSeq = 0;
+    bool ackEnabled = false;
+    QObject::connect(&clientB, &RelayClient::envelopeReceived,
+                     [&](const Envelope& env, Channel channel) {
+        if (env.type == PeerMessageType::FileOffer) {
+            TransferOffer offer;
+            if (!msg::decode(env.body, &offer))
+                return;
+            TransferAccept accept;
+            accept.id = offer.id;
+            accept.accepted = true;
+            accept.conflict = ConflictPolicy::Overwrite;
+            clientB.sendTo(env.fromId, PeerMessageType::FileAccept,
+                           msg::encode(accept), Channel::Control);
+        } else if (env.type == PeerMessageType::FileData && channel == Channel::Data) {
+            TransferData data;
+            if (!msg::decode(env.body, &data))
+                return;
+            ++dataCount;
+            if (data.sequence > maxSeq)
+                maxSeq = data.sequence;
+            if (ackEnabled) {
+                TransferAck ack { data.id, data.sequence };
+                clientB.sendTo(env.fromId, PeerMessageType::FileAck,
+                               msg::encode(ack), Channel::Data);
+            }
+        }
+    });
+
+    QTemporaryDir source;
+    QVERIFY(source.isValid());
+    // Three windows worth of blocks: after the initial window is released the
+    // sender must keep sliding (not dump everything) to deliver the rest.
+    const int blockCount = kTransferWindowChunks * 3 + 6;
+    const QByteArray payload(static_cast<qsizetype>(blockCount) * kChunkSize, char('W'));
+    const QString srcPath = source.path() + QStringLiteral("/window.bin");
+    QFile file(srcPath);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    QSignalSpy finished(&fsA, &FileService::transferFinished);
+    const QUuid id = fsA.pushFiles(QStringLiteral("wb"), { srcPath },
+                                   source.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+
+    // Let the handshake plus one window of data arrive, then give the sender
+    // plenty of time to (incorrectly) dump the rest if it had no flow control.
+    QVERIFY(waitUntil([&]() { return dataCount >= kTransferWindowChunks; }));
+    QElapsedTimer settle;
+    settle.start();
+    while (settle.elapsed() < 300)
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+    const int stoppedAt = dataCount;
+    QVERIFY2(stoppedAt >= kTransferWindowChunks,
+             qPrintable(QStringLiteral("只收到 %1 块").arg(stoppedAt)));
+    QVERIFY2(stoppedAt <= kTransferWindowChunks,
+             qPrintable(QStringLiteral("未按窗口停止：收到 %1 块").arg(stoppedAt)));
+    QVERIFY(finished.isEmpty()); // must not finish before the receiver acked
+
+    // Control channel stays usable while the data window is stalled.
+    QSignalSpy peerList(&clientA, &RelayClient::peerListChanged);
+    clientA.requestPeerList();
+    QVERIFY(waitFor(peerList));
+
+    // Release the window with a cumulative ack; sending must resume to EOF.
+    // The sender completes as soon as its last chunk is handed to the socket,
+    // so wait for the receiver to actually see every block, not for `finished`.
+    ackEnabled = true;
+    TransferAck release { id, maxSeq };
+    clientB.sendTo(QStringLiteral("wa"), PeerMessageType::FileAck,
+                   msg::encode(release), Channel::Data);
+    QVERIFY2(waitUntil([&]() { return dataCount == blockCount; }),
+             qPrintable(QStringLiteral(" reception stalled at %1/%2")
+                            .arg(dataCount).arg(blockCount)));
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+    QCOMPARE(maxSeq, quint64(blockCount - 1));
+}
+
+// A self-transfer shares one RelayClient between the sender and loopback
+// receiver; the cumulative ack must travel the TCP loopback back to the
+// sending half so the window keeps sliding past its first batch.
+void TestIntegration::selfTransferSpansMultipleWindows()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("self-win"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const int blockCount = kTransferWindowChunks * 2 + 3;
+    const QByteArray payload(static_cast<qsizetype>(blockCount) * kChunkSize, char('S'));
+    const QString srcPath = source.path() + QStringLiteral("/selfwin.bin");
+    QFile file(srcPath);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(QStringLiteral("self-win"), { srcPath },
+                                       target.path(), ConflictPolicy::Overwrite);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(finished, 15000));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+
+    QFile copied(target.path() + QStringLiteral("/selfwin.bin"));
+    QVERIFY2(copied.open(QIODevice::ReadOnly), qPrintable(copied.errorString()));
+    QCOMPARE(copied.readAll(), payload);
 }
 
 void TestIntegration::transferReportsPerFileStates()

@@ -154,6 +154,16 @@ private:
         QList<TransferResolution> resolutions; // aligned with entries
         QHash<QString, QString> renames;        // relativePath -> final name
         QSet<QString> skippedFiles;
+
+        // Sliding window (sender side): chunks sent but not yet cumulatively
+        // acknowledged. `nextSequence` is the sequence for the next chunk;
+        // `ackedSequence` is the highest contiguous sequence the receiver has
+        // confirmed. In flight = nextSequence - ackedSequence, bounded by
+        // core::kTransferWindowChunks so the relay never buffers a whole file.
+        quint64 nextSequence = 0;
+        quint64 ackedSequence = 0;
+        QElapsedTimer lastAckTimer;
+
         QElapsedTimer timer;
     };
 
@@ -171,6 +181,9 @@ private:
     void sendOffer(const QUuid& id);
     void handleData(const QString& peerId, const core::TransferData& data);
     void processData(TransferState& state, const core::TransferData& data);
+    void handleAck(const QString& peerId, const core::TransferAck& ack);
+    void pumpSending(const QUuid& id);
+    void checkAckTimeouts();
     void handleEnd(const QString& peerId, const core::TransferEnd& end);
     void handleCancel(const QString& peerId, const core::TransferCancel& cancel);
 
@@ -196,6 +209,11 @@ private:
     FileService* m_loopbackPeer = nullptr;
     QHash<QUuid, TransferState> m_transfers;
     ConflictPolicy m_conflictPolicy = ConflictPolicy::Ask;
+    QTimer m_ackWatchdog;
+    // At most one queued sendNextChunk per transfer. Acks and chunk sends both
+    // call pumpSending; without de-duplication several callbacks race on the
+    // same QFile/nextSequence and can hit EOF early or skip blocks.
+    QSet<QUuid> m_sendScheduled;
 };
 
 } // namespace relayer::client

@@ -645,6 +645,7 @@ QByteArray encode(const TransferData& value)
     stream.out << value.offset << value.totalSize;
     if (!writeBlob(stream.out, value.data))
         return {};
+    stream.out << value.sequence;
     return bytes;
 }
 
@@ -657,7 +658,31 @@ bool decode(const QByteArray& bytes, TransferData* out)
     if (!readString(stream.in, &out->relativePath))
         return false;
     stream.in >> out->offset >> out->totalSize;
-    return readBlob(stream.in, &out->data) && stream.in.status() == QDataStream::Ok;
+    if (!readBlob(stream.in, &out->data))
+        return false;
+    // `sequence` was added with window flow control. Peers on an older build
+    // omit it: keep their data (sequence stays 0) rather than dropping the
+    // whole chunk. They simply get no ack-driven window, which is fine.
+    if (stream.in.status() == QDataStream::Ok)
+        stream.in >> out->sequence;
+    return true;
+}
+
+QByteArray encode(const TransferAck& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    stream.out << value.id << value.ackedSequence;
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, TransferAck* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    stream.in >> out->id >> out->ackedSequence;
+    return stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const TransferEnd& value)

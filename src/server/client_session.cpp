@@ -10,12 +10,25 @@ using namespace relayer::core;
 
 namespace relayer::server {
 
+namespace {
+// Hard backstop: even with end-to-end acks, a broken/malicious peer that never
+// reads could still grow a socket's queued bytes. Refuse to relay more once a
+// connection is this far behind and drop it, rather than buffer without bound.
+constexpr qint64 kMaxQueuedWriteBytes = 16 * 1024 * 1024;
+} // namespace
+
 ClientSession::ClientSession(QTcpSocket* socket, RelayServer* server, quint64 internalId)
     : m_socket(socket)
     , m_server(server)
     , m_internalId(internalId)
 {
     socket->setParent(this);
+    // Match relayFile's transport tuning: a larger kernel buffer avoids the
+    // tiny-window throughput ceiling, and disabling Nagle keeps small control
+    // frames (acks, cancel, end) from stalling behind unacked data segments.
+    socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4 * 1024 * 1024);
+    socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 4 * 1024 * 1024);
+    socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
     connect(socket, &QTcpSocket::readyRead, this, &ClientSession::onReadyRead);
     connect(socket, &QTcpSocket::disconnected, this, &ClientSession::onDisconnected);
 
@@ -63,6 +76,17 @@ void ClientSession::sendFrame(MessageType type, const QByteArray& payload)
     const QByteArray bytes = encodeFrame(frame);
     if (bytes.isEmpty()) {
         emit log(QStringLiteral("frame too large to send, type=%1").arg(typeName(type)));
+        return;
+    }
+    // Control/management frames are tiny and must always be deliverable; only
+    // gate the bulk data frames that can actually pile up. The peer's acks
+    // normally keep this near zero, so hitting the cap means it stopped reading.
+    const bool bulk = (type == MessageType::S2cDeliver);
+    if (bulk && m_socket->bytesToWrite() + bytes.size() > kMaxQueuedWriteBytes) {
+        emit log(QStringLiteral("[%1] 转发积压超限(%2 B)，断线以保护中转服务")
+                     .arg(m_id.isEmpty() ? address() : m_id)
+                     .arg(m_socket->bytesToWrite()));
+        close();
         return;
     }
     m_socket->write(bytes);

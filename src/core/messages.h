@@ -185,6 +185,16 @@ struct TransferData {
     quint64 offset = 0;
     quint64 totalSize = 0;
     QByteArray data;
+    // Monotonic chunk sequence used for cumulative acks (sliding window).
+    quint64 sequence = 0;
+};
+
+// Receiver -> sender, on the data channel. `ackedSequence` is cumulative: all
+// chunks with sequence <= ackedSequence have been written to disk. The sender
+// may release those window slots and send the next chunks.
+struct TransferAck {
+    QUuid id;
+    quint64 ackedSequence = 0;
 };
 
 struct TransferEnd {
@@ -292,6 +302,9 @@ bool decode(const QByteArray& bytes, TransferAccept* out);
 
 QByteArray encode(const TransferData& value);
 bool decode(const QByteArray& bytes, TransferData* out);
+
+QByteArray encode(const TransferAck& value);
+bool decode(const QByteArray& bytes, TransferAck* out);
 
 QByteArray encode(const TransferEnd& value);
 bool decode(const QByteArray& bytes, TransferEnd* out);

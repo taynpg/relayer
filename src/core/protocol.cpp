@@ -66,6 +66,7 @@ QString typeName(PeerMessageType type)
     case PeerMessageType::FileData: return QStringLiteral("FILE_DATA");
     case PeerMessageType::FileEnd: return QStringLiteral("FILE_END");
     case PeerMessageType::FileCancel: return QStringLiteral("FILE_CANCEL");
+    case PeerMessageType::FileAck: return QStringLiteral("FILE_ACK");
     case PeerMessageType::TaskRequest: return QStringLiteral("TASK_REQ");
     case PeerMessageType::TaskResponse: return QStringLiteral("TASK_RESP");
     case PeerMessageType::Error: return QStringLiteral("PEER_ERROR");
