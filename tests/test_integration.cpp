@@ -10,7 +10,11 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHostAddress>
+#include <QAbstractButton>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QSet>
+#include <QTimer>
 #include <QTemporaryDir>
 
 using namespace relayer::client;
@@ -33,8 +37,12 @@ private slots:
     void clientCanRelayToItself();
     void selfTransferCopiesFileLocally();
     void selfTransferPromptsOnSameName();
+    void selfPullPromptedOverwriteReplacesExistingFile();
+    void peerPromptedOverwriteReplacesExistingFile();
+    void unwritableTargetFailsTransferInsteadOfSilentlySkipping();
     void passiveResponderReportsIncomingTransfer();
     void transferReportsPerFileStates();
+    void messageBoxButtonMappingMatchesMainWindow();
 
 private:
     static bool waitFor(QSignalSpy& spy, int timeoutMs = 5000)
@@ -266,7 +274,7 @@ void TestIntegration::fileServiceListsPushAndPull()
     const QUuid pullId = fsA.pullFiles(
         QStringLiteral("B"),
         { { sourceB.path() + QStringLiteral("/pull.bin"), QStringLiteral("pull.bin"), false,
-            static_cast<quint64>(pulled.size()) } },
+            static_cast<quint64>(pulled.size()), {} } },
         targetA.path(), ConflictPolicy::Overwrite);
     QVERIFY(!pullId.isNull());
     QVERIFY(waitFor(finishedPull));
@@ -439,7 +447,7 @@ void TestIntegration::clientCanRelayToItself()
     const QUuid id = service.pullFiles(
         QStringLiteral("self"),
         { { dir.path() + QStringLiteral("/self.txt"), QStringLiteral("copy.txt"), false,
-            static_cast<quint64>(payload.size()) } },
+            static_cast<quint64>(payload.size()), {} } },
         target.path(), ConflictPolicy::Overwrite);
     QVERIFY(!id.isNull());
     QVERIFY(waitFor(finished));
@@ -535,6 +543,162 @@ void TestIntegration::selfTransferPromptsOnSameName()
     QCOMPARE(copied.readAll(), payload);
 }
 
+// Self-pull (download from own remote listing) must follow the same prompt
+// and overwrite path as a push or a two-client transfer.
+void TestIntegration::selfPullPromptedOverwriteReplacesExistingFile()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("self-pull"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(150 * 1024, char('P'));
+    QFile src(source.path() + QStringLiteral("/pull.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QFile existing(target.path() + QStringLiteral("/pull.bin"));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QCOMPARE(existing.write(QByteArray(4, char('X'))), qint64(4));
+    existing.close();
+
+    QSignalSpy prompt(&service, &FileService::conflictPrompt);
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pullFiles(
+        QStringLiteral("self-pull"),
+        { { source.path() + QStringLiteral("/pull.bin"), QStringLiteral("pull.bin"), false,
+            static_cast<quint64>(payload.size()), {} } },
+        target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    QCOMPARE(prompt.at(0).at(1).toString(), QStringLiteral("pull.bin"));
+
+    service.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+
+    QFile copied(target.path() + QStringLiteral("/pull.bin"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), payload);
+}
+
+// Two real clients (no loopback): the receiving side asks, then the user
+// chooses overwrite. The destination must actually contain the new bytes.
+void TestIntegration::peerPromptedOverwriteReplacesExistingFile()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "pusher", QString());
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "receiver", QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(200 * 1024, char('W'));
+    QFile src(source.path() + QStringLiteral("/same.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QFile existing(target.path() + QStringLiteral("/same.bin"));
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QCOMPARE(existing.write(QByteArray(16, char('O'))), qint64(16));
+    existing.close();
+
+    QSignalSpy prompt(&fsB, &FileService::conflictPrompt);
+    QSignalSpy finishedA(&fsA, &FileService::transferFinished);
+    QSignalSpy finishedB(&fsB, &FileService::transferFinished);
+    const QUuid id = fsA.pushFiles(QStringLiteral("receiver"),
+                                   { source.path() + QStringLiteral("/same.bin") },
+                                   target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    QCOMPARE(prompt.at(0).at(1).toString(), QStringLiteral("same.bin"));
+
+    fsB.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finishedB));
+    QVERIFY(waitFor(finishedA));
+    QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
+
+    QFile copied(target.path() + QStringLiteral("/same.bin"));
+    QVERIFY(copied.open(QIODevice::ReadOnly));
+    QCOMPARE(copied.readAll(), payload);
+}
+
+// If the destination exists but cannot be opened for writing (e.g. a folder
+// with the same name), the transfer must fail loudly. Silently marking it
+// skipped and reporting success is what makes "overwrite" look broken.
+void TestIntegration::unwritableTargetFailsTransferInsteadOfSilentlySkipping()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("unwritable"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(64 * 1024, char('U'));
+    QFile src(source.path() + QStringLiteral("/blocked.bin"));
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QVERIFY(QDir(target.path()).mkdir(QStringLiteral("blocked.bin")));
+
+    QSignalSpy prompt(&service, &FileService::conflictPrompt);
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    QList<int> states;
+    QObject::connect(&service, &FileService::transferFileState,
+                     [&](const QUuid&, const QString&, int status, quint64, quint64) {
+                         states.append(status);
+                     });
+
+    const QUuid id = service.pushFiles(
+        QStringLiteral("unwritable"), { source.path() + QStringLiteral("/blocked.bin") },
+        target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(prompt));
+    service.resolveConflict(id, ConflictDecision::Overwrite);
+    QVERIFY(waitFor(finished));
+    QVERIFY(!finished.at(0).at(1).toBool());
+    QVERIFY(states.contains(static_cast<int>(TransferFileStatus::Failed)));
+    QVERIFY(QFileInfo::exists(target.path() + QStringLiteral("/blocked.bin")));
+}
+
 void TestIntegration::passiveResponderReportsIncomingTransfer()
 {
     RelayServer server;
@@ -572,7 +736,7 @@ void TestIntegration::passiveResponderReportsIncomingTransfer()
     const QUuid id = fsA.pullFiles(
         QStringLiteral("server-peer"),
         { { sourceB.path() + QStringLiteral("/from-b.bin"), QStringLiteral("from-b.bin"), false,
-            static_cast<quint64>(payload.size()) } },
+            static_cast<quint64>(payload.size()), {} } },
         targetA.path(), ConflictPolicy::Overwrite);
     QVERIFY(!id.isNull());
     QVERIFY(waitFor(finishedA));
@@ -628,6 +792,23 @@ void TestIntegration::transferReportsPerFileStates()
 
     QVERIFY(seen.contains(static_cast<int>(TransferFileStatus::Transferring)));
     QVERIFY(seen.contains(static_cast<int>(TransferFileStatus::Done)));
+}
+
+// Mirror of MainWindow::onConflictPrompt's button setup: clicking "覆盖"
+// must still be recognized as that button after exec() returns.
+void TestIntegration::messageBoxButtonMappingMatchesMainWindow()
+{
+    QMessageBox box;
+    auto* overwrite = box.addButton(QStringLiteral("覆盖"), QMessageBox::AcceptRole);
+    auto* overwriteAll = box.addButton(QStringLiteral("全部覆盖"), QMessageBox::YesRole);
+    auto* skip = box.addButton(QStringLiteral("跳过"), QMessageBox::RejectRole);
+    auto* skipAll = box.addButton(QStringLiteral("全部跳过"), QMessageBox::NoRole);
+    Q_UNUSED(overwriteAll)
+    Q_UNUSED(skipAll)
+    box.setDefaultButton(skip);
+    QTimer::singleShot(0, &box, [&]() { overwrite->click(); });
+    box.exec();
+    QCOMPARE(box.clickedButton(), overwrite);
 }
 
 QTEST_MAIN(TestIntegration)

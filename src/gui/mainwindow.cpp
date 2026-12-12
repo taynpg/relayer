@@ -29,6 +29,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTimer>
 #include <QTextEdit>
 #include <QVBoxLayout>
 
@@ -634,6 +635,18 @@ void MainWindow::onTransferFinished(const QUuid& id, bool ok, const QString& err
 {
     if (TransferDialog* dialog = m_dialogs.value(id))
         dialog->finish(ok, error);
+    // The sender finishes as soon as FileEnd is emitted, while the receiver
+    // writes the last chunks slightly later. Refresh the local view now and
+    // the remote view once the peer has had time to close the file.
+    if (m_localBrowser)
+        m_localBrowser->refresh();
+    if (m_remoteBrowser && !m_targetId.isEmpty()) {
+        const QString peerId = m_targetId;
+        QTimer::singleShot(300, this, [this, peerId]() {
+            if (m_remoteBrowser && m_targetId == peerId)
+                m_remoteBrowser->refresh();
+        });
+    }
 }
 
 void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
@@ -667,8 +680,17 @@ void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
         decision = client::ConflictDecision::Skip;
     else if (box.clickedButton() == skipAll)
         decision = client::ConflictDecision::SkipAll;
-    appendLog(QStringLiteral("同名冲突：%1（粗校验%2）")
-                  .arg(relativePath, same ? QStringLiteral("一致") : QStringLiteral("不一致")));
+    const char* choice = "取消";
+    switch (decision) {
+    case client::ConflictDecision::Overwrite: choice = "覆盖"; break;
+    case client::ConflictDecision::OverwriteAll: choice = "全部覆盖"; break;
+    case client::ConflictDecision::Skip: choice = "跳过"; break;
+    case client::ConflictDecision::SkipAll: choice = "全部跳过"; break;
+    case client::ConflictDecision::Cancel: break;
+    }
+    appendLog(QStringLiteral("同名冲突：%1（粗校验%2），选择：%3")
+                  .arg(relativePath, same ? QStringLiteral("一致") : QStringLiteral("不一致"))
+                  .arg(QString::fromUtf8(choice)));
     m_service.resolveConflict(id, decision);
 }
 

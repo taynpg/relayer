@@ -675,7 +675,7 @@ void FileService::sendNextChunk(const QUuid& id)
     QMetaObject::invokeMethod(this, [this, id]() { sendNextChunk(id); }, Qt::QueuedConnection);
 }
 
-void FileService::prepareOutputFile(TransferState& state, const QString& relativePath,
+bool FileService::prepareOutputFile(TransferState& state, const QString& relativePath,
                                     quint64 offset)
 {
     QString relative = relativePath;
@@ -684,19 +684,19 @@ void FileService::prepareOutputFile(TransferState& state, const QString& relativ
         relative.remove(0, 1);
     if (relative.isEmpty() || relative.contains(QStringLiteral(".."))) {
         emit log(QStringLiteral("拒绝非法相对路径：%1").arg(relativePath));
-        return;
+        return false;
     }
 
     const QString base = QDir::cleanPath(state.targetDir);
     const QString target = QDir::cleanPath(base + QStringLiteral("/") + relative);
     if (!target.startsWith(base, Qt::CaseInsensitive)) {
         emit log(QStringLiteral("拒绝越界路径：%1").arg(relativePath));
-        return;
+        return false;
     }
 
     const bool exists = QFileInfo::exists(target);
     if (state.conflict == ConflictPolicy::Skip && exists)
-        return;
+        return true; // deliberate skip, handled by processData()
 
     if (state.conflict == ConflictPolicy::Ask && exists
         && !state.approvedOverwrites.contains(relativePath)) {
@@ -718,7 +718,7 @@ void FileService::prepareOutputFile(TransferState& state, const QString& relativ
         state.awaitingConflict = true;
         emit conflictPrompt(state.id, relativePath, incomingFingerprint,
                             incomingSize, localFingerprint, localSize);
-        return; // no output file: handleData buffers the chunk until the answer
+        return true; // no output file: handleData buffers the chunk until the answer
     }
 
     QString finalTarget = target;
@@ -741,10 +741,11 @@ void FileService::prepareOutputFile(TransferState& state, const QString& relativ
     if (!file->open(mode)) {
         emit log(QStringLiteral("无法写入文件：%1").arg(finalTarget));
         delete file;
-        return;
+        return false;
     }
     state.file = file;
     state.currentRelativePath = relativePath;
+    return true;
 }
 
 void FileService::createDirectories(const TransferState& state)
@@ -822,7 +823,12 @@ void FileService::processData(TransferState& state, const TransferData& data)
 
     if (!state.file || state.currentRelativePath != data.relativePath) {
         closeFile(state);
-        prepareOutputFile(state, data.relativePath, data.offset);
+        if (!prepareOutputFile(state, data.relativePath, data.offset)) {
+            emitFileState(state.id, data.relativePath, TransferFileStatus::Failed,
+                          data.offset, data.totalSize);
+            finishTransfer(state.id, false, QStringLiteral("无法写入目标文件"));
+            return;
+        }
         if (state.awaitingConflict) {
             state.pendingData.append(data);
             return;

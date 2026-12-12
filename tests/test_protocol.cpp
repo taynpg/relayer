@@ -272,7 +272,7 @@ void TestProtocol::fileMessagesRoundTrip()
     offer.role = TransferRole::Pull;
     offer.targetDir = QStringLiteral("D:/downloads");
     offer.conflict = ConflictPolicy::Rename;
-    offer.entries.append({ QStringLiteral("/remote/a.bin"), QStringLiteral("a.bin"), false, 99 });
+    offer.entries.append({ QStringLiteral("/remote/a.bin"), QStringLiteral("a.bin"), false, 99, {} });
     TransferOffer decodedOffer;
     QVERIFY(msg::decode(msg::encode(offer), &decodedOffer));
     QCOMPARE(decodedOffer.id, offer.id);

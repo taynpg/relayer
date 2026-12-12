@@ -156,7 +156,10 @@ private:
 
     void startSending(const QUuid& id);
     void sendNextChunk(const QUuid& id);
-    void prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
+    // Returns false only for hard errors (illegal path or failed open). An
+    // open conflict or a deliberate Skip is not an error: callers check
+    // state.awaitingConflict / state.file afterwards.
+    bool prepareOutputFile(TransferState& state, const QString& relativePath, quint64 offset);
     void createDirectories(const TransferState& state);
     void emitProgress(const TransferState& state);
     void emitFileState(const QUuid& id, const QString& relativePath,
