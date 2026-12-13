@@ -71,6 +71,9 @@ add_library(relayer_core STATIC
     src/core/platform.cpp)
 target_include_directories(relayer_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
 target_link_libraries(relayer_core PUBLIC Qt6::Core Qt6::Network)
+# Single source of truth: applicationVersion() lives in core, so every client,
+# server, test and the GUI title must see the same PROJECT_VERSION.
+target_compile_definitions(relayer_core PUBLIC RELAYER_VERSION="${PROJECT_VERSION}")
 
 # ---------------------------------------------------------------------------
 # relayerd: relay server
@@ -115,7 +118,6 @@ target_include_directories(relayer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/client"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gui")
 target_link_libraries(relayer PRIVATE relayer_core Qt6::Widgets SingleApplication::SingleApplication)
-target_compile_definitions(relayer PRIVATE RELAYER_VERSION="${PROJECT_VERSION}")
 relayer_embed_exe_info(relayer ${RELAYER_ICON_DIR}/Gui.ico "relayer GUI client")
 
 # ---------------------------------------------------------------------------

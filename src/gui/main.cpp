@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "protocol.h"
 
 #include <QApplication>
 #include <QIcon>
@@ -11,7 +12,7 @@ int main(int argc, char* argv[])
     SingleApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("relayer"));
     QCoreApplication::setOrganizationName(QStringLiteral("relayer"));
-    QCoreApplication::setApplicationVersion(QStringLiteral(RELAYER_VERSION));
+    QCoreApplication::setApplicationVersion(relayer::core::applicationVersion());
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/Resource/Gui.ico")));
 
     MainWindow window;

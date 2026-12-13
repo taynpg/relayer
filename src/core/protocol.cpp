@@ -91,7 +91,13 @@ QString typeName(Channel channel)
 
 QString applicationVersion()
 {
-    return QStringLiteral("0.1.0");
+    // Defined by relayer_core's PUBLIC compile definition from project(VERSION)
+    // in CMakeLists.txt. Keep the GUI title, CLI banner, server RegisterAck and
+    // protocol Hello on exactly the same number as the release tag.
+#ifndef RELAYER_VERSION
+#define RELAYER_VERSION "0.0.0"
+#endif
+    return QStringLiteral(RELAYER_VERSION);
 }
 
 } // namespace relayer::core

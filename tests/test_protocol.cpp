@@ -37,6 +37,7 @@ private slots:
     void mappingPathsResolveName();
     void quickFingerprintBasics();
     void configPathIsUnderHome();
+    void applicationVersionMatchesProject();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -494,6 +495,13 @@ void TestProtocol::configPathIsUnderHome()
     // configFilePath() creates the parent directory on demand.
     QVERIFY(QDir(info.absolutePath()).exists());
     QVERIFY(!QFileInfo(path).isBundle());
+}
+
+void TestProtocol::applicationVersionMatchesProject()
+{
+    // GUI title / CLI banner / RegisterAck all go through applicationVersion().
+    // It must track project(VERSION) instead of a hard-coded release number.
+    QCOMPARE(applicationVersion(), QStringLiteral(RELAYER_VERSION));
 }
 
 QTEST_MAIN(TestProtocol)
