@@ -14,6 +14,7 @@
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QFile>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHash>
@@ -31,6 +32,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QSet>
 #include <QSettings>
 #include <QSizePolicy>
@@ -151,15 +153,94 @@ protected:
     }
 };
 
+// Other GUI settings still live in relayer.ini; mapping profiles moved to a
+// standalone pretty-printed JSON file so they can be edited by hand.
 QString settingsPath()
 {
     return core::configFilePath();
 }
 
-QString profileKey(const QString& name)
+// Only used once, to import profiles written by the old INI+base64 format.
+QString legacyProfileKey(const QString& name)
 {
     return QStringLiteral("mapping/profile/")
             + QString::fromUtf8(name.toUtf8().toBase64());
+}
+
+QString mappingFilePath()
+{
+    return QDir(core::configFilePath()).filePath(QStringLiteral("mappings.json"));
+}
+
+QJsonArray entriesToJson(const QList<MappingEntry>& entries)
+{
+    QJsonArray array;
+    for (const MappingEntry& entry : entries) {
+        QJsonObject object;
+        object.insert(QStringLiteral("name"), entry.name);
+        object.insert(QStringLiteral("type"), entry.type);
+        object.insert(QStringLiteral("tags"), entry.tags);
+        object.insert(QStringLiteral("localPath"), entry.localPath);
+        object.insert(QStringLiteral("remotePath"), entry.remotePath);
+        object.insert(QStringLiteral("remoteId"), entry.remoteId);
+        array.append(object);
+    }
+    return array;
+}
+
+QList<MappingEntry> entriesFromJson(const QJsonArray& array)
+{
+    QList<MappingEntry> entries;
+    for (const QJsonValue& value : array) {
+        const QJsonObject object = value.toObject();
+        MappingEntry entry;
+        entry.name = object.value(QStringLiteral("name")).toString();
+        entry.type = object.value(QStringLiteral("type")).toString();
+        entry.tags = object.value(QStringLiteral("tags")).toString();
+        entry.localPath = object.value(QStringLiteral("localPath")).toString();
+        entry.remotePath = object.value(QStringLiteral("remotePath")).toString();
+        entry.remoteId = object.value(QStringLiteral("remoteId")).toString();
+        entries.append(entry);
+    }
+    return entries;
+}
+
+bool readMappingFile(QJsonObject* document, QString* error)
+{
+    QFile file(mappingFilePath());
+    if (!file.exists())
+        return false;
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error)
+            *error = file.errorString();
+        return false;
+    }
+    QJsonParseError parseError {};
+    const QJsonDocument parsed = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !parsed.isObject()) {
+        if (error)
+            *error = parseError.errorString();
+        return false;
+    }
+    *document = parsed.object();
+    return true;
+}
+
+bool writeMappingFile(const QJsonObject& document, QString* error)
+{
+    QSaveFile file(mappingFilePath());
+    if (!file.open(QIODevice::WriteOnly)) {
+        if (error)
+            *error = file.errorString();
+        return false;
+    }
+    file.write(QJsonDocument(document).toJson(QJsonDocument::Indented));
+    if (!file.commit()) {
+        if (error)
+            *error = file.errorString();
+        return false;
+    }
+    return true;
 }
 
 // Serialises a remote directory tree by walking it one directory at a time,
@@ -346,19 +427,83 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
 
 void MappingWidget::loadProfiles()
 {
-    QSettings settings(settingsPath(), QSettings::IniFormat);
-    m_profiles = settings.value(QStringLiteral("mapping/profiles")).toStringList();
+    QJsonObject document;
+    QString error;
+    if (!readMappingFile(&document, &error)) {
+        if (!error.isEmpty()) {
+            // Keep the user's broken file instead of silently replacing it.
+            const QString path = mappingFilePath();
+            QFile::rename(path, path + QStringLiteral(".bad"));
+            emit statusMessage(QStringLiteral("对照配置 JSON 解析失败，原文件已另存为 mappings.json.bad：%1")
+                                   .arg(error));
+        } else {
+            // No mappings.json yet: import the old INI+base64 profiles once.
+            QSettings settings(settingsPath(), QSettings::IniFormat);
+            const QStringList legacy = settings.value(QStringLiteral("mapping/profiles"))
+                                               .toStringList();
+            if (!legacy.isEmpty()) {
+                QJsonArray profiles;
+                for (const QString& name : legacy) {
+                    QJsonObject profile;
+                    profile.insert(QStringLiteral("name"), name);
+                    const QByteArray bytes = settings.value(legacyProfileKey(name)).toByteArray();
+                    profile.insert(QStringLiteral("entries"),
+                                   entriesToJson(entriesFromJson(
+                                           QJsonDocument::fromJson(bytes).array())));
+                    profiles.append(profile);
+                }
+                document.insert(QStringLiteral("version"), 1);
+                document.insert(QStringLiteral("current"),
+                                settings.value(QStringLiteral("mapping/current"),
+                                               legacy.first()).toString());
+                document.insert(QStringLiteral("profiles"), profiles);
+                writeMappingFile(document, &error);
+            }
+        }
+    }
+
+    m_profiles.clear();
+    m_profileEntries.clear();
+    const QJsonArray profiles = document.value(QStringLiteral("profiles")).toArray();
+    for (const QJsonValue& value : profiles) {
+        const QJsonObject profile = value.toObject();
+        const QString name = profile.value(QStringLiteral("name")).toString();
+        if (name.isEmpty() || m_profiles.contains(name))
+            continue;
+        m_profiles.append(name);
+        m_profileEntries.insert(name, entriesFromJson(
+                                         profile.value(QStringLiteral("entries")).toArray()));
+    }
     if (m_profiles.isEmpty()) {
         m_profiles << QStringLiteral("默认");
-        settings.setValue(QStringLiteral("mapping/profiles"), m_profiles);
-        settings.setValue(profileKey(m_profiles.first()), QString());
+        m_profileEntries.insert(m_profiles.first(), {});
     }
-    m_currentProfile = settings.value(QStringLiteral("mapping/current"),
-                                      m_profiles.first()).toString();
+    m_currentProfile = document.value(QStringLiteral("current")).toString();
     if (!m_profiles.contains(m_currentProfile))
         m_currentProfile = m_profiles.first();
+    if (!QFile::exists(mappingFilePath()))
+        writeProfiles();
     reloadProfileCombo();
     loadTable();
+}
+
+void MappingWidget::writeProfiles()
+{
+    QJsonArray profiles;
+    for (const QString& name : m_profiles) {
+        QJsonObject profile;
+        profile.insert(QStringLiteral("name"), name);
+        profile.insert(QStringLiteral("entries"),
+                       entriesToJson(m_profileEntries.value(name)));
+        profiles.append(profile);
+    }
+    QJsonObject document;
+    document.insert(QStringLiteral("version"), 1);
+    document.insert(QStringLiteral("current"), m_currentProfile);
+    document.insert(QStringLiteral("profiles"), profiles);
+    QString error;
+    if (!writeMappingFile(document, &error))
+        emit statusMessage(QStringLiteral("对照配置保存失败：%1").arg(error));
 }
 
 void MappingWidget::reloadProfileCombo(const QString& keep)
@@ -389,33 +534,19 @@ void MappingWidget::onProfileChanged()
             saveProfile();
     }
     m_currentProfile = next;
-    QSettings settings(settingsPath(), QSettings::IniFormat);
-    settings.setValue(QStringLiteral("mapping/current"), m_currentProfile);
     m_dirty = false;
+    writeProfiles();
     loadTable();
 }
 
 void MappingWidget::saveProfile()
 {
-    QJsonArray array;
-    for (const MappingEntry& entry : tableEntries()) {
-        QJsonObject object;
-        object.insert(QStringLiteral("name"), entry.name);
-        object.insert(QStringLiteral("type"), entry.type);
-        object.insert(QStringLiteral("tags"), entry.tags);
-        object.insert(QStringLiteral("localPath"), entry.localPath);
-        object.insert(QStringLiteral("remotePath"), entry.remotePath);
-        object.insert(QStringLiteral("remoteId"), entry.remoteId);
-        array.append(object);
-    }
-    QSettings settings(settingsPath(), QSettings::IniFormat);
-    settings.setValue(profileKey(m_currentProfile),
-                      QJsonDocument(array).toJson(QJsonDocument::Compact));
-    settings.setValue(QStringLiteral("mapping/current"), m_currentProfile);
-    settings.setValue(QStringLiteral("mapping/profiles"), m_profiles);
+    const QList<MappingEntry> entries = tableEntries();
+    m_profileEntries.insert(m_currentProfile, entries);
     m_dirty = false;
+    writeProfiles();
     emit statusMessage(QStringLiteral("配置「%1」已保存（%2 条）")
-                           .arg(m_currentProfile).arg(array.size()));
+                           .arg(m_currentProfile).arg(entries.size()));
 }
 
 void MappingWidget::replaceInPaths()
@@ -471,8 +602,9 @@ void MappingWidget::addProfile()
         saveProfile();
     m_profiles.append(name);
     m_currentProfile = name;
+    m_profileEntries.insert(name, QList<MappingEntry>{});
     setTableEntries({});
-    saveProfile();
+    writeProfiles();
     reloadProfileCombo(name);
     m_dirty = false;
     loadTable();
@@ -498,8 +630,9 @@ void MappingWidget::duplicateProfile()
         saveProfile();
     m_profiles.append(name);
     m_currentProfile = name;
+    m_profileEntries.insert(name, entries);
     setTableEntries(entries);
-    saveProfile();
+    writeProfiles();
     reloadProfileCombo(name);
     m_dirty = false;
     loadTable();
@@ -518,12 +651,10 @@ void MappingWidget::removeProfile()
         QMessageBox::Yes | QMessageBox::No);
     if (answer != QMessageBox::Yes)
         return;
-    QSettings settings(settingsPath(), QSettings::IniFormat);
-    settings.remove(profileKey(m_currentProfile));
+    m_profileEntries.remove(m_currentProfile);
     m_profiles.removeAll(m_currentProfile);
-    settings.setValue(QStringLiteral("mapping/profiles"), m_profiles);
     m_currentProfile = m_profiles.first();
-    settings.setValue(QStringLiteral("mapping/current"), m_currentProfile);
+    writeProfiles();
     reloadProfileCombo();
     m_dirty = false;
     loadTable();
@@ -567,22 +698,7 @@ void MappingWidget::setTableEntries(const QList<MappingEntry>& entries)
 
 void MappingWidget::loadTable()
 {
-    QSettings settings(settingsPath(), QSettings::IniFormat);
-    const QByteArray bytes = settings.value(profileKey(m_currentProfile)).toByteArray();
-    QList<MappingEntry> entries;
-    const QJsonArray array = QJsonDocument::fromJson(bytes).array();
-    for (const QJsonValue& value : array) {
-        const QJsonObject object = value.toObject();
-        MappingEntry entry;
-        entry.name = object.value(QStringLiteral("name")).toString();
-        entry.type = object.value(QStringLiteral("type")).toString();
-        entry.tags = object.value(QStringLiteral("tags")).toString();
-        entry.localPath = object.value(QStringLiteral("localPath")).toString();
-        entry.remotePath = object.value(QStringLiteral("remotePath")).toString();
-        entry.remoteId = object.value(QStringLiteral("remoteId")).toString();
-        entries.append(entry);
-    }
-    setTableEntries(entries);
+    setTableEntries(m_profileEntries.value(m_currentProfile));
     m_dirty = false;
     rebuildTags();
     applyFilter();

@@ -100,4 +100,5 @@ Script/       构建打包脚本、NSIS 配置、运行库收集
 ## 说明
 
 - 压缩目录（`TaskKind::CompressDir`）目前为预留接口，尚未实现实际压缩。
-- 口令不会写入配置文件；GUI 的本机 ID、窗口位置、路径对照等配置统一保存在当前用户目录下的 `~/.config/relayer/relayer.ini`（Windows 为 `%USERPROFILE%\.config\relayer\relayer.ini`），不随二进制位置变动，绿色版与安装版共用同一份。
+- 口令不会写入配置文件；GUI 的本机 ID、窗口位置等设置保存在当前用户目录下的 `~/.config/relayer/relayer.ini`（Windows 为 `%USERPROFILE%\.config\relayer\relayer.ini`），不随二进制位置变动，绿色版与安装版共用同一份。
+- 路径对照单独保存在同目录的 `mappings.json`，缩进格式、UTF-8、非 base64，可直接手工编辑（退出 GUI 后再改，避免被程序回写覆盖）。结构为 `{"version":1,"current":"当前配置名","profiles":[{"name":"配置名","entries":[{"name":…,"type":"File"/"Dir","tags":…,"localPath":…,"remotePath":…,"remoteId":…}]}]}`。旧版 `relayer.ini` 中的对照数据会在首次启动时自动导入一次；解析失败的 JSON 会另存为 `mappings.json.bad`，不会直接覆盖。

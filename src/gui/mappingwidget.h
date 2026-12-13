@@ -3,6 +3,7 @@
 #include "file_service.h"
 #include "path_util.h"
 
+#include <QHash>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -87,6 +88,8 @@ private slots:
 
 private:
     void loadProfiles();
+    // Serialise every profile to mappings.json (pretty-printed, UTF-8).
+    void writeProfiles();
     void reloadProfileCombo(const QString& keep = {});
     void loadTable();
     QList<MappingEntry> tableEntries() const;
@@ -106,6 +109,7 @@ private:
     client::FileService* m_service;
     QString m_fallbackPeerId;
     QStringList m_profiles;
+    QHash<QString, QList<MappingEntry>> m_profileEntries;
     QString m_currentProfile;
     bool m_dirty = false;
 
