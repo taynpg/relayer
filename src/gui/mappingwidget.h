@@ -38,6 +38,19 @@ struct MappingProfile {
     QList<MappingEntry> entries;
 };
 
+// One selected mapping row resolved into transfer inputs. Several rows with
+// the same peer and destination are merged into a single transfer so the
+// user sees one dialog with one row per file (relayFile's batch interaction).
+struct MappingTransferPlan {
+    QString peer;
+    QString targetDir;
+    QList<TransferEntry> entries;
+    QString label;
+    bool isDir = false;
+    QString remotePath;  // directory rows: expand after selection
+    QString localName;
+};
+
 // Stores reusable local/remote path pairs in profiles and turns one selected
 // row into a push or pull transfer. Remote ids may override the current peer.
 class MappingWidget : public QWidget
@@ -80,11 +93,10 @@ private:
     void setTableEntries(const QList<MappingEntry>& entries);
     void rebuildTags();
     void applyFilter();
-    void collectRemoteTree(const QString& peerId, const QString& remotePath,
-                           const QString& localName, const QString& localDir);
-    // Single-row transfer workers; return true when a transfer was started.
-    bool uploadRow(const MappingEntry& entry);
-    bool downloadRow(const MappingEntry& entry);
+    // Resolve one selected row without starting a transfer. The caller groups
+    // plans by (peer, destination) and starts one transfer per group.
+    bool uploadPlan(const MappingEntry& entry, MappingTransferPlan& plan);
+    bool downloadPlan(const MappingEntry& entry, MappingTransferPlan& plan);
     // Visible selected rows (deduplicated/sorted); falls back to the current row.
     QList<int> selectedRows() const;
     // Fill rows from a file-browser drag: column 3 = local dir, 4 = remote dir.

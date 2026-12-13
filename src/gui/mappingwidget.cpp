@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 
 namespace relayer::gui {
 namespace {
@@ -48,6 +49,49 @@ namespace {
 // Same MIME type the file browsers put on their drags; shared by literal to
 // avoid a cross-module dependency.
 constexpr char kMappingDragMime[] = "application/x-relayer-files";
+
+// One click on several rows must produce one progress window, not one window
+// per row. A transfer carries a single destination, so rows are merged by
+// (peer, destination) before starting; relayFile does the same at the task
+// window boundary. Rows pointing elsewhere still get their own window.
+struct TransferGroup {
+    QString peer;
+    QString targetDir;
+    QList<TransferEntry> entries;
+    QSet<QString> relativePaths;
+    QStringList labels;
+};
+
+QString groupKey(const QString& peer, const QString& targetDir)
+{
+    return peer + QStringLiteral("\x1f") + targetDir;
+}
+
+void appendUnique(TransferGroup& group, const QList<TransferEntry>& entries)
+{
+    for (const TransferEntry& entry : entries) {
+        if (group.relativePaths.contains(entry.relativePath))
+            continue;
+        group.relativePaths.insert(entry.relativePath);
+        group.entries.append(entry);
+    }
+}
+
+int groupFor(QList<TransferGroup>& groups, QHash<QString, int>& index,
+             const QString& peer, const QString& targetDir)
+{
+    const QString key = groupKey(peer, targetDir);
+    const int existing = index.value(key, -1);
+    if (existing >= 0)
+        return existing;
+    TransferGroup group;
+    group.peer = peer;
+    group.targetDir = targetDir;
+    const int added = groups.size();
+    groups.append(group);
+    index.insert(key, added);
+    return added;
+}
 
 // Table that accepts drops from the sibling file browsers. The actual row
 // filling is delegated back to MappingWidget, which knows the column layout.
@@ -754,28 +798,10 @@ QList<int> MappingWidget::selectedRows() const
     return result;
 }
 
-void MappingWidget::uploadSelected()
+bool MappingWidget::uploadPlan(const MappingEntry& entry, MappingTransferPlan& plan)
 {
-    const QList<int> rows = selectedRows();
-    if (rows.isEmpty()) {
-        emit statusMessage(QStringLiteral("请先选择一条对照条目"));
-        return;
-    }
-    const QList<MappingEntry> all = tableEntries();
-    int started = 0;
-    for (int row : rows) {
-        if (uploadRow(all.value(row)))
-            ++started;
-    }
-    if (rows.size() > 1)
-        emit statusMessage(QStringLiteral("已发起 %1 个上传（共选中 %2 条）")
-                               .arg(started).arg(rows.size()));
-}
-
-bool MappingWidget::uploadRow(const MappingEntry& entry)
-{
-    const QString peer = entry.remoteId.isEmpty() ? m_fallbackPeerId : entry.remoteId;
-    if (peer.isEmpty()) {
+    plan.peer = entry.remoteId.isEmpty() ? m_fallbackPeerId : entry.remoteId;
+    if (plan.peer.isEmpty()) {
         emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
         return false;
     }
@@ -789,9 +815,9 @@ bool MappingWidget::uploadRow(const MappingEntry& entry)
         return false;
     }
     const QString remotePath = core::resolvePathWithName(entry.remotePath, name);
-    const QString remoteDir = core::pathDirectory(entry.remotePath, name);
+    plan.targetDir = core::pathDirectory(entry.remotePath, name);
     const QString remoteName = core::fileNamePart(remotePath);
-    if (remoteDir.isEmpty() || remoteName.isEmpty()) {
+    if (plan.targetDir.isEmpty() || remoteName.isEmpty()) {
         emit statusMessage(QStringLiteral("远端路径不完整：%1").arg(remotePath));
         return false;
     }
@@ -799,9 +825,9 @@ bool MappingWidget::uploadRow(const MappingEntry& entry)
     const bool isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
             || entry.type.contains(QStringLiteral("目录"));
     if (isDir) {
-        QList<TransferEntry> entries = FileService::expandLocalPaths({ localPath });
+        plan.entries = FileService::expandLocalPaths({ localPath });
         const QString localName = core::fileNamePart(localPath);
-        for (TransferEntry& item : entries) {
+        for (TransferEntry& item : plan.entries) {
             if (item.relativePath == localName) {
                 item.relativePath = remoteName;
             } else if (item.relativePath.startsWith(localName + QStringLiteral("/"))) {
@@ -809,15 +835,84 @@ bool MappingWidget::uploadRow(const MappingEntry& entry)
                         + item.relativePath.mid(localName.size());
             }
         }
-        m_service->pushEntries(peer, entries, remoteDir, m_service->conflictPolicy());
     } else {
         const QFileInfo info(localPath);
-        const QList<TransferEntry> entries { { info.absoluteFilePath(), remoteName, false,
-                                               static_cast<quint64>(info.size()), {} } };
-        m_service->pushEntries(peer, entries, remoteDir, m_service->conflictPolicy());
+        plan.entries.append({ info.absoluteFilePath(), remoteName, false,
+                              static_cast<quint64>(info.size()), {} });
     }
-    emit statusMessage(QStringLiteral("已发起上传：%1 → %2@%3")
-                           .arg(localPath, remotePath, peer));
+    plan.label = QStringLiteral("%1 → %2@%3").arg(localPath, remotePath, plan.peer);
+    return true;
+}
+
+void MappingWidget::uploadSelected()
+{
+    const QList<int> rows = selectedRows();
+    if (rows.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择一条对照条目"));
+        return;
+    }
+    const QList<MappingEntry> all = tableEntries();
+    QList<TransferGroup> groups;
+    QHash<QString, int> index;
+    int planned = 0;
+    int failed = 0;
+    for (int row : rows) {
+        MappingTransferPlan plan;
+        if (!uploadPlan(all.value(row), plan)) {
+            ++failed;
+            continue;
+        }
+        TransferGroup& group = groups[groupFor(groups, index, plan.peer, plan.targetDir)];
+        appendUnique(group, plan.entries);
+        group.labels.append(plan.label);
+        ++planned;
+    }
+
+    int started = 0;
+    for (const TransferGroup& group : groups) {
+        if (group.entries.isEmpty())
+            continue;
+        if (!m_service->pushEntries(group.peer, group.entries, group.targetDir,
+                                    m_service->conflictPolicy()).isNull())
+            ++started;
+    }
+    if (groups.size() == 1 && failed == 0 && started > 0) {
+        emit statusMessage(QStringLiteral("已发起上传：%1")
+                               .arg(groups.first().labels.join(QStringLiteral("；"))));
+    } else {
+        emit statusMessage(QStringLiteral("已发起 %1 项上传，%2 个传输任务%3")
+                               .arg(planned).arg(started)
+                               .arg(failed ? QStringLiteral("，%1 项未发起").arg(failed)
+                                           : QString()));
+    }
+}
+
+bool MappingWidget::downloadPlan(const MappingEntry& entry, MappingTransferPlan& plan)
+{
+    plan.peer = entry.remoteId.isEmpty() ? m_fallbackPeerId : entry.remoteId;
+    if (plan.peer.isEmpty()) {
+        emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
+        return false;
+    }
+    const QString name = core::fileNamePart(entry.name);
+    plan.remotePath = core::resolvePathWithName(entry.remotePath, name);
+    if (plan.remotePath.isEmpty()) {
+        emit statusMessage(QStringLiteral("远端路径为空"));
+        return false;
+    }
+    const QString localPath = core::resolvePathWithName(entry.localPath, name);
+    plan.targetDir = core::pathDirectory(entry.localPath, name);
+    plan.localName = core::fileNamePart(localPath);
+    if (plan.targetDir.isEmpty() || plan.localName.isEmpty()) {
+        emit statusMessage(QStringLiteral("本地路径不完整：%1").arg(localPath));
+        return false;
+    }
+
+    plan.isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
+            || entry.type.contains(QStringLiteral("目录"));
+    if (!plan.isDir)
+        plan.entries.append({ plan.remotePath, plan.localName, false, 0, {} });
+    plan.label = QStringLiteral("%2@%1 → %3").arg(plan.peer, plan.remotePath, localPath);
     return true;
 }
 
@@ -829,68 +924,85 @@ void MappingWidget::downloadSelected()
         return;
     }
     const QList<MappingEntry> all = tableEntries();
-    int started = 0;
+
+    // Directory rows need a remote listing before they can be turned into
+    // entries. Hold the whole batch until every listing has landed, otherwise
+    // a file row would open its own dialog while its sibling directory is
+    // still being expanded.
+    struct DirRequest {
+        int group;
+        QString peer;
+        QString remotePath;
+        QString localName;
+    };
+    auto groups = std::make_shared<QList<TransferGroup>>();
+    auto index = std::make_shared<QHash<QString, int>>();
+    QList<DirRequest> dirs;
+    int planned = 0;
+    int failed = 0;
     for (int row : rows) {
-        if (downloadRow(all.value(row)))
-            ++started;
-    }
-    if (rows.size() > 1)
-        emit statusMessage(QStringLiteral("已发起 %1 个下载（共选中 %2 条）")
-                               .arg(started).arg(rows.size()));
-}
-
-bool MappingWidget::downloadRow(const MappingEntry& entry)
-{
-    const QString peer = entry.remoteId.isEmpty() ? m_fallbackPeerId : entry.remoteId;
-    if (peer.isEmpty()) {
-        emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
-        return false;
-    }
-    const QString name = core::fileNamePart(entry.name);
-    const QString remotePath = core::resolvePathWithName(entry.remotePath, name);
-    if (remotePath.isEmpty()) {
-        emit statusMessage(QStringLiteral("远端路径为空"));
-        return false;
-    }
-    const QString localPath = core::resolvePathWithName(entry.localPath, name);
-    const QString localDir = core::pathDirectory(entry.localPath, name);
-    const QString localName = core::fileNamePart(localPath);
-    if (localDir.isEmpty() || localName.isEmpty()) {
-        emit statusMessage(QStringLiteral("本地路径不完整：%1").arg(localPath));
-        return false;
+        MappingTransferPlan plan;
+        if (!downloadPlan(all.value(row), plan)) {
+            ++failed;
+            continue;
+        }
+        const int group = groupFor(*groups, *index, plan.peer, plan.targetDir);
+        if (plan.isDir) {
+            dirs.append({ group, plan.peer, plan.remotePath, plan.localName });
+        } else {
+            TransferGroup& target = (*groups)[group];
+            appendUnique(target, plan.entries);
+            target.labels.append(plan.label);
+        }
+        ++planned;
     }
 
-    const bool isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
-            || entry.type.contains(QStringLiteral("目录"));
-    if (isDir) {
-        collectRemoteTree(peer, remotePath, localName, localDir);
-    } else {
-        const QList<TransferEntry> entries { { remotePath, localName, false, 0, {} } };
-        m_service->pullFiles(peer, entries, localDir, m_service->conflictPolicy());
-    }
-    emit statusMessage(QStringLiteral("已发起下载：%2@%1 → %3")
-                           .arg(peer, remotePath, localPath));
-    return true;
-}
+    auto startPulls = [this, groups, planned, failed]() {
+        int started = 0;
+        for (const TransferGroup& group : *groups) {
+            if (group.entries.isEmpty())
+                continue;
+            if (!m_service->pullFiles(group.peer, group.entries, group.targetDir,
+                                      m_service->conflictPolicy()).isNull())
+                ++started;
+        }
+        if (groups->size() == 1 && failed == 0 && started > 0) {
+            emit statusMessage(QStringLiteral("已发起下载：%1")
+                                   .arg(groups->first().labels.join(QStringLiteral("；"))));
+        } else {
+            emit statusMessage(QStringLiteral("已发起 %1 项下载，%2 个传输任务%3")
+                                   .arg(planned).arg(started)
+                                   .arg(failed ? QStringLiteral("，%1 项未发起").arg(failed)
+                                               : QString()));
+        }
+    };
 
-void MappingWidget::collectRemoteTree(const QString& peerId, const QString& remotePath,
-                                      const QString& localName, const QString& localDir)
-{
-    auto* expander = new RemoteExpander(m_service, peerId, remotePath, localName, this);
-    connect(expander, &RemoteExpander::finished, this,
-            [this, peerId, localName, localDir](const QList<TransferEntry>& entries,
-                                                const QString& error) {
-                if (!error.isEmpty()) {
-                    emit statusMessage(QStringLiteral("远端目录展开失败：%1").arg(error));
-                    return;
-                }
-                if (entries.isEmpty()) {
-                    emit statusMessage(QStringLiteral("远端目录为空：%1").arg(localName));
-                    return;
-                }
-                m_service->pullFiles(peerId, entries, localDir, m_service->conflictPolicy());
-            });
-    expander->start();
+    if (dirs.isEmpty()) {
+        startPulls();
+        return;
+    }
+    auto pending = std::make_shared<int>(dirs.size());
+    for (const DirRequest& request : dirs) {
+        auto* expander = new RemoteExpander(m_service, request.peer,
+                                            request.remotePath, request.localName, this);
+        connect(expander, &RemoteExpander::finished, this,
+                [this, groups, request, startPulls, pending](
+                        const QList<TransferEntry>& entries, const QString& error) {
+                    if (!error.isEmpty()) {
+                        emit statusMessage(QStringLiteral("远端目录展开失败：%1").arg(error));
+                    } else if (entries.isEmpty()) {
+                        emit statusMessage(QStringLiteral("远端目录为空：%1")
+                                               .arg(request.localName));
+                    } else {
+                        appendUnique((*groups)[request.group], entries);
+                        for (const TransferEntry& entry : entries)
+                            (*groups)[request.group].labels.append(entry.relativePath);
+                    }
+                    if (--*pending == 0)
+                        startPulls();
+                });
+        expander->start();
+    }
 }
 
 void MappingWidget::onTableContextMenu(const QPoint& point)
