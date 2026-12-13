@@ -208,6 +208,13 @@ FileBrowserWidget::FileBrowserWidget(Mode mode, client::FileService* service, QW
     fillPathRoots();
 
     connect(m_pathCombo->lineEdit(), &QLineEdit::returnPressed, this, &FileBrowserWidget::onVisit);
+    // Picking a path from the dropdown navigates immediately; "访问" is only
+    // needed for a path typed into the edit line.
+    connect(m_pathCombo, QOverload<int>::of(&QComboBox::activated),
+            this, [this](int index) {
+                if (index >= 0)
+                    navigateTo(m_pathCombo->itemText(index));
+            });
     connect(m_filterButton, &QPushButton::toggled, this, &FileBrowserWidget::onFilterToggled);
     connect(m_searchEdit, &QLineEdit::textChanged, m_filterTimer,
             QOverload<>::of(&QTimer::start));
