@@ -3,7 +3,6 @@
 #include "checkablecombobox.h"
 #include "file_service.h"
 
-#include <QFileIconProvider>
 #include <QStringList>
 #include <QTableView>
 #include <QTimer>
@@ -116,7 +115,6 @@ private:
     client::FileService* m_service;
     QString m_peerId;
     QString m_currentPath;
-    QFileIconProvider m_icons;
     QComboBox* m_pathCombo = nullptr;
     QPushButton* m_filterButton = nullptr;
     QWidget* m_filterWidget = nullptr;

@@ -28,6 +28,7 @@
 #include <QStandardItem>
 #include <QStandardItemModel>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -45,6 +46,17 @@ QString formatSize(quint64 bytes)
     if (bytes < 1024ULL * 1024 * 1024)
         return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024), 0, 'f', 1);
     return QStringLiteral("%1 GB").arg(bytes / (1024.0 * 1024 * 1024), 0, 'f', 2);
+}
+
+// Only two icons, resolved once from the application style (same as relayFile).
+// QFileIconProvider::icon(QFileInfo) asks the OS shell for each file's icon,
+// which is what made large directories stutter; these cached style icons are
+// pure in-process pixmaps with no per-file filesystem/shell lookup.
+const QIcon& entryIcon(bool isDir)
+{
+    static const QIcon dirIcon = QApplication::style()->standardIcon(QStyle::SP_DirIcon);
+    static const QIcon fileIcon = QApplication::style()->standardIcon(QStyle::SP_FileIcon);
+    return isDir ? dirIcon : fileIcon;
 }
 } // namespace
 
@@ -743,10 +755,8 @@ void FileBrowserWidget::rebuildView()
     m_model->removeRows(0, m_model->rowCount());
 
     auto appendOne = [this](const core::FileEntry* entry) {
-        const QFileInfo info(fullPath(entry->name));
         auto* iconItem = new QStandardItem();
-        iconItem->setIcon(entry->isDir ? m_icons.icon(QFileIconProvider::Folder)
-                                       : m_icons.icon(info));
+        iconItem->setIcon(entryIcon(entry->isDir));
         iconItem->setTextAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
 
         auto* nameItem = new QStandardItem(entry->name);
