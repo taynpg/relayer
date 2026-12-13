@@ -34,7 +34,6 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QSet>
-#include <QSettings>
 #include <QSizePolicy>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -152,20 +151,6 @@ protected:
         event->acceptProposedAction();
     }
 };
-
-// Other GUI settings still live in relayer.ini; mapping profiles moved to a
-// standalone pretty-printed JSON file so they can be edited by hand.
-QString settingsPath()
-{
-    return core::configFilePath();
-}
-
-// Only used once, to import profiles written by the old INI+base64 format.
-QString legacyProfileKey(const QString& name)
-{
-    return QStringLiteral("mapping/profile/")
-            + QString::fromUtf8(name.toUtf8().toBase64());
-}
 
 QJsonArray entriesToJson(const QList<MappingEntry>& entries)
 {
@@ -431,38 +416,10 @@ void MappingWidget::loadProfiles()
             QFile::rename(path, path + QStringLiteral(".bad"));
             emit statusMessage(QStringLiteral("对照配置 JSON 解析失败，原文件已另存为 mappings.json.bad：%1")
                                    .arg(error));
-        } else {
-            // No mappings.json yet: import the old INI+base64 profiles once.
-            QSettings settings(settingsPath(), QSettings::IniFormat);
-            const QStringList legacy = settings.value(QStringLiteral("mapping/profiles"))
-                                               .toStringList();
-            if (!legacy.isEmpty()) {
-                QJsonArray profiles;
-                for (const QString& name : legacy) {
-                    QJsonObject profile;
-                    profile.insert(QStringLiteral("name"), name);
-                    const QByteArray bytes = settings.value(legacyProfileKey(name)).toByteArray();
-                    profile.insert(QStringLiteral("entries"),
-                                   entriesToJson(entriesFromJson(
-                                           QJsonDocument::fromJson(bytes).array())));
-                    profiles.append(profile);
-                }
-                document.insert(QStringLiteral("version"), 1);
-                document.insert(QStringLiteral("current"),
-                                settings.value(QStringLiteral("mapping/current"),
-                                               legacy.first()).toString());
-                document.insert(QStringLiteral("profiles"), profiles);
-                if (!writeMappingFile(document, &error)) {
-                    emit statusMessage(QStringLiteral("对照配置导入失败：%1").arg(error));
-                } else {
-                    // Migration succeeded: drop the old keys so editing stays
-                    // in mappings.json only; the data now lives there.
-                    settings.remove(QStringLiteral("mapping"));
-                    settings.sync();
-                    emit statusMessage(QStringLiteral("对照配置已从 relayer.ini 导入到 mappings.json"));
-                }
-            }
         }
+        // No mappings.json: start from the built-in default profile and let
+        // writeProfiles() create the file. No legacy INI import by design
+        // (no compatibility work before v1.0).
     }
 
     m_profiles.clear();
