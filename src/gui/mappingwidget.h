@@ -82,6 +82,11 @@ private:
     void applyFilter();
     void collectRemoteTree(const QString& peerId, const QString& remotePath,
                            const QString& localName, const QString& localDir);
+    // Single-row transfer workers; return true when a transfer was started.
+    bool uploadRow(const MappingEntry& entry);
+    bool downloadRow(const MappingEntry& entry);
+    // Visible selected rows (deduplicated/sorted); falls back to the current row.
+    QList<int> selectedRows() const;
     // Fill rows from a file-browser drag: column 3 = local dir, 4 = remote dir.
     void fillDroppedEntries(int dropRow, int dropColumn, const QMimeData* mime);
     void makeReadOnly(int row, int column);

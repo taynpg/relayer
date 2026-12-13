@@ -730,18 +730,54 @@ void MappingWidget::removeRow()
     rebuildTags();
 }
 
+// Visible selected rows, deduplicated and sorted by row index. Multi-selection
+// in the table selects every cell of each row, so the same row appears many
+// times in selectedItems(); a QSet collapses those. If nothing is selected we
+// fall back to the current row so the plain "上传所选/下载所选" buttons still
+// work with just a cursor placed on a row.
+QList<int> MappingWidget::selectedRows() const
+{
+    QSet<int> rows;
+    for (QTableWidgetItem* item : m_table->selectedItems())
+        rows.insert(item->row());
+    QList<int> result;
+    for (int row : rows) {
+        if (row >= 0 && !m_table->isRowHidden(row))
+            result.append(row);
+    }
+    std::sort(result.begin(), result.end());
+    if (result.isEmpty()) {
+        const int row = m_table->currentRow();
+        if (row >= 0 && !m_table->isRowHidden(row))
+            result.append(row);
+    }
+    return result;
+}
+
 void MappingWidget::uploadSelected()
 {
-    const int row = m_table->currentRow();
-    if (row < 0 || m_table->isRowHidden(row)) {
+    const QList<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         emit statusMessage(QStringLiteral("请先选择一条对照条目"));
         return;
     }
-    const MappingEntry entry = tableEntries().value(row);
+    const QList<MappingEntry> all = tableEntries();
+    int started = 0;
+    for (int row : rows) {
+        if (uploadRow(all.value(row)))
+            ++started;
+    }
+    if (rows.size() > 1)
+        emit statusMessage(QStringLiteral("已发起 %1 个上传（共选中 %2 条）")
+                               .arg(started).arg(rows.size()));
+}
+
+bool MappingWidget::uploadRow(const MappingEntry& entry)
+{
     const QString peer = entry.remoteId.isEmpty() ? m_fallbackPeerId : entry.remoteId;
     if (peer.isEmpty()) {
         emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
-        return;
+        return false;
     }
     // The name column carries the file/folder name; the directory columns only
     // carry the parent directory. Older profiles stored a full path there, so
@@ -750,14 +786,14 @@ void MappingWidget::uploadSelected()
     const QString localPath = core::resolvePathWithName(entry.localPath, name);
     if (localPath.isEmpty() || !QFileInfo::exists(localPath)) {
         emit statusMessage(QStringLiteral("本地路径不存在：%1").arg(localPath));
-        return;
+        return false;
     }
     const QString remotePath = core::resolvePathWithName(entry.remotePath, name);
     const QString remoteDir = core::pathDirectory(entry.remotePath, name);
     const QString remoteName = core::fileNamePart(remotePath);
     if (remoteDir.isEmpty() || remoteName.isEmpty()) {
         emit statusMessage(QStringLiteral("远端路径不完整：%1").arg(remotePath));
-        return;
+        return false;
     }
 
     const bool isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
@@ -782,33 +818,46 @@ void MappingWidget::uploadSelected()
     }
     emit statusMessage(QStringLiteral("已发起上传：%1 → %2@%3")
                            .arg(localPath, remotePath, peer));
+    return true;
 }
 
 void MappingWidget::downloadSelected()
 {
-    const int row = m_table->currentRow();
-    if (row < 0 || m_table->isRowHidden(row)) {
+    const QList<int> rows = selectedRows();
+    if (rows.isEmpty()) {
         emit statusMessage(QStringLiteral("请先选择一条对照条目"));
         return;
     }
-    const MappingEntry entry = tableEntries().value(row);
+    const QList<MappingEntry> all = tableEntries();
+    int started = 0;
+    for (int row : rows) {
+        if (downloadRow(all.value(row)))
+            ++started;
+    }
+    if (rows.size() > 1)
+        emit statusMessage(QStringLiteral("已发起 %1 个下载（共选中 %2 条）")
+                               .arg(started).arg(rows.size()));
+}
+
+bool MappingWidget::downloadRow(const MappingEntry& entry)
+{
     const QString peer = entry.remoteId.isEmpty() ? m_fallbackPeerId : entry.remoteId;
     if (peer.isEmpty()) {
         emit statusMessage(QStringLiteral("对照条目未填写远端 ID，且未选择通信对象"));
-        return;
+        return false;
     }
     const QString name = core::fileNamePart(entry.name);
     const QString remotePath = core::resolvePathWithName(entry.remotePath, name);
     if (remotePath.isEmpty()) {
         emit statusMessage(QStringLiteral("远端路径为空"));
-        return;
+        return false;
     }
     const QString localPath = core::resolvePathWithName(entry.localPath, name);
     const QString localDir = core::pathDirectory(entry.localPath, name);
     const QString localName = core::fileNamePart(localPath);
     if (localDir.isEmpty() || localName.isEmpty()) {
         emit statusMessage(QStringLiteral("本地路径不完整：%1").arg(localPath));
-        return;
+        return false;
     }
 
     const bool isDir = entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
@@ -821,6 +870,7 @@ void MappingWidget::downloadSelected()
     }
     emit statusMessage(QStringLiteral("已发起下载：%2@%1 → %3")
                            .arg(peer, remotePath, localPath));
+    return true;
 }
 
 void MappingWidget::collectRemoteTree(const QString& peerId, const QString& remotePath,
