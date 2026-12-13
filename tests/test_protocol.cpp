@@ -37,6 +37,7 @@ private slots:
     void mappingPathsResolveName();
     void quickFingerprintBasics();
     void configPathIsUnderHome();
+    void mappingFilePathIsSiblingOfIni();
     void applicationVersionMatchesProject();
 };
 
@@ -495,6 +496,15 @@ void TestProtocol::configPathIsUnderHome()
     // configFilePath() creates the parent directory on demand.
     QVERIFY(QDir(info.absolutePath()).exists());
     QVERIFY(!QFileInfo(path).isBundle());
+}
+
+void TestProtocol::mappingFilePathIsSiblingOfIni()
+{
+    const QString ini = configFilePath();
+    const QString mapping = mappingFilePath();
+    QCOMPARE(QFileInfo(mapping).absolutePath(), QFileInfo(ini).absolutePath());
+    QCOMPARE(QFileInfo(mapping).fileName(), QStringLiteral("mappings.json"));
+    QVERIFY(mapping != ini + QStringLiteral("/mappings.json"));
 }
 
 void TestProtocol::applicationVersionMatchesProject()

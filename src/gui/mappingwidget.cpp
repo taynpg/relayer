@@ -167,11 +167,6 @@ QString legacyProfileKey(const QString& name)
             + QString::fromUtf8(name.toUtf8().toBase64());
 }
 
-QString mappingFilePath()
-{
-    return QDir(core::configFilePath()).filePath(QStringLiteral("mappings.json"));
-}
-
 QJsonArray entriesToJson(const QList<MappingEntry>& entries)
 {
     QJsonArray array;
@@ -207,7 +202,7 @@ QList<MappingEntry> entriesFromJson(const QJsonArray& array)
 
 bool readMappingFile(QJsonObject* document, QString* error)
 {
-    QFile file(mappingFilePath());
+    QFile file(core::mappingFilePath());
     if (!file.exists())
         return false;
     if (!file.open(QIODevice::ReadOnly)) {
@@ -228,7 +223,7 @@ bool readMappingFile(QJsonObject* document, QString* error)
 
 bool writeMappingFile(const QJsonObject& document, QString* error)
 {
-    QSaveFile file(mappingFilePath());
+    QSaveFile file(core::mappingFilePath());
     if (!file.open(QIODevice::WriteOnly)) {
         if (error)
             *error = file.errorString();
@@ -432,7 +427,7 @@ void MappingWidget::loadProfiles()
     if (!readMappingFile(&document, &error)) {
         if (!error.isEmpty()) {
             // Keep the user's broken file instead of silently replacing it.
-            const QString path = mappingFilePath();
+            const QString path = core::mappingFilePath();
             QFile::rename(path, path + QStringLiteral(".bad"));
             emit statusMessage(QStringLiteral("对照配置 JSON 解析失败，原文件已另存为 mappings.json.bad：%1")
                                    .arg(error));
@@ -457,7 +452,15 @@ void MappingWidget::loadProfiles()
                                 settings.value(QStringLiteral("mapping/current"),
                                                legacy.first()).toString());
                 document.insert(QStringLiteral("profiles"), profiles);
-                writeMappingFile(document, &error);
+                if (!writeMappingFile(document, &error)) {
+                    emit statusMessage(QStringLiteral("对照配置导入失败：%1").arg(error));
+                } else {
+                    // Migration succeeded: drop the old keys so editing stays
+                    // in mappings.json only; the data now lives there.
+                    settings.remove(QStringLiteral("mapping"));
+                    settings.sync();
+                    emit statusMessage(QStringLiteral("对照配置已从 relayer.ini 导入到 mappings.json"));
+                }
             }
         }
     }
@@ -481,7 +484,7 @@ void MappingWidget::loadProfiles()
     m_currentProfile = document.value(QStringLiteral("current")).toString();
     if (!m_profiles.contains(m_currentProfile))
         m_currentProfile = m_profiles.first();
-    if (!QFile::exists(mappingFilePath()))
+    if (!QFile::exists(core::mappingFilePath()))
         writeProfiles();
     reloadProfileCombo();
     loadTable();

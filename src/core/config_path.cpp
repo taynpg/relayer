@@ -1,6 +1,7 @@
 #include "config_path.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QStandardPaths>
 
 namespace relayer::core {
@@ -12,6 +13,12 @@ QString configFilePath()
                         + QStringLiteral("/.config/relayer");
     QDir().mkpath(dir);
     return dir + QStringLiteral("/relayer.ini");
+}
+
+QString mappingFilePath()
+{
+    return QFileInfo(configFilePath()).absolutePath()
+            + QStringLiteral("/mappings.json");
 }
 
 } // namespace relayer::core
