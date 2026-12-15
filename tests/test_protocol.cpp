@@ -32,6 +32,7 @@ private slots:
     void fileMessagesRoundTrip();
     void transferProbeRoundTrip();
     void transferAckRoundTrip();
+    void adaptiveWindowGrowsAndShrinks();
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
     void mappingPathsResolveName();
@@ -365,15 +366,38 @@ void TestProtocol::transferAckRoundTrip()
 
     // Flow-control constants must describe a bounded window of whole chunks,
     // with enough slack for a slow receiver and a generous ack timeout.
-    QVERIFY(kTransferWindowChunks > 0);
-    // In-flight bytes stay below the relay's per-socket backstop; a larger
-    // window than the backstop stalls the transfer. 112 MiB was measured to
-    // reach ~300 MB/s loopback (see benchE2e during development).
-    QCOMPARE(kTransferWindowChunks * kChunkSize, 112 * 1024 * 1024);
-    QVERIFY(static_cast<quint64>(kTransferWindowChunks) * kChunkSize < 160ULL * 1024 * 1024);
-    QVERIFY(kAckEveryChunks > 0 && kAckEveryChunks <= kTransferWindowChunks);
+    QVERIFY(kMinTransferWindowChunks > 0);
+    QVERIFY(kMaxTransferWindowChunks >= kMinTransferWindowChunks);
+    // A small window must still span at least one full ack batch, otherwise
+    // the receiver never reaches a boundary and the transfer deadlocks.
+    QVERIFY(kAckEveryChunks > 0 && kAckEveryChunks <= kMinTransferWindowChunks);
+    // Max in-flight bytes stay below the relay's per-socket backstop; the
+    // ceiling (32 MiB) was measured to saturate loopback without stalling.
+    QCOMPARE(kMaxTransferWindowChunks * kChunkSize, 32 * 1024 * 1024);
+    QVERIFY(static_cast<quint64>(kMaxTransferWindowChunks) * kChunkSize < 160ULL * 1024 * 1024);
+    QVERIFY(kWindowGrowStepChunks > 0);
+    QVERIFY(kWindowGrowMaxRttMs < kWindowShrinkMinRttMs);
     QVERIFY(kAckTimeoutMs >= 60'000);
     QVERIFY(kProbeTimeoutMs > 0 && kProbeTimeoutMs < kAckTimeoutMs);
+}
+
+void TestProtocol::adaptiveWindowGrowsAndShrinks()
+{
+    // Fast acks grow additively and clamp at the ceiling.
+    QCOMPARE(nextAdaptiveWindow(2, 10), 2 + kWindowGrowStepChunks);
+    QCOMPARE(nextAdaptiveWindow(kMaxTransferWindowChunks - 1, 0),
+             kMaxTransferWindowChunks);
+    QCOMPARE(nextAdaptiveWindow(kMaxTransferWindowChunks, 1), kMaxTransferWindowChunks);
+
+    // Slow acks shrink multiplicatively and clamp at the floor.
+    QCOMPARE(nextAdaptiveWindow(32, kWindowShrinkMinRttMs + 1), 16);
+    QCOMPARE(nextAdaptiveWindow(kMinTransferWindowChunks, 5000),
+             kMinTransferWindowChunks);
+
+    // Hysteresis band and unknown RTT hold the current window steady.
+    QCOMPARE(nextAdaptiveWindow(20, kWindowGrowMaxRttMs + 1), 20);
+    QCOMPARE(nextAdaptiveWindow(20, kWindowShrinkMinRttMs), 20);
+    QCOMPARE(nextAdaptiveWindow(20, -1), 20);
 }
 
 void TestProtocol::taskMessagesRoundTrip()

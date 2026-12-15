@@ -28,20 +28,41 @@ inline constexpr quint32 kMaxStringBytes = 4096;
 inline constexpr quint16 kDefaultPort = 9868;
 inline constexpr int kHeartbeatIntervalMs = 15'000;
 inline constexpr int kConnectionTimeoutMs = 45'000;
-// Larger chunks amortise per-frame encode/decode, socket writes, disk writes
-// and ack round-trips. With a 1 MiB chunk the relay still sees bounded frames
-// (well under the 64 MiB payload cap), but does a quarter of the work per MB.
-inline constexpr int kChunkSize = 4 * 1024 * 1024;
-// Sliding-window flow control: a sender keeps at most this many chunks in
-// flight until the receiver acknowledges them. 28 * 4 MiB = 112 MiB in flight
-// per transfer: bounded (well under a whole large file, and below the relay's
-// 96 MiB per-socket backstop) while giving enough pipelining to saturate a
-// loopback link. Larger windows hit the relay backstop and stall the transfer.
-// Receiver batches acknowledgements: one cumulative ACK per this many chunks.
-// A per-chunk ACK made the event loop relay two tiny frames per 4 MiB block
-// and capped loopback throughput far below the wire's capacity.
-inline constexpr int kAckEveryChunks = 8;
-inline constexpr int kTransferWindowChunks = 28;
+// Chunk size: 512 KiB keeps relay frames well under the 64 MiB payload cap
+// while bounding per-transfer memory. The zero-copy path makes chunk size a
+// throughput non-issue (512 KiB / 1 MiB / 4 MiB all saturate loopback), so a
+// smaller chunk buys a finer-grained flow-control window for free.
+inline constexpr int kChunkSize = 512 * 1024;
+// Sliding-window flow control. The receiver acknowledges every chunk so the
+// sender may safely shrink the window to kMinTransferWindowChunks without
+// deadlocking (no need to wait for a batch boundary). The sender adapts the
+// window at runtime with AIMD: start small so a slow link (e.g. 500 KB/s)
+// never queues a large backlog in the relay, grow by kWindowGrowStepChunks
+// while acks return quickly, halve when an ack is slow. Max 64 * 512 KiB =
+// 32 MiB in flight is enough to saturate loopback and stays well below the
+// relay's 160 MiB per-socket backstop.
+inline constexpr int kAckEveryChunks = 1;
+inline constexpr int kMinTransferWindowChunks = 2;   // 1 MiB starting window
+inline constexpr int kMaxTransferWindowChunks = 64;  // 32 MiB ceiling
+inline constexpr int kWindowGrowStepChunks = 4;
+// RTT of consecutive acks: at/below grow threshold the link has headroom;
+// above shrink threshold it is congested. The gap in between is a hysteresis
+// band that holds the current window steady.
+inline constexpr qint64 kWindowGrowMaxRttMs = 50;
+inline constexpr qint64 kWindowShrinkMinRttMs = 250;
+
+// One AIMD step. `ackRttMs` is the time between consecutive cumulative acks;
+// a negative value (no measurement yet) leaves the window unchanged. Result
+// is clamped to [kMinTransferWindowChunks, kMaxTransferWindowChunks].
+inline int nextAdaptiveWindow(int current, qint64 ackRttMs)
+{
+    int next = current;
+    if (ackRttMs >= 0 && ackRttMs <= kWindowGrowMaxRttMs)
+        next = current + kWindowGrowStepChunks;
+    else if (ackRttMs > kWindowShrinkMinRttMs)
+        next = current / 2;
+    return qBound(kMinTransferWindowChunks, next, kMaxTransferWindowChunks);
+}
 // Fail a transfer if the receiver stops acknowledging entirely. A slow disk
 // can easily pause longer than the old 15 s limit; 60 s still detects a dead
 // peer without killing a large transfer that is merely writing slowly.

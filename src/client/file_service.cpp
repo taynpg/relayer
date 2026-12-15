@@ -945,6 +945,7 @@ void FileService::startSending(const QUuid& id)
     it->fileOffset = 0;
     it->nextSequence = 0;
     it->ackedSequence = 0;
+    it->windowChunks = core::kMinTransferWindowChunks;
     it->lastAckTimer.restart();
     closeFile(*it);
     pumpSending(id);
@@ -1046,10 +1047,11 @@ bool FileService::sendNextChunk(const QUuid& id)
     return true;
 }
 
-// Keep at most core::kTransferWindowChunks unacknowledged chunks in flight.
-// The receiver writes each chunk to disk before returning a cumulative ack,
-// so this bounds how much data can pile up inside the relay server. Control
-// traffic is unaffected: it travels on the separate control socket.
+// Keep at most `state.windowChunks` unacknowledged chunks in flight. The
+// receiver writes each chunk to disk before returning a cumulative ack, so
+// this bounds how much data can pile up inside the relay server. The window
+// adapts to observed ack RTT (small on slow links, large on fast ones).
+// Control traffic is unaffected: it travels on the separate control socket.
 void FileService::pumpSending(const QUuid& id)
 {
     auto it = m_transfers.find(id);
@@ -1057,7 +1059,7 @@ void FileService::pumpSending(const QUuid& id)
         return;
     TransferState& state = *it;
     const quint64 inFlight = state.nextSequence - state.ackedSequence;
-    if (inFlight >= static_cast<quint64>(core::kTransferWindowChunks))
+    if (inFlight >= static_cast<quint64>(state.windowChunks))
         return; // window full: wait for the next cumulative ack
     // Only one pump may be queued per transfer. Acks and chunk sends both call
     // pumpSending; without de-duplication several callbacks race on the same
@@ -1075,7 +1077,7 @@ void FileService::pumpSending(const QUuid& id)
             if (current == m_transfers.end() || current->cancelled || !current->weAreSender)
                 return;
             const quint64 nowInFlight = current->nextSequence - current->ackedSequence;
-            if (nowInFlight >= static_cast<quint64>(core::kTransferWindowChunks))
+            if (nowInFlight >= static_cast<quint64>(current->windowChunks))
                 return; // window full: wait for the next cumulative ack
             if (!sendNextChunk(id))
                 return; // transfer finished or failed
@@ -1091,8 +1093,13 @@ void FileService::handleAck(const QString& peerId, const core::TransferAck& ack)
         return;
     TransferState& state = *it;
     if (ack.ackedSequence > state.ackedSequence && ack.ackedSequence <= state.nextSequence) {
-        state.ackedSequence = ack.ackedSequence;
+        // Time between consecutive acks is the link's throughput signal. Fast
+        // acks mean headroom -> grow the window; slow acks mean the relay or
+        // receiver is backing up -> shrink so less data piles up in flight.
+        const qint64 ackRttMs = state.lastAckTimer.elapsed();
         state.lastAckTimer.restart();
+        state.ackedSequence = ack.ackedSequence;
+        state.windowChunks = core::nextAdaptiveWindow(state.windowChunks, ackRttMs);
     }
     pumpSending(ack.id);
 }
@@ -1321,14 +1328,14 @@ void FileService::processData(TransferState& state, const TransferData& data)
                       done, data.totalSize);
 
     // Chunk is safely on disk: acknowledge it cumulatively so the sender can
-    // slide its window forward. Ordered delivery on the data socket guarantees
-    // acks arrive in sequence; take max to be robust against duplicates.
+    // slide its window forward and measure ack RTT for its AIMD window. Ordered
+    // delivery on the data socket guarantees acks arrive in sequence; take max
+    // to be robust against duplicates.
     //
-    // Acknowledge in batches rather than per chunk. Each ACK is a separate
-    // frame relayed through the server and dispatched on the event loop; at
-    // 4 MiB/chunk one ACK per chunk made that round trip dominate throughput.
-    // The last chunk of each file is always acked so a short file is not left
-    // waiting for the next batch boundary.
+    // Acknowledge every chunk (kAckEveryChunks == 1). With the zero-copy path
+    // per-chunk acks no longer dominate throughput, and a small window needs
+    // frequent acks to keep sliding -- batching would stall a 2-chunk window.
+    // The last chunk of each file is always acked as a safety net.
     if (data.sequence > state.ackedSequence)
         state.ackedSequence = data.sequence;
     const bool batchBoundary = (data.sequence + 1) % core::kAckEveryChunks == 0;

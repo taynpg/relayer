@@ -1146,10 +1146,11 @@ void TestIntegration::skippedFileNeverReachesDataChannel()
 }
 
 // The relay and the sender must not push an entire file when the receiver is
-// slow: the sender keeps at most kTransferWindowChunks blocks in flight. The
-// fake receiver below accepts the offer but withholds acks, so the sender must
-// stop after one window. Once acks are enabled the transfer must resume and
-// deliver every block.
+// slow: the adaptive sender starts at kMinTransferWindowChunks blocks in
+// flight and only grows when acks arrive. The fake receiver below accepts the
+// offer but withholds acks, so the sender must stop at the small initial
+// window. Once acks are enabled the window grows and the transfer delivers
+// every block.
 void TestIntegration::slidingWindowBoundsInFlightData()
 {
     RelayServer server;
@@ -1210,9 +1211,9 @@ void TestIntegration::slidingWindowBoundsInFlightData()
 
     QTemporaryDir source;
     QVERIFY(source.isValid());
-    // Three windows worth of blocks: after the initial window is released the
-    // sender must keep sliding (not dump everything) to deliver the rest.
-    const int blockCount = kTransferWindowChunks * 3 + 6;
+    // Several max-windows worth of blocks: after the initial window is released
+    // the sender must keep sliding (not dump everything) to deliver the rest.
+    const int blockCount = kMaxTransferWindowChunks * 3 + 6;
     const QByteArray payload(static_cast<qsizetype>(blockCount) * kChunkSize, char('W'));
     const QString srcPath = source.path() + QStringLiteral("/window.bin");
     QFile file(srcPath);
@@ -1225,18 +1226,19 @@ void TestIntegration::slidingWindowBoundsInFlightData()
                                    source.path(), ConflictPolicy::Overwrite);
     QVERIFY(!id.isNull());
 
-    // Let the handshake plus one window of data arrive, then give the sender
-    // plenty of time to (incorrectly) dump the rest if it had no flow control.
-    QVERIFY(waitUntil([&]() { return dataCount >= kTransferWindowChunks; }));
+    // With no acks at all the window stays at its small initial size (it only
+    // grows on an ack), so the sender must stop there. Give it plenty of time
+    // to (incorrectly) dump the rest if it had no flow control.
+    QVERIFY(waitUntil([&]() { return dataCount >= kMinTransferWindowChunks; }));
     QElapsedTimer settle;
     settle.start();
     while (settle.elapsed() < 300)
         QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
     const int stoppedAt = dataCount;
-    QVERIFY2(stoppedAt >= kTransferWindowChunks,
+    QVERIFY2(stoppedAt >= kMinTransferWindowChunks,
              qPrintable(QStringLiteral("只收到 %1 块").arg(stoppedAt)));
-    QVERIFY2(stoppedAt <= kTransferWindowChunks,
-             qPrintable(QStringLiteral("未按窗口停止：收到 %1 块").arg(stoppedAt)));
+    QVERIFY2(stoppedAt == kMinTransferWindowChunks,
+             qPrintable(QStringLiteral("未按初始窗口停止：收到 %1 块").arg(stoppedAt)));
     QVERIFY(finished.isEmpty()); // must not finish before the receiver acked
 
     // Control channel stays usable while the data window is stalled.
@@ -1281,7 +1283,7 @@ void TestIntegration::selfTransferSpansMultipleWindows()
     QTemporaryDir source;
     QTemporaryDir target;
     QVERIFY(source.isValid() && target.isValid());
-    const int blockCount = kTransferWindowChunks * 2 + 3;
+    const int blockCount = kMaxTransferWindowChunks * 2 + 3;
     const QByteArray payload(static_cast<qsizetype>(blockCount) * kChunkSize, char('S'));
     const QString srcPath = source.path() + QStringLiteral("/selfwin.bin");
     QFile file(srcPath);

@@ -192,10 +192,12 @@ private:
         // acknowledged. `nextSequence` is the sequence for the next chunk;
         // `ackedSequence` is the highest contiguous sequence the receiver has
         // confirmed. In flight = nextSequence - ackedSequence, bounded by
-        // core::kTransferWindowChunks so the relay never buffers a whole file.
+        // `windowChunks` (AIMD-adaptive) so the relay never buffers a whole
+        // file, while slow links keep a small window and fast links grow.
         quint64 nextSequence = 0;
         quint64 ackedSequence = 0;
-        QElapsedTimer lastAckTimer;
+        int windowChunks = core::kMinTransferWindowChunks;
+        QElapsedTimer lastAckTimer; // gap between acks -> RTT for AIMD; also ack watchdog
 
         // UI throttling: a 1 MiB chunk can arrive every few milliseconds on a
         // loopback transfer. Emitting a signal per chunk makes the dialog's
