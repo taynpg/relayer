@@ -35,6 +35,7 @@ private slots:
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
     void mappingPathsResolveName();
+    void commonParentDirGroupsDestinations();
     void quickFingerprintBasics();
     void configPathIsUnderHome();
     void mappingFilePathIsSiblingOfIni();
@@ -452,6 +453,29 @@ void TestProtocol::mappingPathsResolveName()
              QStringLiteral("/srv/my.dir"));
     QCOMPARE(pathDirectory(QStringLiteral("/srv/my.dir"), QStringLiteral("my.dir")),
              QStringLiteral("/srv"));
+}
+
+void TestProtocol::commonParentDirGroupsDestinations()
+{
+    using namespace relayer::core;
+    // Distinct sub-directories share a parent: one offer can carry both by
+    // prefixing each entry's relative path with its sub-directory.
+    QCOMPARE(commonParentDir({ QStringLiteral("D:/music"), QStringLiteral("D:/video") }),
+             QStringLiteral("D:/"));
+    QCOMPARE(commonParentDir({ QStringLiteral("/srv/a"), QStringLiteral("/srv/b") }),
+             QStringLiteral("/srv"));
+    QCOMPARE(commonParentDir({ QStringLiteral("D:/a/x"), QStringLiteral("D:/a/y") }),
+             QStringLiteral("D:/a"));
+    // Do not cut through a component name.
+    QCOMPARE(commonParentDir({ QStringLiteral("D:/a"), QStringLiteral("D:/ab") }),
+             QStringLiteral("D:/"));
+    // Different drives / no shared root cannot be merged.
+    QCOMPARE(commonParentDir({ QStringLiteral("C:/x"), QStringLiteral("D:/y") }),
+             QString());
+    QVERIFY(commonParentDir({}).isEmpty());
+    // One destination keeps its own directory.
+    QCOMPARE(commonParentDir({ QStringLiteral("D:/only") }),
+             QStringLiteral("D:/only"));
 }
 
 void TestProtocol::quickFingerprintBasics()

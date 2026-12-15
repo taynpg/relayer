@@ -94,6 +94,54 @@ int groupFor(QList<TransferGroup>& groups, QHash<QString, int>& index,
     return added;
 }
 
+// One progress window per peer, even when the selected rows point at different
+// directories. Groups with different roots (no common parent) stay separate.
+void mergeGroupsByPeer(QList<TransferGroup>& groups)
+{
+    QHash<QString, QList<int>> byPeer;
+    for (int i = 0; i < groups.size(); ++i)
+        byPeer[groups.at(i).peer].append(i);
+
+    QList<TransferGroup> merged;
+    for (auto it = byPeer.constBegin(); it != byPeer.constEnd(); ++it) {
+        const QList<int>& indices = it.value();
+        if (indices.size() == 1) {
+            merged.append(groups.at(indices.first()));
+            continue;
+        }
+        QStringList dirs;
+        dirs.reserve(indices.size());
+        for (int index : indices)
+            dirs.append(groups.at(index).targetDir);
+        const QString parent = core::commonParentDir(dirs);
+        if (parent.isEmpty()) {
+            for (int index : indices)
+                merged.append(groups.at(index));
+            continue;
+        }
+
+        TransferGroup group;
+        group.peer = it.key();
+        group.targetDir = parent;
+        for (int index : indices) {
+            const TransferGroup& source = groups.at(index);
+            const QString sub = QDir(parent).relativeFilePath(source.targetDir);
+            for (const TransferEntry& entry : source.entries) {
+                TransferEntry moved = entry;
+                if (sub != QStringLiteral("."))
+                    moved.relativePath = sub + QStringLiteral("/") + entry.relativePath;
+                if (group.relativePaths.contains(moved.relativePath))
+                    continue;
+                group.relativePaths.insert(moved.relativePath);
+                group.entries.append(moved);
+            }
+            group.labels.append(source.labels);
+        }
+        merged.append(group);
+    }
+    groups = merged;
+}
+
 // Table that accepts drops from the sibling file browsers. The actual row
 // filling is delegated back to MappingWidget, which knows the column layout.
 class MappingTable : public QTableWidget
@@ -944,6 +992,8 @@ void MappingWidget::uploadSelected()
         ++planned;
     }
 
+    mergeGroupsByPeer(groups);
+
     int started = 0;
     for (const TransferGroup& group : groups) {
         if (group.entries.isEmpty())
@@ -1034,6 +1084,8 @@ void MappingWidget::downloadSelected()
     }
 
     auto startPulls = [this, groups, planned, failed]() {
+        mergeGroupsByPeer(*groups);
+
         int started = 0;
         for (const TransferGroup& group : *groups) {
             if (group.entries.isEmpty())

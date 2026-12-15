@@ -85,6 +85,11 @@ MainWindow::MainWindow(QWidget* parent)
             this, &MainWindow::onTransferFinished);
     connect(&m_service, &FileService::conflictPrompt,
             this, &MainWindow::onConflictPrompt);
+    // Batch path: one dialog with one row per same-name file. When this is
+    // connected, FileService routes Ask conflicts here instead of the legacy
+    // per-file prompt above (which stays for CLI/tests without a GUI).
+    connect(&m_service, &FileService::conflictPromptBatch,
+            this, &MainWindow::onConflictPromptBatch);
 
     updateControls();
 }
@@ -649,6 +654,33 @@ void MainWindow::onTransferFinished(const QUuid& id, bool ok, const QString& err
                 m_remoteBrowser->refresh();
         });
     }
+}
+
+void MainWindow::onConflictPromptBatch(const QUuid& id,
+                                       const QList<client::ConflictItem>& conflicts)
+{
+    ConflictDialog dialog(conflicts, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        appendLog(QStringLiteral("同名冲突：%1 个文件，用户取消整批")
+                      .arg(conflicts.size()));
+        m_service.resolveConflictBatch(
+                id, QList<client::ConflictDecision>(conflicts.size(),
+                                                    client::ConflictDecision::Cancel));
+        return;
+    }
+    const QList<client::ConflictDecision> decisions = dialog.decisions();
+    int overwritten = 0;
+    int skipped = 0;
+    for (const client::ConflictDecision decision : decisions) {
+        if (decision == client::ConflictDecision::Overwrite
+                || decision == client::ConflictDecision::OverwriteAll)
+            ++overwritten;
+        else
+            ++skipped;
+    }
+    appendLog(QStringLiteral("同名冲突：%1 个文件，覆盖 %2 / 跳过 %3")
+                  .arg(conflicts.size()).arg(overwritten).arg(skipped));
+    m_service.resolveConflictBatch(id, decisions);
 }
 
 void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,

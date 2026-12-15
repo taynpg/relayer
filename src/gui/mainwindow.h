@@ -6,6 +6,7 @@
 #include "relay_client.h"
 #include "task_service.h"
 #include "taskwidget.h"
+#include "conflictdialog.h"
 #include "transferdialog.h"
 
 #include <QCloseEvent>
@@ -68,6 +69,7 @@ private slots:
     void onConflictPrompt(const QUuid& id, const QString& relativePath,
                           const QString& incomingFingerprint, quint64 incomingSize,
                           const QString& localFingerprint, quint64 localSize);
+    void onConflictPromptBatch(const QUuid& id, const QList<client::ConflictItem>& conflicts);
 
 private:
     void buildUi();

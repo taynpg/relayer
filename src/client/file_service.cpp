@@ -7,6 +7,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QDirIterator>
 #include <QtCore/QFileInfo>
+#include <QtCore/QMetaMethod>
 #include <QtCore/QMetaObject>
 #include <QtCore/QTimer>
 
@@ -817,7 +818,32 @@ void FileService::beginPrecheck(const QUuid& id)
         state.resolutions.append(res);
     }
 
-    emitNextPrecheckPrompt(id);
+    // A batch listener (the GUI) resolves every conflict in one dialog;
+    // callers without one (CLI/tests) keep the one-at-a-time prompt path.
+    const QMetaMethod batchSignal = QMetaMethod::fromSignal(&FileService::conflictPromptBatch);
+    if (!state.precheckQueue.isEmpty() && isSignalConnected(batchSignal)) {
+        QList<ConflictItem> conflicts;
+        conflicts.reserve(state.precheckQueue.size());
+        for (const PendingConflict& pending : state.precheckQueue) {
+            ConflictItem item;
+            item.relativePath = state.entries.at(pending.entryIndex).relativePath;
+            item.incomingFingerprint = pending.incomingFingerprint;
+            item.incomingSize = pending.incomingSize;
+            item.localFingerprint = pending.localFingerprint;
+            item.localSize = pending.localSize;
+            conflicts.append(item);
+        }
+        // Defer for the same reason as the single prompt: a synchronous GUI
+        // answer must not advance the queue while this stack still reads it.
+        QMetaObject::invokeMethod(this, [this, id, conflicts]() {
+            auto current = m_transfers.find(id);
+            if (current == m_transfers.end() || !current->prechecking)
+                return;
+            emit conflictPromptBatch(id, conflicts);
+        }, Qt::QueuedConnection);
+    } else {
+        emitNextPrecheckPrompt(id);
+    }
 }
 
 void FileService::emitNextPrecheckPrompt(const QUuid& id)
@@ -1210,6 +1236,46 @@ void FileService::resolveConflict(const QUuid& id, ConflictDecision decision)
         }
     }
     emitNextPrecheckPrompt(id);
+}
+
+void FileService::resolveConflictBatch(const QUuid& id,
+                                       const QList<ConflictDecision>& decisions)
+{
+    auto it = m_transfers.find(id);
+    if (it == m_transfers.end() || !it->prechecking)
+        return;
+    TransferState& state = *it;
+    if (decisions.size() != state.precheckQueue.size()) {
+        cancelTransfer(id, QStringLiteral("批量冲突决策数量不匹配"));
+        return;
+    }
+    if (decisions.contains(ConflictDecision::Cancel)) {
+        cancelTransfer(id, QStringLiteral("用户取消同名冲突"));
+        return;
+    }
+
+    bool overwriteAll = false;
+    bool skipAll = false;
+    for (int i = 0; i < decisions.size(); ++i) {
+        const ConflictDecision decision = decisions.at(i);
+        overwriteAll |= decision == ConflictDecision::OverwriteAll;
+        skipAll |= decision == ConflictDecision::SkipAll;
+
+        const PendingConflict pending = state.precheckQueue.at(i);
+        TransferResolution& res = state.resolutions[pending.entryIndex];
+        const bool skip = decision == ConflictDecision::Skip
+                || decision == ConflictDecision::SkipAll;
+        res.action = skip ? TransferAction::Skip : TransferAction::Send;
+        if (skip)
+            emitFileState(id, res.relativePath, TransferFileStatus::Skipped, 0, 0);
+    }
+    if (overwriteAll)
+        state.conflict = ConflictPolicy::Overwrite;
+    else if (skipAll)
+        state.conflict = ConflictPolicy::Skip;
+
+    state.precheckCursor = state.precheckQueue.size();
+    finishPrecheck(id);
 }
 
 void FileService::processData(TransferState& state, const TransferData& data)

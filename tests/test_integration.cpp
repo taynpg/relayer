@@ -40,6 +40,7 @@ private slots:
     void clientCanRelayToItself();
     void selfTransferCopiesFileLocally();
     void selfTransferPromptsOnSameName();
+    void oneBatchPromptCoversAllSameNameFiles();
     void selfPullPromptedOverwriteReplacesExistingFile();
     void chineseNameOverwriteReplacesDifferentContent();
     void conflictAnswerDuringPromptAppliesCurrentChunk();
@@ -554,6 +555,74 @@ void TestIntegration::selfTransferPromptsOnSameName()
     QFile copied(target.path() + QStringLiteral("/same.bin"));
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), payload);
+}
+
+// A GUI-style listener gets all same-name files of a transfer in one batch
+// signal, and every row can be decided independently in one call. Only one
+// prompt is raised even with several conflicts; per-file decisions are honoured.
+void TestIntegration::oneBatchPromptCoversAllSameNameFiles()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("batch"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payloadA(64 * 1024, char('A'));
+    const QByteArray payloadB(96 * 1024, char('B'));
+    QFile a(source.path() + QStringLiteral("/a.bin"));
+    QVERIFY(a.open(QIODevice::WriteOnly));
+    QCOMPARE(a.write(payloadA), qint64(payloadA.size()));
+    a.close();
+    QFile b(source.path() + QStringLiteral("/b.bin"));
+    QVERIFY(b.open(QIODevice::WriteOnly));
+    QCOMPARE(b.write(payloadB), qint64(payloadB.size()));
+    b.close();
+    for (const char* name : { "a.bin", "b.bin" }) {
+        QFile existing(target.path() + QStringLiteral("/") + QString::fromLatin1(name));
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write(QByteArray(8, char('O'))), qint64(8));
+        existing.close();
+    }
+
+    QSignalSpy batch(&service, &FileService::conflictPromptBatch);
+    QSignalSpy single(&service, &FileService::conflictPrompt);
+    QSignalSpy finished(&service, &FileService::transferFinished);
+    const QUuid id = service.pushFiles(
+        QStringLiteral("batch"),
+        { source.path() + QStringLiteral("/a.bin"), source.path() + QStringLiteral("/b.bin") },
+        target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(batch));
+    QCOMPARE(batch.size(), 1); // one dialog for the whole transfer
+    QVERIFY(single.isEmpty()); // legacy per-file prompt is not used
+    const QList<ConflictItem> conflicts = batch.at(0).at(1).value<QList<ConflictItem>>();
+    QCOMPARE(conflicts.size(), 2);
+    QCOMPARE(conflicts.at(0).relativePath, QStringLiteral("a.bin"));
+    QCOMPARE(conflicts.at(1).relativePath, QStringLiteral("b.bin"));
+
+    // Overwrite a, skip b; both decisions applied from one call.
+    service.resolveConflictBatch(id, { ConflictDecision::Overwrite, ConflictDecision::Skip });
+    QVERIFY(waitFor(finished));
+    QVERIFY2(finished.at(0).at(1).toBool(), qPrintable(finished.at(0).at(2).toString()));
+
+    QFile replaced(target.path() + QStringLiteral("/a.bin"));
+    QVERIFY(replaced.open(QIODevice::ReadOnly));
+    QCOMPARE(replaced.readAll(), payloadA);
+    QFile skipped(target.path() + QStringLiteral("/b.bin"));
+    QVERIFY(skipped.open(QIODevice::ReadOnly));
+    QCOMPARE(skipped.readAll(), QByteArray(8, char('O')));
 }
 
 // Self-pull (download from own remote listing) must follow the same prompt

@@ -108,6 +108,7 @@ add_executable(relayer WIN32
     src/gui/filebrowserwidget.cpp
     src/gui/checkablecombobox.cpp
     src/gui/transferdialog.cpp
+    src/gui/conflictdialog.cpp
     src/gui/mappingwidget.cpp
     src/gui/taskwidget.cpp
     src/client/relay_client.cpp

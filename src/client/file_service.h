@@ -16,6 +16,25 @@ namespace relayer::client {
 // the transfer; Cancel aborts the batch (closing the prompt means cancel).
 enum class ConflictDecision : quint8 { Overwrite, OverwriteAll, Skip, SkipAll, Cancel };
 
+// One same-name row shown in the batch conflict dialog. All conflicts of a
+// transfer are delivered together so the initiator can decide them in a
+// single dialog (one row per file) instead of a modal prompt per file.
+struct ConflictItem {
+    QString relativePath;
+    QString incomingFingerprint;
+    quint64 incomingSize = 0;
+    QString localFingerprint;
+    quint64 localSize = 0;
+
+    // Rough check: size + first 64 KiB. A match is never permission to
+    // overwrite silently; a mismatch may be a false alarm.
+    bool sameRough() const
+    {
+        return !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()
+                && incomingFingerprint == localFingerprint && incomingSize == localSize;
+    }
+};
+
 using core::Channel;
 using core::ConflictPolicy;
 using core::Envelope;
@@ -88,6 +107,9 @@ public:
 public slots:
     void onEnvelopeReceived(const Envelope& envelope, Channel channel);
     void resolveConflict(const QUuid& id, ConflictDecision decision);
+    // One decision per conflictPromptBatch row, in the same order. No data is
+    // sent until every conflict has a decision.
+    void resolveConflictBatch(const QUuid& id, const QList<ConflictDecision>& decisions);
 
 signals:
     // Raised on the initiating side only. The GUI shows the rough-check
@@ -95,6 +117,11 @@ signals:
     void conflictPrompt(const QUuid& id, const QString& relativePath,
                         const QString& incomingFingerprint, quint64 incomingSize,
                         const QString& localFingerprint, quint64 localSize);
+    // All conflicts of one transfer, delivered together. The GUI shows them
+    // in one dialog with one row per file and answers with resolveConflictBatch.
+    // Emitted only when a batch listener is connected, so the legacy single
+    // prompt (used by older callers/tests) keeps working.
+    void conflictPromptBatch(const QUuid& id, const QList<ConflictItem>& conflicts);
     void remoteListed(const QString& peerId, const QString& path, bool ok,
                       const QString& error, const QList<FileEntry>& entries,
                       const QString& resolvedPath);
@@ -240,3 +267,6 @@ private:
 };
 
 } // namespace relayer::client
+
+Q_DECLARE_METATYPE(relayer::client::ConflictItem)
+Q_DECLARE_METATYPE(QList<relayer::client::ConflictItem>)
