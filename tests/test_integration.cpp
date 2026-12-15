@@ -1,6 +1,7 @@
 #include <QtTest/QtTest>
 
 #include "file_service.h"
+#include "mappingwidget.h"
 #include "relay_client.h"
 #include "transferdialog.h"
 #include "relay_server.h"
@@ -54,6 +55,7 @@ private slots:
     void selfTransferSpansMultipleWindows();
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
+    void tagFilterClearsTableWhenNothingChecked();
     void progressBarHandlesFilesLargerThanTwoGiB();
     void probeTimeoutReportsVersionHint();
     void benchmarkLoopbackThroughput();
@@ -1358,6 +1360,25 @@ void TestIntegration::messageBoxButtonMappingMatchesMainWindow()
     QTimer::singleShot(0, &box, [&]() { overwrite->click(); });
     box.exec();
     QCOMPARE(box.clickedButton(), overwrite);
+}
+
+void TestIntegration::tagFilterClearsTableWhenNothingChecked()
+{
+    using relayer::gui::rowMatchesTagFilter;
+    using relayer::gui::tagFilterActive;
+
+    // No tags at all, or every tag checked -> no filter, all rows visible.
+    QVERIFY(!tagFilterActive(0, 0));
+    QVERIFY(!tagFilterActive(3, 3));
+    QVERIFY(rowMatchesTagFilter(QStringLiteral("音乐,工作"), {}, false));
+
+    // Partial selection filters; selecting none hides every row.
+    QVERIFY(tagFilterActive(3, 1));
+    QVERIFY(tagFilterActive(3, 0));
+    const QSet<QString> one { QStringLiteral("工作") };
+    QVERIFY(rowMatchesTagFilter(QStringLiteral("音乐, 工作"), one, true));
+    QVERIFY(!rowMatchesTagFilter(QStringLiteral("音乐"), one, true));
+    QVERIFY(!rowMatchesTagFilter(QStringLiteral("音乐,工作"), {}, true));
 }
 
 void TestIntegration::progressBarHandlesFilesLargerThanTwoGiB()

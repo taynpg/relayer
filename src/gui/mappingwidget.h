@@ -39,6 +39,28 @@ struct MappingProfile {
     QList<MappingEntry> entries;
 };
 
+// Tag-filter state kept as small pure helpers so the edge cases (all checked,
+// none checked, no tags at all) can be tested without constructing the widget.
+// No tags or all tags checked means "show everything"; any unchecked tag turns
+// filtering on, and zero checked tags then hides every row.
+inline bool tagFilterActive(int totalTags, int checkedTags)
+{
+    return totalTags > 0 && checkedTags != totalTags;
+}
+
+inline bool rowMatchesTagFilter(const QString& rowTags,
+                                const QSet<QString>& visibleTags,
+                                bool filterActive)
+{
+    if (!filterActive)
+        return true;
+    for (const QString& tag : rowTags.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        if (visibleTags.contains(tag.trimmed()))
+            return true;
+    }
+    return false;
+}
+
 // One selected mapping row resolved into transfer inputs. Several rows with
 // the same peer and destination are merged into a single transfer so the
 // user sees one dialog with one row per file (relayFile's batch interaction).
@@ -117,7 +139,8 @@ private:
     QLineEdit* m_replaceFrom = nullptr;
     QLineEdit* m_replaceTo = nullptr;
     QListWidget* m_tagList = nullptr;
-    QSet<QString> m_visibleTags; // empty means no tag filter
+    QSet<QString> m_visibleTags; // checked tags; meaningful only when m_tagFiltering
+    bool m_tagFiltering = false; // false = show all rows regardless of m_visibleTags
     QTableWidget* m_table = nullptr;
     QPushButton* m_saveButton = nullptr;
 };

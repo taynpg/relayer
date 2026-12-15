@@ -377,12 +377,12 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     root->addLayout(profileRow);
 
     auto* body = new QHBoxLayout();
-    // ComparisonControl uses a frameless checkable QListWidget with a fixed
-    // 80 px width for the mark filter.
+    // Frameless checkable QListWidget for the mark filter; slightly wider than
+    // the original 80 px so longer tag names are not cut off.
     m_tagList = new QListWidget(this);
     m_tagList->setFrameShape(QFrame::NoFrame);
     m_tagList->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-    m_tagList->setFixedWidth(80);
+    m_tagList->setFixedWidth(110);
     m_tagList->setContextMenuPolicy(Qt::CustomContextMenu);
     body->addWidget(m_tagList);
 
@@ -715,7 +715,7 @@ void MappingWidget::loadTable()
 void MappingWidget::rebuildTags()
 {
     const QSet<QString> previous = m_visibleTags;
-    const bool filtered = !previous.isEmpty();
+    const bool filtered = m_tagFiltering;
     QSet<QString> tags;
     for (const MappingEntry& entry : tableEntries()) {
         for (const QString& tag : entry.tags.split(',', Qt::SkipEmptyParts))
@@ -738,17 +738,19 @@ void MappingWidget::rebuildTags()
 void MappingWidget::onTagToggled()
 {
     QSet<QString> visible;
-    bool allChecked = true;
-    for (int i = 0; i < m_tagList->count(); ++i) {
+    int checked = 0;
+    const int total = m_tagList->count();
+    for (int i = 0; i < total; ++i) {
         QListWidgetItem* item = m_tagList->item(i);
-        if (item->checkState() == Qt::Checked)
+        if (item->checkState() == Qt::Checked) {
             visible.insert(item->text());
-        else
-            allChecked = false;
+            ++checked;
+        }
     }
-    // relayFile semantics: everything checked means "no filter". An empty
-    // set is also treated as unfiltered, so unchecked-all never blanks the view.
-    m_visibleTags = allChecked ? QSet<QString>() : visible;
+    // All checked (or no tags defined) means no filter. Unchecking everything
+    // is a real filter that matches nothing, so the table must clear.
+    m_tagFiltering = tagFilterActive(total, checked);
+    m_visibleTags = visible;
     applyFilter();
 }
 
@@ -771,21 +773,10 @@ void MappingWidget::onTagContextMenu(const QPoint& point)
 void MappingWidget::applyFilter()
 {
     for (int row = 0; row < m_table->rowCount(); ++row) {
-        if (m_visibleTags.isEmpty()) {
-            m_table->setRowHidden(row, false);
-            continue;
-        }
         QTableWidgetItem* item = m_table->item(row, 2);
-        const QStringList rowTags = item ? item->text().split(',', Qt::SkipEmptyParts)
-                                         : QStringList();
-        bool matched = false;
-        for (const QString& value : rowTags) {
-            if (m_visibleTags.contains(value.trimmed())) {
-                matched = true;
-                break;
-            }
-        }
-        m_table->setRowHidden(row, !matched);
+        const bool show = rowMatchesTagFilter(item ? item->text() : QString(),
+                                              m_visibleTags, m_tagFiltering);
+        m_table->setRowHidden(row, !show);
     }
 }
 
