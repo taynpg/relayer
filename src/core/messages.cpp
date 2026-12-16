@@ -884,7 +884,8 @@ bool decode(const QByteArray& bytes, TaskRequest* out)
     quint8 kind = 0;
     stream.in >> out->id >> kind;
     if (kind != static_cast<quint8>(TaskKind::Sha256)
-        && kind != static_cast<quint8>(TaskKind::CompressDir))
+        && kind != static_cast<quint8>(TaskKind::CompressDir)
+        && kind != static_cast<quint8>(TaskKind::QuickCheck))
         return false;
     out->kind = static_cast<TaskKind>(kind);
     if (!readString(stream.in, &out->path) || !readString(stream.in, &out->options))

@@ -40,6 +40,7 @@ private slots:
     void fileServiceListsPushAndPull();
     void remoteSha256Task();
     void localSha256Task();
+    void quickCheckTaskUsesInitiatorMode();
     void serverWithoutTokenAcceptsClients();
     void connectsByHostName();
     void hostNameResolutionErrorIsExplicit();
@@ -407,6 +408,67 @@ void TestIntegration::localSha256Task()
     QVERIFY(result.peerId.isEmpty());
     QCOMPARE(result.result,
              QString::fromUtf8(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()));
+}
+
+void TestIntegration::quickCheckTaskUsesInitiatorMode()
+{
+    // A 2 KiB file would default to full hashing under the normal threshold.
+    // The initiator explicitly asks for sampled mode; the executing peer must
+    // honour that mode instead of re-deciding from its own threshold.
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient a;
+    RelayClient b;
+    a.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("A"), {});
+    b.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("B"), {});
+    QVERIFY(waitUntil([&]() { return a.isConnected() && b.isConnected(); }));
+
+    TaskService taskA(&a);
+    TaskService taskB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived,
+                     &taskA, &TaskService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived,
+                     &taskB, &TaskService::onEnvelopeReceived);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.path() + QStringLiteral("/compare.bin");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QByteArray payload(2048, 'x');
+    payload[payload.size() - 1] = 'y';
+    QCOMPARE(file.write(payload), qint64(payload.size()));
+    file.close();
+
+    quint64 size = 0;
+    const QString sampled = quickFingerprint(path, &size, FingerprintMode::Samples);
+    const QString full = quickFingerprint(path, nullptr, FingerprintMode::FullHash);
+    QVERIFY(!sampled.isEmpty());
+    QVERIFY(sampled != full); // otherwise this test cannot prove mode propagation
+
+    const QUuid id = taskA.requestQuickCheck(path, FingerprintMode::Samples,
+                                              QStringLiteral("B"));
+    QVERIFY(!id.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto records = taskA.records();
+        auto it = records.find(id);
+        return it != records.end() && it->finished;
+    }));
+
+    const TaskService::Record result = taskA.records().value(id);
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QString fingerprint;
+    quint64 reportedSize = 0;
+    QVERIFY(TaskService::parseQuickCheckResult(result.result, &fingerprint, &reportedSize));
+    QCOMPARE(fingerprint, sampled);
+    QCOMPARE(reportedSize, size);
+    QVERIFY(!TaskService::parseQuickCheckResult(QStringLiteral("not-a-digest"),
+                                                 nullptr, nullptr));
+
+    a.disconnectFromServer();
+    b.disconnectFromServer();
 }
 
 void TestIntegration::serverWithoutTokenAcceptsClients()

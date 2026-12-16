@@ -254,6 +254,11 @@ struct TransferCancel {
 enum class TaskKind : quint8 {
     Sha256 = 1,      // result is the lowercase hex digest
     CompressDir = 2, // reserved: archive produced by a future version
+    // Initiator-side rough check. options carries the FingerprintMode chosen
+    // by the initiator (never a threshold), so both ends hash identically.
+    // result is "<hex>:<size>" so the caller can show both fingerprints and
+    // sizes in the comparison dialog.
+    QuickCheck = 3,
 };
 
 struct TaskRequest {

@@ -418,6 +418,16 @@ void TestProtocol::taskMessagesRoundTrip()
     QCOMPARE(decodedRequest.path, request.path);
     QCOMPARE(decodedRequest.options, request.options);
 
+    // Rough-check comparison carries the initiator's FingerprintMode, never
+    // a threshold, so both ends hash the same way across size boundaries.
+    TaskRequest quick = request;
+    quick.kind = TaskKind::QuickCheck;
+    quick.options = QString::number(static_cast<int>(FingerprintMode::FullHash));
+    TaskRequest decodedQuick;
+    QVERIFY(msg::decode(msg::encode(quick), &decodedQuick));
+    QCOMPARE(decodedQuick.kind, TaskKind::QuickCheck);
+    QCOMPARE(decodedQuick.options, quick.options);
+
     TaskResponse response { request.id, true, {}, QByteArray("aabbcc"), 321 };
     TaskResponse decodedResponse;
     QVERIFY(msg::decode(msg::encode(response), &decodedResponse));

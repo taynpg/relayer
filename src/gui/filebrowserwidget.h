@@ -78,6 +78,9 @@ signals:
     // peerId is empty for a local task, otherwise it runs on that peer.
     void taskRequested(core::TaskKind kind, const QString& path,
                        const QString& peerId);
+    // One selected file; MainWindow asks for the counterpart path and runs a
+    // rough-check comparison with the initiator's chosen FingerprintMode.
+    void roughCompareRequested(const QString& path, quint64 size);
 
 private slots:
     void onVisit();
@@ -93,6 +96,7 @@ private slots:
     void onUpload();
     void onDownload();
     void onSha256();
+    void onRoughCompare();
     void onCompress();
     void onRemoteListed(const QString& peerId, const QString& path, bool ok,
                         const QString& error, const QList<core::FileEntry>& entries,

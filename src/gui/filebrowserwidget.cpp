@@ -1,6 +1,7 @@
 #include "filebrowserwidget.h"
 
 #include "MenuIcons.h"
+#include "inputdialoghelper.h"
 #include "protocol.h"
 
 #include <QAction>
@@ -326,6 +327,9 @@ void FileBrowserWidget::buildUi()
     menuAction(QStringLiteral("详细信息"), MenuIcons::detail(), &FileBrowserWidget::onDetails);
     m_contextMenu->addSeparator();
     menuAction(QStringLiteral("SHA256 校验"), MenuIcons::sha256(), &FileBrowserWidget::onSha256);
+    auto* compareAction = menuAction(QStringLiteral("粗校验比对"),
+                                     MenuIcons::sha256(), &FileBrowserWidget::onRoughCompare);
+    compareAction->setToolTip(QStringLiteral("按发起方当前设置的检验方式，比对双方文件"));
     menuAction(QStringLiteral("压缩目录"), MenuIcons::compress(), &FileBrowserWidget::onCompress);
     m_contextMenu->addSeparator();
     if (m_mode == Mode::Local)
@@ -500,9 +504,9 @@ void FileBrowserWidget::onContextMenu(const QPoint& point)
 void FileBrowserWidget::onNewFolder()
 {
     bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("新建文件夹"),
-                                               QStringLiteral("文件夹名称："),
-                                               QLineEdit::Normal, QString(), &ok);
+    const QString name = getWideText(this, QStringLiteral("新建文件夹"),
+                                     QStringLiteral("文件夹名称："),
+                                     QLineEdit::Normal, QString(), &ok);
     if (!ok || name.isEmpty())
         return;
     const QString path = fullPath(name);
@@ -523,9 +527,9 @@ void FileBrowserWidget::onRename()
         return;
     const core::FileEntry entry = entryAtRow(row);
     bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("重命名"),
-                                               QStringLiteral("新名称："),
-                                               QLineEdit::Normal, entry.name, &ok);
+    const QString name = getWideText(this, QStringLiteral("重命名"),
+                                     QStringLiteral("新名称："),
+                                     QLineEdit::Normal, entry.name, &ok);
     if (!ok || name.isEmpty() || name == entry.name)
         return;
     const QString from = fullPath(entry.name);
@@ -619,6 +623,23 @@ void FileBrowserWidget::onSha256()
         return;
     }
     emit taskRequested(core::TaskKind::Sha256, fullPath(entry.name), peer);
+}
+
+void FileBrowserWidget::onRoughCompare()
+{
+    const int row = selectedRow();
+    if (row < 0)
+        return;
+    const core::FileEntry entry = entryAtRow(row);
+    if (entry.name.isEmpty() || entry.isDir) {
+        emit statusMessage(QStringLiteral("粗校验比对请选择文件"));
+        return;
+    }
+    if (m_mode == Mode::Remote && m_peerId.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择通信对象"));
+        return;
+    }
+    emit roughCompareRequested(fullPath(entry.name), entry.size);
 }
 
 void FileBrowserWidget::onCompress()

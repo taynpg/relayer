@@ -1,9 +1,11 @@
 #include "task_service.h"
 
 #include "messages.h"
+#include "quick_check.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
+#include <QtCore/QStringView>
 #include <QtCore/QMetaObject>
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QThreadPool>
@@ -16,8 +18,15 @@ namespace {
 
 QString taskKindName(TaskKind kind)
 {
-    return kind == TaskKind::Sha256 ? QStringLiteral("SHA256")
-                                    : QStringLiteral("压缩目录");
+    switch (kind) {
+    case TaskKind::Sha256:
+        return QStringLiteral("SHA256");
+    case TaskKind::CompressDir:
+        return QStringLiteral("压缩目录");
+    case TaskKind::QuickCheck:
+        return QStringLiteral("粗校验");
+    }
+    return QStringLiteral("未知任务");
 }
 
 // Executes the request off the GUI thread. All signal arguments are primitive
@@ -64,6 +73,24 @@ public:
         case TaskKind::CompressDir:
             response.error = QStringLiteral("压缩任务尚未实现（协议已预留）");
             break;
+        case TaskKind::QuickCheck: {
+            bool valid = false;
+            const int rawMode = m_request.options.toInt(&valid);
+            const auto mode = static_cast<FingerprintMode>(rawMode);
+            if (!valid || (mode != FingerprintMode::Samples
+                           && mode != FingerprintMode::FullHash)) {
+                response.error = QStringLiteral("检验方式无效：%1").arg(m_request.options);
+                break;
+            }
+            quint64 size = 0;
+            const QString fingerprint = quickFingerprint(m_request.path, &size, mode);
+            if (fingerprint.isEmpty()) {
+                response.error = QStringLiteral("无法读取文件：%1").arg(m_request.path);
+                break;
+            }
+            response.result = QStringLiteral("%1:%2").arg(fingerprint).arg(size).toUtf8();
+            break;
+        }
         }
 
         response.ok = response.error.isEmpty();
@@ -137,6 +164,33 @@ QUuid TaskService::requestCompress(const QString& path, const QString& options,
                                    const QString& peerId)
 {
     return submit(peerId, TaskKind::CompressDir, path, options);
+}
+
+QUuid TaskService::requestQuickCheck(const QString& path, FingerprintMode mode,
+                                     const QString& peerId)
+{
+    return submit(peerId, TaskKind::QuickCheck, path,
+                  QString::number(static_cast<int>(mode)));
+}
+
+bool TaskService::parseQuickCheckResult(const QString& result, QString* fingerprint,
+                                        quint64* size)
+{
+    const qsizetype colon = result.lastIndexOf(QLatin1Char(':'));
+    if (colon <= 0 || colon == result.size() - 1)
+        return false;
+    bool valid = false;
+    const quint64 parsedSize = QStringView(result).mid(colon + 1).toULongLong(&valid);
+    if (!valid)
+        return false;
+    const QString digest = result.left(colon);
+    if (digest.size() != 64)
+        return false;
+    if (fingerprint)
+        *fingerprint = digest;
+    if (size)
+        *size = parsedSize;
+    return true;
 }
 
 void TaskService::onEnvelopeReceived(const Envelope& envelope, Channel channel)

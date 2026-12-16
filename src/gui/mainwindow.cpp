@@ -15,6 +15,7 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFileInfo>
 #include <QFont>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -70,6 +71,10 @@ MainWindow::MainWindow(QWidget* parent)
             &m_taskService, &TaskService::onEnvelopeReceived);
     connect(&m_service, &FileService::log, this, &MainWindow::onLog);
     connect(&m_taskService, &TaskService::log, this, &MainWindow::onLog);
+    // Queued so both quick-check task ids are registered before their results
+    // arrive (a failed send emits taskUpdated synchronously inside submit()).
+    connect(&m_taskService, &TaskService::taskUpdated,
+            this, &MainWindow::onRoughCheckTaskFinished, Qt::QueuedConnection);
     connect(&m_service, &FileService::transferCreated,
             this, &MainWindow::onTransferCreated);
     connect(&m_service, &FileService::transferAccepted,
@@ -253,14 +258,30 @@ void MainWindow::buildUi()
             this, &MainWindow::onUploadRequested);
     connect(m_remoteBrowser, &FileBrowserWidget::downloadRequested,
             this, &MainWindow::onDownloadRequested);
+    connect(m_localBrowser, &FileBrowserWidget::roughCompareRequested, this,
+            [this](const QString& path, quint64 size) {
+                startRoughCheck(path, size, true);
+            });
+    connect(m_remoteBrowser, &FileBrowserWidget::roughCompareRequested, this,
+            [this](const QString& path, quint64 size) {
+                startRoughCheck(path, size, false);
+            });
 
     // Both browsers feed the same task panel; an empty peer id means local.
     auto startTask = [this](core::TaskKind kind, const QString& path,
                             const QString& peerId) {
-        if (kind == core::TaskKind::Sha256)
+        switch (kind) {
+        case core::TaskKind::Sha256:
             m_taskService.requestSha256(path, peerId);
-        else
+            break;
+        case core::TaskKind::CompressDir:
             m_taskService.requestCompress(path, {}, peerId);
+            break;
+        case core::TaskKind::QuickCheck:
+            // Rough-check comparison is initiated by MainWindow::startRoughCheck
+            // because it needs an explicit mode and a second path.
+            break;
+        }
     };
     connect(m_localBrowser, &FileBrowserWidget::taskRequested, this, startTask);
     connect(m_remoteBrowser, &FileBrowserWidget::taskRequested, this, startTask);
@@ -791,6 +812,183 @@ void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
                   .arg(relativePath, same ? QStringLiteral("一致") : QStringLiteral("不一致"))
                   .arg(QString::fromUtf8(choice)));
     m_service.resolveConflict(id, decision);
+}
+
+void MainWindow::startRoughCheck(const QString& selectedPath, quint64 selectedSize,
+                                 bool fromLocalBrowser)
+{
+    const QString remotePeerId = m_remoteBrowser->peerId();
+    if (remotePeerId.isEmpty()) {
+        appendLog(QStringLiteral("粗校验比对需要先选择通信对象"));
+        return;
+    }
+
+    FileBrowserWidget* counterpart = fromLocalBrowser ? m_remoteBrowser : m_localBrowser;
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("粗校验比对"));
+    dialog.setMinimumWidth(520);
+    auto* form = new QFormLayout(&dialog);
+    auto* selectedLabel = new QLabel(selectedPath, &dialog);
+    selectedLabel->setWordWrap(true);
+    auto* dirEdit = new QLineEdit(counterpart->currentPath(), &dialog);
+    dirEdit->setPlaceholderText(QStringLiteral("对方文件所在目录，留空表示对方当前目录"));
+    auto* nameEdit = new QLineEdit(QFileInfo(selectedPath).fileName(), &dialog);
+    nameEdit->setPlaceholderText(QStringLiteral("对方需要比对的文件名"));
+    form->addRow(QStringLiteral("选中文件："), selectedLabel);
+    form->addRow(QStringLiteral("对方目录："), dirEdit);
+    form->addRow(QStringLiteral("对方文件名："), nameEdit);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel,
+                                         &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    form->addRow(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    const QString name = nameEdit->text().trimmed();
+    if (name.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("粗校验比对"),
+                             QStringLiteral("请填写对方文件名"));
+        return;
+    }
+    const QString dir = dirEdit->text().trimmed();
+    const QString counterpartPath = dir.isEmpty()
+            ? name
+            : (dir.endsWith(QLatin1Char('/')) || dir.endsWith(QLatin1Char('\\')))
+                    ? dir + name
+                    : dir + QStringLiteral("/") + name;
+
+    // The initiator decides the check mode from the selected file's size and
+    // sends the mode itself (not the threshold) to the peer, so both sides
+    // hash the same way even if the two files are on different size boundaries.
+    const core::FingerprintMode mode =
+            fingerprintModeForSize(selectedSize, m_service.fingerprintThreshold());
+
+    RoughCompare compare;
+    if (fromLocalBrowser) {
+        compare.localPath = selectedPath;
+        compare.peerPath = counterpartPath;
+    } else {
+        compare.localPath = counterpartPath;
+        compare.peerPath = selectedPath;
+    }
+    compare.peerId = remotePeerId;
+    compare.mode = mode;
+
+    // A synchronous send failure emits taskUpdated inside requestQuickCheck(),
+    // but our connection is queued, so both ids are registered below before
+    // the result slot runs.
+    const QUuid compareId = QUuid::createUuid();
+    compare.localTask = m_taskService.requestQuickCheck(compare.localPath, mode);
+    compare.peerTask = m_taskService.requestQuickCheck(compare.peerPath, mode, remotePeerId);
+    m_roughCompares.insert(compareId, compare);
+    m_roughCompareTasks.insert(compare.localTask, compareId);
+    m_roughCompareTasks.insert(compare.peerTask, compareId);
+    if (compare.localTask.isNull() || compare.peerTask.isNull()) {
+        if (compare.localTask.isNull())
+            m_roughCompares[compareId].localError = QStringLiteral("本机检验任务未创建");
+        if (compare.peerTask.isNull())
+            m_roughCompares[compareId].peerError = QStringLiteral("对方检验任务未创建");
+        m_roughCompares[compareId].localDone = true;
+        m_roughCompares[compareId].peerDone = true;
+        showRoughCheckResult(compareId);
+        m_roughCompares.remove(compareId);
+        return;
+    }
+    appendLog(QStringLiteral("粗校验比对已发起：%1 ↔ %2（%3）")
+                  .arg(compare.localPath, compare.peerPath,
+                       mode == core::FingerprintMode::FullHash
+                           ? QStringLiteral("全文件 SHA256")
+                           : QStringLiteral("10 点采样")));
+}
+
+void MainWindow::onRoughCheckTaskFinished(const QUuid& id, bool ok,
+                                          const QString& resultOrError, quint64 elapsedMs)
+{
+    Q_UNUSED(elapsedMs)
+    const QUuid compareId = m_roughCompareTasks.value(id);
+    if (compareId.isNull())
+        return;
+    auto it = m_roughCompares.find(compareId);
+    if (it == m_roughCompares.end())
+        return;
+    RoughCompare& compare = *it;
+
+    bool isLocal = true;
+    if (id == compare.peerTask)
+        isLocal = false;
+    else if (id != compare.localTask)
+        return;
+
+    QString fingerprint;
+    quint64 size = 0;
+    if (ok && TaskService::parseQuickCheckResult(resultOrError, &fingerprint, &size)) {
+        if (isLocal) {
+            compare.localDone = true;
+            compare.localFingerprint = fingerprint;
+            compare.localSize = size;
+        } else {
+            compare.peerDone = true;
+            compare.peerFingerprint = fingerprint;
+            compare.peerSize = size;
+        }
+    } else {
+        if (isLocal) {
+            compare.localDone = true;
+            compare.localError = resultOrError;
+        } else {
+            compare.peerDone = true;
+            compare.peerError = resultOrError;
+        }
+    }
+
+    if (compare.localDone && compare.peerDone) {
+        showRoughCheckResult(compareId);
+        m_roughCompareTasks.remove(compare.localTask);
+        m_roughCompareTasks.remove(compare.peerTask);
+        m_roughCompares.remove(compareId);
+    }
+}
+
+void MainWindow::showRoughCheckResult(const QUuid& compareId)
+{
+    const RoughCompare compare = m_roughCompares.value(compareId);
+    const bool failed = !compare.localError.isEmpty() || !compare.peerError.isEmpty();
+    const bool same = !failed && compare.localSize == compare.peerSize
+            && compare.localFingerprint == compare.peerFingerprint;
+    const QString modeText = compare.mode == core::FingerprintMode::FullHash
+            ? QStringLiteral("全文件 SHA256 精检")
+            : QStringLiteral("10 点分布式采样（每点 4 KiB）");
+
+    QString detail = QStringLiteral("检验方式：%1（由发起方指定）\n"
+                                    "本机：%2\n  大小：%3 字节\n  指纹：%4\n"
+                                    "对方：%5\n  大小：%6 字节\n  指纹：%7")
+            .arg(modeText, compare.localPath)
+            .arg(compare.localSize)
+            .arg(compare.localFingerprint.isEmpty() ? QStringLiteral("—")
+                                                    : compare.localFingerprint)
+            .arg(compare.peerPath)
+            .arg(compare.peerSize)
+            .arg(compare.peerFingerprint.isEmpty() ? QStringLiteral("—")
+                                                   : compare.peerFingerprint);
+    if (!compare.localError.isEmpty())
+        detail += QStringLiteral("\n本机失败：%1").arg(compare.localError);
+    if (!compare.peerError.isEmpty())
+        detail += QStringLiteral("\n对方失败：%1").arg(compare.peerError);
+
+    QMessageBox box(failed ? QMessageBox::Warning : QMessageBox::Information,
+                    QStringLiteral("粗校验比对结果"),
+                    failed ? QStringLiteral("比对失败")
+                           : (same ? QStringLiteral("结果：一致")
+                                   : QStringLiteral("结果：不一致")),
+                    QMessageBox::Ok, this);
+    box.setMinimumWidth(520);
+    box.setDetailedText(detail);
+    box.exec();
+    appendLog(QStringLiteral("粗校验比对完成：%1")
+                  .arg(failed ? QStringLiteral("失败")
+                              : (same ? QStringLiteral("一致") : QStringLiteral("不一致"))));
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

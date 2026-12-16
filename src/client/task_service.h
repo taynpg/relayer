@@ -1,6 +1,7 @@
 #pragma once
 
 #include "relay_client.h"
+#include "quick_check.h"
 
 #include <QHash>
 #include <QObject>
@@ -29,6 +30,14 @@ public:
     QUuid requestSha256(const QString& path, const QString& peerId = {});
     QUuid requestCompress(const QString& path, const QString& options = {},
                           const QString& peerId = {});
+    // Rough-check fingerprint for the comparison dialog. The initiator picks
+    // the mode from its own selected file size and sends the mode (not a
+    // threshold) to the peer; both sides compute the same digest. The task
+    // result is "<hex>:<size>" and can be decoded with parseQuickCheckResult().
+    QUuid requestQuickCheck(const QString& path, core::FingerprintMode mode,
+                            const QString& peerId = {});
+    static bool parseQuickCheckResult(const QString& result, QString* fingerprint,
+                                      quint64* size);
 
     struct Record {
         QUuid id;

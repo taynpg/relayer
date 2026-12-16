@@ -74,13 +74,35 @@ private slots:
     void onCheckStarted(const QUuid& id, const QString& description);
     void onCheckProgress(const QUuid& id, int done, int total);
     void onCheckFinished(const QUuid& id);
+    void onRoughCheckTaskFinished(const QUuid& id, bool ok,
+                                  const QString& resultOrError, quint64 elapsedMs);
 
 private:
+    struct RoughCompare {
+        QUuid localTask;
+        QUuid peerTask;
+        QString localPath;
+        QString peerPath;
+        QString peerId; // empty when the counterpart is this machine
+        quint64 localSize = 0;
+        quint64 peerSize = 0;
+        core::FingerprintMode mode = core::FingerprintMode::Samples;
+        QString localFingerprint;
+        QString peerFingerprint;
+        QString localError;
+        QString peerError;
+        bool localDone = false;
+        bool peerDone = false;
+    };
+
     void buildUi();
     void loadSettings();
     void restoreWindowGeometry();
     void saveConnection();
     void appendLog(const QString& message);
+    void startRoughCheck(const QString& selectedPath, quint64 selectedSize,
+                         bool fromLocalBrowser);
+    void showRoughCheckResult(const QUuid& compareId);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -96,6 +118,8 @@ protected:
     TaskWidget* m_taskWidget = nullptr;
     QHash<QUuid, TransferDialog*> m_dialogs;
     QHash<QUuid, CheckWaitDialog*> m_checkDialogs;
+    QHash<QUuid, RoughCompare> m_roughCompares;
+    QHash<QUuid, QUuid> m_roughCompareTasks; // task id -> compare id
 
     QComboBox* m_serverCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;

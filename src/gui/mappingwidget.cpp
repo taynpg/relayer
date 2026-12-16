@@ -2,6 +2,7 @@
 
 #include "MenuIcons.h"
 #include "config_path.h"
+#include "inputdialoghelper.h"
 #include "platform.h"
 
 #include <QAbstractItemView>
@@ -611,9 +612,9 @@ void MappingWidget::persist()
 void MappingWidget::addProfile()
 {
     bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("新增配置"),
-                                               QStringLiteral("配置名称："),
-                                               QLineEdit::Normal, {}, &ok).trimmed();
+    const QString name = getWideText(this, QStringLiteral("新增配置"),
+                                     QStringLiteral("配置名称："),
+                                     QLineEdit::Normal, {}, &ok).trimmed();
     if (!ok || name.isEmpty())
         return;
     if (m_profiles.contains(name)) {
@@ -636,10 +637,9 @@ void MappingWidget::addProfile()
 void MappingWidget::duplicateProfile()
 {
     bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("复制配置"),
-                                               QStringLiteral("新配置名称："),
-                                               QLineEdit::Normal,
-                                               m_currentProfile + QStringLiteral(" 副本"), &ok)
+    const QString name = getWideText(this, QStringLiteral("复制配置"),
+                                     QStringLiteral("新配置名称："), QLineEdit::Normal,
+                                     m_currentProfile + QStringLiteral(" 副本"), &ok)
                              .trimmed();
     if (!ok || name.isEmpty())
         return;
@@ -1251,7 +1251,7 @@ void MappingWidget::onTableContextMenu(const QPoint& point)
         const int column = fillActions.value(chosen);
         const QString label = chosen->text();
         bool ok = false;
-        const QString value = QInputDialog::getText(
+        const QString value = getWideText(
             m_table, QStringLiteral("批量填充 %1").arg(label),
             QStringLiteral("将选中行的「%1」统一设为：").arg(label),
             QLineEdit::Normal, QString(), &ok);
