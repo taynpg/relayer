@@ -967,7 +967,7 @@ void MainWindow::showRoughCheckResult(const QUuid& compareId)
                     QStringLiteral("粗校验比对结果"),
                     same ? QStringLiteral("一致") : QStringLiteral("不一致"),
                     QMessageBox::Ok, this);
-    box.setMinimumWidth(240);
+    box.setMinimumWidth(480);
     box.exec();
 
     QString log = QStringLiteral("粗校验比对完成：%1（%2 ↔ %3，%4）")
