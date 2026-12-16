@@ -1,6 +1,9 @@
 #include "conflictdialog.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
+#include <QBrush>
+#include <QColor>
 #include <QComboBox>
 #include <QHeaderView>
 #include <QIcon>
@@ -36,7 +39,12 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
     : QDialog(parent)
 {
     setWindowTitle(QStringLiteral("目标已存在"));
-    setWindowIcon(QIcon());
+    // Reuse the application icon set in main.cpp so this dialog shows the
+    // same icon as the main window / taskbar; fall back to the resource icon
+    // if no application icon was set (e.g. the dialog used standalone).
+    const QIcon appIcon = QApplication::windowIcon();
+    setWindowIcon(appIcon.isNull() ? QIcon(QStringLiteral(":/Resource/Gui.ico"))
+                                   : appIcon);
     setModal(true);
     resize(720, 420);
 
@@ -47,9 +55,10 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
                            .arg(conflicts.size()));
     layout->addWidget(m_summary);
 
-    m_table = new QTableWidget(conflicts.size(), 4, this);
+    m_table = new QTableWidget(conflicts.size(), 5, this);
     m_table->setHorizontalHeaderLabels({ QStringLiteral("文件"), QStringLiteral("传入"),
-                                         QStringLiteral("本地"), QStringLiteral("处理") });
+                                         QStringLiteral("本地"), QStringLiteral("粗判结果"),
+                                         QStringLiteral("处理") });
     m_table->verticalHeader()->setVisible(false);
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -57,7 +66,8 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
     m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_table->horizontalHeader()->resizeSection(1, 100);
     m_table->horizontalHeader()->resizeSection(2, 100);
-    m_table->horizontalHeader()->resizeSection(3, 100);
+    m_table->horizontalHeader()->resizeSection(3, 90);
+    m_table->horizontalHeader()->resizeSection(4, 100);
 
     for (int row = 0; row < conflicts.size(); ++row) {
         const client::ConflictItem& item = conflicts.at(row);
@@ -75,8 +85,18 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
         choice->setCurrentIndex(0);
         m_table->setCellWidget(row, decisionColumn(), choice);
 
-        const QString check = item.sameRough() ? QStringLiteral("一致")
-                                               : QStringLiteral("不一致");
+        // Rough check is a hint, never permission to overwrite silently: a
+        // match may still hide differing bytes past the first 64 KiB, and a
+        // mismatch may be a false alarm. Keep it non-authoritative in both
+        // the cell colour and the tooltip.
+        const bool same = item.sameRough();
+        const QString check = same ? QStringLiteral("一致") : QStringLiteral("不一致");
+        auto* rough = new QTableWidgetItem(check);
+        rough->setForeground(QBrush(same ? QColor(0x2e, 0x7d, 0x32)
+                                         : QColor(0xc6, 0x28, 0x28)));
+        rough->setToolTip(QStringLiteral("大小 + 前 64 KiB 指纹：传入 %1 / 本地 %2")
+                              .arg(item.incomingFingerprint, item.localFingerprint));
+        m_table->setItem(row, 3, rough);
         m_table->item(row, 0)->setToolTip(
                 QStringLiteral("粗校验%1：传入 %2 / 本地 %3")
                     .arg(check, item.incomingFingerprint, item.localFingerprint));
@@ -104,7 +124,7 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
 
 int ConflictDialog::decisionColumn() const
 {
-    return 3;
+    return 4;
 }
 
 void ConflictDialog::overwriteAll()

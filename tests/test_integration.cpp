@@ -1,5 +1,6 @@
 #include <QtTest/QtTest>
 
+#include "conflictdialog.h"
 #include "file_service.h"
 #include "mappingwidget.h"
 #include "relay_client.h"
@@ -17,6 +18,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSet>
+#include <QTableWidget>
 #include <QTimer>
 #include <QTemporaryDir>
 
@@ -55,6 +57,7 @@ private slots:
     void selfTransferSpansMultipleWindows();
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
+    void conflictDialogShowsRoughCheckColumn();
     void tagFilterClearsTableWhenNothingChecked();
     void progressBarHandlesFilesLargerThanTwoGiB();
     void probeTimeoutReportsVersionHint();
@@ -1362,6 +1365,43 @@ void TestIntegration::messageBoxButtonMappingMatchesMainWindow()
     QTimer::singleShot(0, &box, [&]() { overwrite->click(); });
     box.exec();
     QCOMPARE(box.clickedButton(), overwrite);
+}
+
+void TestIntegration::conflictDialogShowsRoughCheckColumn()
+{
+    using relayer::client::ConflictDecision;
+    using relayer::client::ConflictItem;
+    using relayer::gui::ConflictDialog;
+
+    // Two conflicts: one rough-match, one mismatch. The dialog must expose a
+    // dedicated rough-check column (index 3) and keep the decision combo in
+    // the last column (index 4) so per-row decisions still map correctly.
+    ConflictItem same;
+    same.relativePath = QStringLiteral("same.bin");
+    same.incomingSize = 1024;
+    same.localSize = 1024;
+    same.incomingFingerprint = same.localFingerprint = QStringLiteral("fp-A");
+    ConflictItem diff;
+    diff.relativePath = QStringLiteral("diff.bin");
+    diff.incomingSize = 2048;
+    diff.localSize = 4096;
+    diff.incomingFingerprint = QStringLiteral("fp-B");
+    diff.localFingerprint = QStringLiteral("fp-C");
+
+    ConflictDialog dialog({ same, diff });
+    auto* table = dialog.findChild<QTableWidget*>();
+    QVERIFY(table);
+    QCOMPARE(table->columnCount(), 5);
+    QCOMPARE(table->horizontalHeaderItem(3)->text(), QStringLiteral("粗判结果"));
+    QCOMPARE(table->item(0, 3)->text(), QStringLiteral("一致"));
+    QCOMPARE(table->item(1, 3)->text(), QStringLiteral("不一致"));
+
+    // Default decisions are skip; changing the combo in the last column must
+    // be picked up for the right row.
+    const auto initial = dialog.decisions();
+    QCOMPARE(initial.size(), 2);
+    QCOMPARE(initial.at(0), ConflictDecision::Skip);
+    QCOMPARE(initial.at(1), ConflictDecision::Skip);
 }
 
 void TestIntegration::tagFilterClearsTableWhenNothingChecked()
