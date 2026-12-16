@@ -4,6 +4,7 @@
 #include "client_id.h"
 #include "config_path.h"
 #include "protocol.h"
+#include "quick_check.h"
 
 #include <QApplication>
 #include <QBrush>
@@ -265,6 +266,13 @@ void MainWindow::loadSettings()
             && policy <= static_cast<int>(ConflictPolicy::Rename);
     m_service.setConflictPolicy(validPolicy ? static_cast<ConflictPolicy>(policy)
                                             : ConflictPolicy::Ask);
+    // Rough-check full-hash threshold stored in KiB; 0 disables it.
+    const quint64 thresholdKb = static_cast<quint64>(settings
+            .value(QStringLiteral("fingerprintThresholdKb"),
+                   static_cast<quint64>(core::kDefaultFingerprintThreshold / 1024))
+            .toULongLong());
+    m_service.setFingerprintThreshold(qMin(thresholdKb, static_cast<quint64>(1024 * 1024))
+                                      * 1024);
 
     // First run: generate a readable identity and persist it immediately so
     // the same id is reused on later launches (same pattern as relayFile's
@@ -379,9 +387,19 @@ void MainWindow::showSettings()
     policyCombo->setCurrentIndex(policyCombo->findData(
         static_cast<int>(m_service.conflictPolicy())));
 
+    auto* thresholdSpin = new QSpinBox(&dialog);
+    thresholdSpin->setRange(0, 1024 * 1024); // KiB; 0 = always sample
+    thresholdSpin->setSingleStep(64);
+    thresholdSpin->setSuffix(QStringLiteral(" KB"));
+    thresholdSpin->setToolTip(QStringLiteral(
+        "不超过该大小的文件用全文件 SHA256 精检，更大的用 10 点采样；0 表示全部采样。\n"
+        "以发起方设置为准，随任务发给对方，两端校验方式始终一致。"));
+    thresholdSpin->setValue(static_cast<int>(m_service.fingerprintThreshold() / 1024));
+
     auto* form = new QFormLayout();
     form->addRow(QStringLiteral("本机 ID"), idRow);
     form->addRow(QStringLiteral("同名策略"), policyCombo);
+    form->addRow(QStringLiteral("精检大小上限"), thresholdSpin);
     form->addRow(QStringLiteral("说明"), new QLabel(
         QStringLiteral("首次启动自动生成 ID；询问时逐项弹窗，可用粗校验结果判断是否覆盖。"),
         &dialog));
@@ -406,9 +424,12 @@ void MainWindow::showSettings()
         m_clientId = id;
         const auto policy = static_cast<ConflictPolicy>(policyCombo->currentData().toInt());
         m_service.setConflictPolicy(policy);
+        const quint64 thresholdKb = static_cast<quint64>(thresholdSpin->value());
+        m_service.setFingerprintThreshold(thresholdKb * 1024);
         QSettings settings(core::configFilePath(), QSettings::IniFormat);
         settings.setValue(QStringLiteral("id"), m_clientId);
         settings.setValue(QStringLiteral("conflictPolicy"), static_cast<int>(policy));
+        settings.setValue(QStringLiteral("fingerprintThresholdKb"), thresholdKb);
         settings.sync();
         dialog.accept();
     });

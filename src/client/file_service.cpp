@@ -23,6 +23,17 @@ namespace {
 // chunk makes the dialog's speed labels flicker and burns event-loop cycles.
 constexpr qint64 kProgressEmitIntervalMs = 150;
 
+// Stamp an entry with the initiator's chosen rough-check mode and fingerprint.
+// The mode is decided here (initiator side) from its threshold and the file's
+// size, then travels on the wire so the passive peer hashes the same way.
+void stampFingerprint(TransferEntry& entry, quint64 threshold)
+{
+    if (entry.isDir || entry.sourcePath.isEmpty())
+        return;
+    entry.fingerprintMode = fingerprintModeForSize(entry.size, threshold);
+    entry.fingerprint = quickFingerprint(entry.sourcePath, nullptr, entry.fingerprintMode);
+}
+
 quint64 totalSizeOf(const QList<TransferEntry>& entries)
 {
     quint64 total = 0;
@@ -127,6 +138,13 @@ void FileService::setConflictPolicy(ConflictPolicy policy)
     m_conflictPolicy = policy;
     if (m_loopbackPeer)
         m_loopbackPeer->setConflictPolicy(policy);
+}
+
+void FileService::setFingerprintThreshold(quint64 bytes)
+{
+    m_fingerprintThreshold = bytes;
+    if (m_loopbackPeer)
+        m_loopbackPeer->setFingerprintThreshold(bytes);
 }
 
 QList<FileEntry> FileService::listLocal(const QString& path, const QString& filter,
@@ -444,12 +462,11 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
     offer.targetDir = resolvedTarget;
     offer.conflict = policy;
     offer.entries = entries;
-    // The rough-check fingerprint travels with the offer so the initiator can
-    // show it next to the target metadata reported by the passive peer.
-    for (TransferEntry& entry : offer.entries) {
-        if (!entry.isDir && !entry.sourcePath.isEmpty())
-            entry.fingerprint = quickFingerprint(entry.sourcePath);
-    }
+    // The rough-check fingerprint (and its mode) travels with the offer so the
+    // initiator can show it next to the target metadata reported by the peer,
+    // and the peer can hash its target file the exact same way.
+    for (TransferEntry& entry : offer.entries)
+        stampFingerprint(entry, m_fingerprintThreshold);
 
     TransferState state;
     state.id = offer.id;
@@ -490,10 +507,8 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
     // For a self-pull the entries name local files. Fingerprint them here so
     // the receiving half can run the same rough check as a network transfer.
     if (isSelfTransfer(peerId)) {
-        for (TransferEntry& entry : offer.entries) {
-            if (!entry.isDir && !entry.sourcePath.isEmpty())
-                entry.fingerprint = quickFingerprint(entry.sourcePath);
-        }
+        for (TransferEntry& entry : offer.entries)
+            stampFingerprint(entry, m_fingerprintThreshold);
     }
 
     TransferState state;
@@ -578,6 +593,9 @@ void FileService::beginRemoteProbe(const QUuid& id)
         probeEntry.relativePath = entry.relativePath;
         probeEntry.isDir = entry.isDir;
         probeEntry.size = entry.size;
+        // Carry the initiator-chosen mode so the passive peer hashes its target
+        // file the same way, independent of the target file's own size.
+        probeEntry.fingerprintMode = entry.fingerprintMode;
         request.entries.append(probeEntry);
     }
     emit log(QStringLiteral("检查 %1 的目标文件（同名策略：%2）")
@@ -618,7 +636,10 @@ void FileService::respondProbe(const QString& peerId, const TransferProbeRequest
             if (info.exists()) {
                 result.exists = true;
                 quint64 localSize = 0;
-                result.fingerprint = quickFingerprint(target, &localSize);
+                // Use the initiator's mode from the probe request, not our own
+                // threshold, so both fingerprints are computed identically.
+                result.fingerprint = quickFingerprint(target, &localSize,
+                                                      entry.fingerprintMode);
                 result.size = localSize;
                 if (request.conflict == ConflictPolicy::Rename) {
                     for (int n = 1; n < 10000; ++n) {
@@ -776,7 +797,11 @@ void FileService::beginPrecheck(const QUuid& id)
                 const QFileInfo info(target);
                 exists = info.exists();
                 if (exists) {
-                    localFingerprint = quickFingerprint(target, &localSize);
+                    // Match the mode chosen for this entry's incoming fingerprint
+                    // (set on self-pull); a real pull has no incoming fingerprint,
+                    // so the mode is irrelevant to the comparison there.
+                    localFingerprint = quickFingerprint(target, &localSize,
+                                                        entry.fingerprintMode);
                     if (state.conflict == ConflictPolicy::Rename) {
                         for (int n = 1; n < 10000; ++n) {
                             const QString candidate = info.absolutePath() + QStringLiteral("/")
@@ -808,6 +833,7 @@ void FileService::beginPrecheck(const QUuid& id)
                 pending.incomingSize = entry.size;
                 pending.localFingerprint = localFingerprint;
                 pending.localSize = localSize;
+                pending.fingerprintMode = entry.fingerprintMode;
                 state.precheckQueue.append(pending);
                 break;
             }
@@ -831,6 +857,7 @@ void FileService::beginPrecheck(const QUuid& id)
             item.incomingSize = pending.incomingSize;
             item.localFingerprint = pending.localFingerprint;
             item.localSize = pending.localSize;
+            item.fingerprintMode = pending.fingerprintMode;
             conflicts.append(item);
         }
         // Defer for the same reason as the single prompt: a synchronous GUI

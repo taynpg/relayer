@@ -15,23 +15,11 @@ QByteArray le64(quint64 value)
     return bytes;
 }
 
-} // namespace
-
-QString quickFingerprint(const QString& path, quint64* size)
+QByteArray sampledFingerprint(QFile& file, quint64 total)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly))
-        return {};
-    const quint64 total = static_cast<quint64>(file.size());
-    if (size)
-        *size = total;
-
     // Spread sample points over [0, total - blockSize] so the head AND the tail
-    // are covered: a difference anywhere in the file gets 10 chances to show up
-    // instead of only being visible in the first 64 KiB. Short files collapse
-    // onto offset 0 and are sampled in full (zero padded), so the fingerprint
-    // stays deterministic. Each sample contributes only to the digest -- the
-    // on-wire fingerprint is still one fixed-size SHA256 hex string.
+    // are covered: a difference anywhere in the file gets 10 chances to show up.
+    // Short files collapse onto offset 0 and are sampled in full (zero padded).
     const quint64 blockSize = static_cast<quint64>(kQuickSampleBlockSize);
     const quint64 lastOffset = total > blockSize ? total - blockSize : 0;
 
@@ -61,7 +49,52 @@ QString quickFingerprint(const QString& path, quint64* size)
         hash.addData(block);
         block.fill('\0'); // clear before the next sample so short reads cannot leak data
     }
-    return QString::fromLatin1(hash.result().toHex());
+    return hash.result();
+}
+
+QByteArray fullFingerprint(QFile& file, quint64 total)
+{
+    // Exact whole-file hash for small files. Feed the size and the byte count
+    // actually read into the digest as well, matching the sampled mode's
+    // "truncated != complete" guarantee.
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(le64(total));
+    quint64 got = 0;
+    char buffer[64 * 1024];
+    while (true) {
+        const qint64 n = file.read(buffer, static_cast<qint64>(sizeof(buffer)));
+        if (n <= 0)
+            break;
+        hash.addData(buffer, static_cast<int>(n));
+        got += static_cast<quint64>(n);
+    }
+    hash.addData(le64(got));
+    return hash.result();
+}
+
+} // namespace
+
+FingerprintMode fingerprintModeForSize(quint64 size, quint64 threshold)
+{
+    // threshold == 0 disables full hashing; at the exact threshold a file is
+    // still hashed in full (inclusive upper bound).
+    return threshold != 0 && size <= threshold ? FingerprintMode::FullHash
+                                               : FingerprintMode::Samples;
+}
+
+QString quickFingerprint(const QString& path, quint64* size, FingerprintMode mode)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    const quint64 total = static_cast<quint64>(file.size());
+    if (size)
+        *size = total;
+
+    const QByteArray digest = mode == FingerprintMode::FullHash
+            ? fullFingerprint(file, total)
+            : sampledFingerprint(file, total);
+    return QString::fromLatin1(digest.toHex());
 }
 
 bool quickCheckMatches(const QString& localPath, const QString& incomingFingerprint,

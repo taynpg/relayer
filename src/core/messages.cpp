@@ -579,7 +579,8 @@ QByteArray encode(const TransferEntry& value)
     if (!writeString(stream.out, value.sourcePath) || !writeString(stream.out, value.relativePath)
         || !writeString(stream.out, value.fingerprint))
         return {};
-    stream.out << value.isDir << value.size;
+    stream.out << value.isDir << value.size
+               << static_cast<quint8>(value.fingerprintMode);
     return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
 }
 
@@ -591,7 +592,12 @@ bool decode(const QByteArray& bytes, TransferEntry* out)
     if (!readString(stream.in, &out->sourcePath) || !readString(stream.in, &out->relativePath)
         || !readString(stream.in, &out->fingerprint))
         return false;
-    stream.in >> out->isDir >> out->size;
+    quint8 mode = 0;
+    stream.in >> out->isDir >> out->size >> mode;
+    // Unknown modes fall back to sampling rather than rejecting the entry.
+    out->fingerprintMode = mode == static_cast<quint8>(FingerprintMode::FullHash)
+            ? FingerprintMode::FullHash
+            : FingerprintMode::Samples;
     return stream.in.status() == QDataStream::Ok;
 }
 

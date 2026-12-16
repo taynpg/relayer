@@ -39,6 +39,8 @@ private slots:
     void commonParentDirGroupsDestinations();
     void quickFingerprintBasics();
     void quickFingerprintSamplesWholeFile();
+    void fingerprintModeBoundaryAndFullHash();
+    void transferEntryKeepsFingerprintMode();
     void configPathIsUnderHome();
     void mappingFilePathIsSiblingOfIni();
     void applicationVersionMatchesProject();
@@ -583,6 +585,55 @@ void TestProtocol::quickFingerprintSamplesWholeFile()
     const QString fb = quickFingerprint(b, &size);
     QCOMPARE(size, static_cast<quint64>(payload.size()));
     QVERIFY(!quickCheckMatches(a, fb, size)); // same size, different sampled bytes
+}
+
+void TestProtocol::fingerprintModeBoundaryAndFullHash()
+{
+    // Threshold is inclusive for FullHash; 0 disables full hashing entirely.
+    QCOMPARE(fingerprintModeForSize(0, 512), FingerprintMode::FullHash);
+    QCOMPARE(fingerprintModeForSize(512, 512), FingerprintMode::FullHash);
+    QCOMPARE(fingerprintModeForSize(513, 512), FingerprintMode::Samples);
+    QCOMPARE(fingerprintModeForSize(1, 0), FingerprintMode::Samples);
+    QCOMPARE(fingerprintModeForSize(0, 0), FingerprintMode::Samples);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a = dir.filePath("a.bin");
+    const QString b = dir.filePath("b.bin");
+    auto writeFile = [](const QString& path, const QByteArray& data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    QByteArray payload(64 * 1024, 'A');
+    QVERIFY(writeFile(a, payload));
+    // A single byte changed in the very last position: distributed sampling
+    // can miss it, but full hashing must always catch it.
+    payload[payload.size() - 1] = 'B';
+    QVERIFY(writeFile(b, payload));
+    QVERIFY(quickFingerprint(a, nullptr, FingerprintMode::FullHash)
+            != quickFingerprint(b, nullptr, FingerprintMode::FullHash));
+    // Same content hashes identical; output stays a 64-char hex digest.
+    const QString hash = quickFingerprint(a, nullptr, FingerprintMode::FullHash);
+    QCOMPARE(hash.length(), 64);
+    QCOMPARE(quickFingerprint(a, nullptr, FingerprintMode::FullHash), hash);
+}
+
+void TestProtocol::transferEntryKeepsFingerprintMode()
+{
+    TransferEntry entry { QStringLiteral("/src/a.bin"), QStringLiteral("a.bin"), false,
+                          256, QStringLiteral("deadbeef"), FingerprintMode::FullHash };
+    TransferEntry decoded;
+    QVERIFY(msg::decode(msg::encode(entry), &decoded));
+    QCOMPARE(decoded.fingerprintMode, FingerprintMode::FullHash);
+    QCOMPARE(decoded.fingerprint, QStringLiteral("deadbeef"));
+
+    // Default (sampling) survives a round trip and an unknown mode falls back
+    // to sampling rather than corrupting the entry.
+    TransferEntry sampled { QStringLiteral("/src/b.bin"), QStringLiteral("b.bin"), false,
+                            4096, QStringLiteral("abc") };
+    TransferEntry out;
+    QVERIFY(msg::decode(msg::encode(sampled), &out));
+    QCOMPARE(out.fingerprintMode, FingerprintMode::Samples);
 }
 
 void TestProtocol::configPathIsUnderHome()

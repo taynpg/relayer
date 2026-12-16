@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "quick_check.h"
 
 #include <QtCore/QList>
 #include <QtCore/QUuid>
@@ -148,9 +149,12 @@ struct TransferEntry {
     QString relativePath;
     bool isDir = false;
     quint64 size = 0;
-    // Initiator-side quick fingerprint (size + distributed samples). Used when
-    // the initiator finds an existing target and asks its own user.
+    // Initiator-side quick fingerprint and the mode used to compute it. The
+    // mode travels with the entry so the passive peer hashes its target file
+    // the exact same way; both sides always agree even near the size boundary.
+    // Used when the initiator finds an existing target and asks its own user.
     QString fingerprint;
+    relayer::core::FingerprintMode fingerprintMode = relayer::core::FingerprintMode::Samples;
 };
 
 // The initiating side decides every file before any bytes are sent. The

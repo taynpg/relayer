@@ -58,6 +58,7 @@ private slots:
     void transferReportsPerFileStates();
     void messageBoxButtonMappingMatchesMainWindow();
     void conflictDialogShowsRoughCheckColumn();
+    void smallFileUsesInitiatorFullHashMode();
     void tagFilterClearsTableWhenNothingChecked();
     void progressBarHandlesFilesLargerThanTwoGiB();
     void probeTimeoutReportsVersionHint();
@@ -1402,6 +1403,63 @@ void TestIntegration::conflictDialogShowsRoughCheckColumn()
     QCOMPARE(initial.size(), 2);
     QCOMPARE(initial.at(0), ConflictDecision::Skip);
     QCOMPARE(initial.at(1), ConflictDecision::Skip);
+}
+
+// The passive peer must hash with the mode the initiator chose, not its own
+// threshold. Give the two services opposite thresholds: if the receiver used
+// its own setting, two identical small files would show a false mismatch.
+void TestIntegration::smallFileUsesInitiatorFullHashMode()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "hasher", QString());
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "receiver", QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+    fsA.setFingerprintThreshold(1024 * 1024); // small file -> FullHash
+    fsB.setFingerprintThreshold(0);            // would pick Samples if it used its own
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    const QByteArray payload(4096, char('S'));
+    const QString name = QStringLiteral("small.bin");
+    QFile src(source.path() + QStringLiteral("/") + name);
+    QVERIFY(src.open(QIODevice::WriteOnly));
+    QCOMPARE(src.write(payload), qint64(payload.size()));
+    src.close();
+    QFile existing(target.path() + QStringLiteral("/") + name);
+    QVERIFY(existing.open(QIODevice::WriteOnly));
+    QCOMPARE(existing.write(payload), qint64(payload.size())); // identical content
+    existing.close();
+
+    QSignalSpy createdA(&fsA, &FileService::transferCreated);
+    QSignalSpy promptA(&fsA, &FileService::conflictPrompt);
+    const QUuid id = fsA.pushFiles(QStringLiteral("receiver"),
+                                   { source.path() + QStringLiteral("/") + name },
+                                   target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(createdA));
+    // The offer carries the initiator's chosen mode.
+    const TransferOffer offer = createdA.at(0).at(1).value<TransferOffer>();
+    QCOMPARE(offer.entries.at(0).fingerprintMode, FingerprintMode::FullHash);
+    QVERIFY(waitFor(promptA));
+    // Identical content + same mode => both fingerprints equal. If the passive
+    // side had used its own Samples setting, these would differ.
+    QCOMPARE(promptA.at(0).at(2).toString(), promptA.at(0).at(4).toString());
+    fsA.resolveConflict(id, ConflictDecision::Skip);
 }
 
 void TestIntegration::tagFilterClearsTableWhenNothingChecked()

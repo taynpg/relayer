@@ -95,11 +95,15 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
         auto* rough = new QTableWidgetItem(check);
         rough->setForeground(QBrush(same ? QColor(0x2e, 0x7d, 0x32)
                                          : QColor(0xc6, 0x28, 0x28)));
-        rough->setToolTip(
-                QStringLiteral("大小 + %1 点分布采样（每点 %2 KiB）指纹：传入 %3 / 本地 %4")
-                        .arg(core::kQuickSampleCount)
-                        .arg(core::kQuickSampleBlockSize / 1024)
-                        .arg(item.incomingFingerprint, item.localFingerprint));
+        const QString modeText =
+                item.fingerprintMode == core::FingerprintMode::FullHash
+                ? QStringLiteral("全文件 SHA256 精检")
+                : QStringLiteral("%1 点分布采样（每点 %2 KiB）")
+                          .arg(core::kQuickSampleCount)
+                          .arg(core::kQuickSampleBlockSize / 1024);
+        rough->setToolTip(QStringLiteral("大小 + %1：传入 %2 / 本地 %3")
+                              .arg(modeText, item.incomingFingerprint,
+                                   item.localFingerprint));
         m_table->setItem(row, 3, rough);
         m_table->item(row, 0)->setToolTip(
                 QStringLiteral("粗校验%1：传入 %2 / 本地 %3")

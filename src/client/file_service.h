@@ -25,8 +25,11 @@ struct ConflictItem {
     quint64 incomingSize = 0;
     QString localFingerprint;
     quint64 localSize = 0;
+    // The mode the initiator chose for this file, shown in the dialog so the
+    // user knows whether this was an exact hash or a sampled comparison.
+    core::FingerprintMode fingerprintMode = core::FingerprintMode::Samples;
 
-    // Rough check: size + distributed samples across the whole file. A match
+    // Rough check: size + a fingerprint computed in fingerprintMode. A match
     // is never permission to overwrite silently; a mismatch may be a false alarm.
     bool sameRough() const
     {
@@ -95,6 +98,12 @@ public:
     void setConflictPolicy(ConflictPolicy policy);
     ConflictPolicy conflictPolicy() const { return m_conflictPolicy; }
 
+    // Rough-check full-hash threshold (bytes, inclusive). The initiator uses
+    // it to pick FingerprintMode per file and sends the chosen mode on the wire;
+    // the passive peer never needs this value. 0 disables full hashing.
+    void setFingerprintThreshold(quint64 bytes);
+    quint64 fingerprintThreshold() const { return m_fingerprintThreshold; }
+
     // True while a transfer is waiting for the user to decide a same-name
     // conflict. Useful for tests and for suppressing premature "done" states.
     bool isAwaitingConflict(const QUuid& id) const;
@@ -153,6 +162,7 @@ private:
         quint64 incomingSize = 0;
         QString localFingerprint;
         quint64 localSize = 0;
+        core::FingerprintMode fingerprintMode = core::FingerprintMode::Samples;
     };
 
     struct TransferState {
@@ -261,6 +271,7 @@ private:
     FileService* m_loopbackPeer = nullptr;
     QHash<QUuid, TransferState> m_transfers;
     ConflictPolicy m_conflictPolicy = ConflictPolicy::Ask;
+    quint64 m_fingerprintThreshold = core::kDefaultFingerprintThreshold;
     QTimer m_ackWatchdog;
     // At most one queued pump per transfer. Ack arrivals and window fills both
     // call pumpSending; without de-duplication several callbacks race on the
