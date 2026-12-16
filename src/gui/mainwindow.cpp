@@ -91,6 +91,13 @@ MainWindow::MainWindow(QWidget* parent)
     // per-file prompt above (which stays for CLI/tests without a GUI).
     connect(&m_service, &FileService::conflictPromptBatch,
             this, &MainWindow::onConflictPromptBatch);
+    // Cancellable wait dialog for the frame-sliced rough-check phase.
+    connect(&m_service, &FileService::checkStarted,
+            this, &MainWindow::onCheckStarted);
+    connect(&m_service, &FileService::checkProgress,
+            this, &MainWindow::onCheckProgress);
+    connect(&m_service, &FileService::checkFinished,
+            this, &MainWindow::onCheckFinished);
 
     updateControls();
 }
@@ -707,6 +714,38 @@ void MainWindow::onConflictPromptBatch(const QUuid& id,
     appendLog(QStringLiteral("同名冲突：%1 个文件，覆盖 %2 / 跳过 %3")
                   .arg(conflicts.size()).arg(overwritten).arg(skipped));
     m_service.resolveConflictBatch(id, decisions);
+}
+
+void MainWindow::onCheckStarted(const QUuid& id, const QString& description)
+{
+    CheckWaitDialog* dialog = m_checkDialogs.value(id);
+    if (!dialog) {
+        dialog = new CheckWaitDialog(id, this);
+        // Both the abandon button and closing the window mean "give up".
+        connect(dialog, &CheckWaitDialog::abandoned, this, [this](const QUuid& who) {
+            appendLog(QStringLiteral("用户放弃当前批任务"));
+            m_service.abandonTransfer(who);
+        });
+        connect(dialog, &QDialog::finished, this, [this, id]() {
+            m_checkDialogs.remove(id);
+        });
+        m_checkDialogs.insert(id, dialog);
+    }
+    dialog->setDescription(description);
+    dialog->show();
+    dialog->raise();
+}
+
+void MainWindow::onCheckProgress(const QUuid& id, int done, int total)
+{
+    if (CheckWaitDialog* dialog = m_checkDialogs.value(id))
+        dialog->setProgress(done, total);
+}
+
+void MainWindow::onCheckFinished(const QUuid& id)
+{
+    if (CheckWaitDialog* dialog = m_checkDialogs.take(id))
+        dialog->dismiss();
 }
 
 void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,

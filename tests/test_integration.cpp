@@ -1,5 +1,6 @@
 #include <QtTest/QtTest>
 
+#include "checkwaitdialog.h"
 #include "conflictdialog.h"
 #include "file_service.h"
 #include "mappingwidget.h"
@@ -64,6 +65,9 @@ private slots:
     void tagFilterClearsTableWhenNothingChecked();
     void progressBarHandlesFilesLargerThanTwoGiB();
     void probeTimeoutReportsVersionHint();
+    void abandonDuringCheckStopsBatch();
+    void peerStopsProbingOnAbandon();
+    void checkWaitDialogSignalsAbandon();
     void benchmarkLoopbackThroughput();
 
 private:
@@ -1550,6 +1554,169 @@ void TestIntegration::probeTimeoutReportsVersionHint()
     QVERIFY(waitFor(finished, 12000));
     QCOMPARE(finished.at(0).at(1).toBool(), false);
     QVERIFY(finished.at(0).at(2).toString().contains(QStringLiteral("未响应文件探测")));
+}
+
+void TestIntegration::abandonDuringCheckStopsBatch()
+{
+    // Abandon while the initiator is still hashing the batch. No probe, offer
+    // or data may reach the peer afterwards, and the wait-dialog signals pair.
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), port, "abandon-a", QString());
+    b.connectToServer(QStringLiteral("127.0.0.1"), port, "abandon-b", QString());
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    QTemporaryDir source;
+    QTemporaryDir target;
+    QVERIFY(source.isValid() && target.isValid());
+    // Enough files that the frame-sliced hash spans many event-loop turns.
+    QStringList paths;
+    for (int i = 0; i < 120; ++i) {
+        const QString p = source.path() + QStringLiteral("/f%1.bin").arg(i);
+        QFile f(p);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QVERIFY(f.write(QByteArray(4096, char('A' + i % 26))) == 4096);
+        f.close();
+        paths.append(p);
+    }
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QSignalSpy checkStarted(&fsA, &FileService::checkStarted);
+    QSignalSpy checkFinished(&fsA, &FileService::checkFinished);
+    QSignalSpy finishedA(&fsA, &FileService::transferFinished);
+    QSignalSpy createdB(&fsB, &FileService::transferCreated);
+    const QUuid id = fsA.pushFiles(QStringLiteral("abandon-b"), paths,
+                                   target.path(), ConflictPolicy::Ask);
+    QVERIFY(!id.isNull());
+    QVERIFY(waitFor(checkStarted));
+    QCOMPARE(checkStarted.count(), 1);
+
+    fsA.abandonTransfer(id, QStringLiteral("测试放弃"));
+
+    QVERIFY(waitFor(finishedA));
+    QCOMPARE(finishedA.at(0).at(1).toBool(), false);
+    QVERIFY(waitFor(checkFinished));
+    QCOMPARE(checkFinished.count(), 1);
+    // No offer may reach the peer: it never starts a transfer for this id.
+    QTest::qWait(300);
+    QCOMPARE(createdB.count(), 0);
+    QVERIFY(QDir(target.path()).entryList(QDir::Files).isEmpty());
+}
+
+void TestIntegration::peerStopsProbingOnAbandon()
+{
+    // Once the passive side learns a batch was abandoned, its in-flight probe
+    // scan stops and every later transfer frame for that id is tombstoned:
+    // no probe response, no new transfer state, no further work.
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient observer;
+    RelayClient peer;
+    QSignalSpy observerConnected(&observer, &RelayClient::connected);
+    QSignalSpy peerConnected(&peer, &RelayClient::connected);
+    observer.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                             QStringLiteral("abandon-observer"), QString());
+    peer.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                         QStringLiteral("abandon-peer"), QString());
+    QVERIFY(waitFor(observerConnected));
+    QVERIFY(waitFor(peerConnected));
+
+    FileService fs(&peer);
+    QSignalSpy created(&fs, &FileService::transferCreated);
+    QSignalSpy checkFinished(&fs, &FileService::checkFinished);
+    QList<Envelope> replies;
+    QObject::connect(&observer, &RelayClient::envelopeReceived, &observer,
+                     [&](const Envelope& env, Channel) {
+                         if (env.type == PeerMessageType::FileProbeResponse)
+                             replies.append(env);
+                     });
+
+    const QUuid id = QUuid::createUuid();
+    TransferProbeRequest request;
+    request.id = id;
+    request.targetDir = QDir::tempPath();
+    request.conflict = ConflictPolicy::Ask;
+    // Enough entries that the frame-sliced probe spans many event-loop turns;
+    // abandoning before the first frame must cancel the whole scan.
+    for (int i = 0; i < 240; ++i) {
+        TransferEntry entry;
+        entry.relativePath = QStringLiteral("f%1.bin").arg(i);
+        entry.size = 4096;
+        entry.fingerprintMode = FingerprintMode::Samples;
+        request.entries.append(entry);
+    }
+
+    Envelope probeEnvelope;
+    probeEnvelope.fromId = QStringLiteral("abandon-observer");
+    probeEnvelope.toId = QStringLiteral("abandon-peer");
+    probeEnvelope.type = PeerMessageType::FileProbeRequest;
+    probeEnvelope.body = msg::encode(request);
+    fs.onEnvelopeReceived(probeEnvelope, Channel::Control);
+
+    TransferCancel abandon;
+    abandon.id = id;
+    abandon.reason = QStringLiteral("放弃");
+    Envelope abandonEnvelope;
+    abandonEnvelope.fromId = QStringLiteral("abandon-observer");
+    abandonEnvelope.toId = QStringLiteral("abandon-peer");
+    abandonEnvelope.type = PeerMessageType::FileAbandon;
+    abandonEnvelope.body = msg::encode(abandon);
+    fs.onEnvelopeReceived(abandonEnvelope, Channel::Control);
+
+    QTest::qWait(300);
+    QCOMPARE(replies.size(), 0); // no FileProbeResponse after the abandon
+    QCOMPARE(checkFinished.count(), 1);
+
+    TransferOffer offer;
+    offer.id = id;
+    offer.role = TransferRole::Push;
+    offer.targetDir = QDir::tempPath();
+    TransferEntry offered;
+    offered.relativePath = QStringLiteral("x.bin");
+    offered.size = 16;
+    offered.fingerprintMode = FingerprintMode::Samples;
+    offer.entries.append(offered);
+    Envelope offerEnvelope;
+    offerEnvelope.fromId = QStringLiteral("abandon-observer");
+    offerEnvelope.toId = QStringLiteral("abandon-peer");
+    offerEnvelope.type = PeerMessageType::FileOffer;
+    offerEnvelope.body = msg::encode(offer);
+    fs.onEnvelopeReceived(offerEnvelope, Channel::Control);
+    QTest::qWait(100);
+    QCOMPARE(created.count(), 0); // FileOffer was ignored after the abandon
+}
+
+void TestIntegration::checkWaitDialogSignalsAbandon()
+{
+    // The wait dialog's button and its close both request abandoning the batch
+    // with the right id; a programmatic dismiss must NOT (normal completion).
+    const QUuid id = QUuid::createUuid();
+    relayer::gui::CheckWaitDialog dialog(id);
+    QSignalSpy abandoned(&dialog, &relayer::gui::CheckWaitDialog::abandoned);
+
+    dialog.setDescription(QStringLiteral("正在校验文件"));
+    dialog.setProgress(3, 10);
+    QCOMPARE(dialog.id(), id);
+
+    dialog.dismiss(); // normal completion path
+    QCOMPARE(abandoned.count(), 0);
+
+    relayer::gui::CheckWaitDialog another(id);
+    QSignalSpy anotherAbandoned(&another, &relayer::gui::CheckWaitDialog::abandoned);
+    another.close(); // user closes the window => abandon
+    QCOMPARE(anotherAbandoned.count(), 1);
+    QCOMPARE(anotherAbandoned.at(0).at(0).toUuid(), id);
 }
 
 void TestIntegration::benchmarkLoopbackThroughput()

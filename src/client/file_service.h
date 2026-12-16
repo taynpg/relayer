@@ -10,6 +10,8 @@
 #include <QStringList>
 #include <QUuid>
 
+#include <functional>
+
 namespace relayer::client {
 
 // User answer to one same-name conflict. All/skip-all apply to the rest of
@@ -87,11 +89,18 @@ public:
     void respondToOffer(const QUuid& id, bool accepted, ConflictPolicy policy,
                         const QList<core::TransferResolution>& resolutions = {});
     void cancelTransfer(const QUuid& id, const QString& reason = {});
+    // Abandon a batch during the (possibly long) precheck phase. Unlike
+    // cancelTransfer this also emits abandonProgress/abandonFinished so the GUI
+    // wait dialog can close, and instructs the peer to stop checking and to
+    // ignore every later message for this transfer id. Safe to call repeatedly.
+    void abandonTransfer(const QUuid& id, const QString& reason = {});
 
     // Precheck runs before any data is sent. It always belongs to the
     // initiator: local paths for pull, remote probe results for push. Ask
     // fires conflictPrompt on the initiator; other policies resolve silently.
-    void beginPrecheck(const QUuid& id);
+    // continueCheckUi: the source-fingerprint phase already opened the wait
+    // dialog, so this phase should not re-open it (only close it at the end).
+    void beginPrecheck(const QUuid& id, bool continueCheckUi = false);
 
     // Same-name policy comes from the local settings dialog, not from the
     // sender's offer. The CLI sets Overwrite to stay unattended.
@@ -147,6 +156,11 @@ signals:
     void transferFileState(const QUuid& id, const QString& relativePath,
                            int status, quint64 fileDone, quint64 fileTotal);
     void transferFinished(const QUuid& id, bool ok, const QString& error);
+    // Emitted once when a long precheck starts/finishes on the initiator so the
+    // GUI can show a cancellable "processing" dialog instead of freezing.
+    void checkStarted(const QUuid& id, const QString& description);
+    void checkProgress(const QUuid& id, int done, int total);
+    void checkFinished(const QUuid& id);
     void log(const QString& message);
 
 private:
@@ -245,6 +259,25 @@ private:
     void checkAckTimeouts();
     void handleEnd(const QString& peerId, const core::TransferEnd& end);
     void handleCancel(const QString& peerId, const core::TransferCancel& cancel);
+    void handleAbandon(const QString& peerId, const core::TransferCancel& cancel);
+
+    // Frame-sliced, cancellable work for the rough-check phase. Each frame
+    // processes a few entries then yields to the event loop via a queued call,
+    // so the GUI wait dialog stays responsive. Every frame first checks whether
+    // the transfer was abandoned; when it was, `done` runs with completed=false
+    // and no further peer message is emitted.
+    struct CheckFrameJob {
+        QUuid id;
+        int count = 0;
+        int cursor = 0;
+        bool silent = false;                // suppress GUI progress (passive/continued phase)
+        std::function<bool(int)> step;      // false => job invalidated (abandoned/gone)
+        std::function<void(bool)> done;     // completed = false when abandoned/failed
+    };
+    void startCheck(const QUuid& id, int count, const QString& description,
+                    std::function<bool(int)> step, std::function<void(bool)> done,
+                    bool silent = false);
+    void pumpCheck(const QUuid& id);
 
     void startSending(const QUuid& id);
     // Sends at most one chunk. Returns true when the pump should keep going
@@ -270,6 +303,10 @@ private:
     // receiver in this process.
     FileService* m_loopbackPeer = nullptr;
     QHash<QUuid, TransferState> m_transfers;
+    // ids whose batch was abandoned: every later message for them is ignored,
+    // including in-flight probe responses and offers.
+    QSet<QUuid> m_abandonedTransfers;
+    QHash<QUuid, CheckFrameJob> m_checkJobs;
     ConflictPolicy m_conflictPolicy = ConflictPolicy::Ask;
     quint64 m_fingerprintThreshold = core::kDefaultFingerprintThreshold;
     QTimer m_ackWatchdog;

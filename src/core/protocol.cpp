@@ -69,6 +69,7 @@ QString typeName(PeerMessageType type)
     case PeerMessageType::FileAck: return QStringLiteral("FILE_ACK");
     case PeerMessageType::FileProbeRequest: return QStringLiteral("FILE_PROBE_REQ");
     case PeerMessageType::FileProbeResponse: return QStringLiteral("FILE_PROBE_RESP");
+    case PeerMessageType::FileAbandon: return QStringLiteral("FILE_ABANDON");
     case PeerMessageType::TaskRequest: return QStringLiteral("TASK_REQ");
     case PeerMessageType::TaskResponse: return QStringLiteral("TASK_RESP");
     case PeerMessageType::Error: return QStringLiteral("PEER_ERROR");

@@ -1,6 +1,7 @@
 #include "quick_check.h"
 
 #include <QByteArray>
+#include <QByteArrayView>
 #include <QFile>
 #include <QCryptographicHash>
 
@@ -65,7 +66,7 @@ QByteArray fullFingerprint(QFile& file, quint64 total)
         const qint64 n = file.read(buffer, static_cast<qint64>(sizeof(buffer)));
         if (n <= 0)
             break;
-        hash.addData(buffer, static_cast<int>(n));
+        hash.addData(QByteArrayView(buffer, static_cast<qsizetype>(n)));
         got += static_cast<quint64>(n);
     }
     hash.addData(le64(got));

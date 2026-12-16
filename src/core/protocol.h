@@ -128,6 +128,10 @@ enum class PeerMessageType : quint16 {
     // never prompts or decides; all conflict UI stays on the initiator.
     FileProbeRequest = 26,
     FileProbeResponse = 27,
+    // Abort a whole batch while it is still being checked. The receiver stops
+    // any in-flight fingerprint scan and ignores every later message for that
+    // transfer id, so neither side keeps hashing or answers probes for it.
+    FileAbandon = 28,
 
     TaskRequest = 30,
     TaskResponse = 31,

@@ -6,6 +6,7 @@
 #include "relay_client.h"
 #include "task_service.h"
 #include "taskwidget.h"
+#include "checkwaitdialog.h"
 #include "conflictdialog.h"
 #include "transferdialog.h"
 
@@ -70,6 +71,9 @@ private slots:
                           const QString& incomingFingerprint, quint64 incomingSize,
                           const QString& localFingerprint, quint64 localSize);
     void onConflictPromptBatch(const QUuid& id, const QList<client::ConflictItem>& conflicts);
+    void onCheckStarted(const QUuid& id, const QString& description);
+    void onCheckProgress(const QUuid& id, int done, int total);
+    void onCheckFinished(const QUuid& id);
 
 private:
     void buildUi();
@@ -91,6 +95,7 @@ protected:
     MappingWidget* m_mappingWidget = nullptr;
     TaskWidget* m_taskWidget = nullptr;
     QHash<QUuid, TransferDialog*> m_dialogs;
+    QHash<QUuid, CheckWaitDialog*> m_checkDialogs;
 
     QComboBox* m_serverCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;

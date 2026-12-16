@@ -109,6 +109,7 @@ add_executable(relayer WIN32
     src/gui/checkablecombobox.cpp
     src/gui/transferdialog.cpp
     src/gui/conflictdialog.cpp
+    src/gui/checkwaitdialog.cpp
     src/gui/mappingwidget.cpp
     src/gui/taskwidget.cpp
     src/client/relay_client.cpp
@@ -135,6 +136,7 @@ if(RELAYER_BUILD_TESTS)
     add_executable(test_integration tests/test_integration.cpp
         src/gui/transferdialog.cpp
         src/gui/conflictdialog.cpp
+        src/gui/checkwaitdialog.cpp
         src/client/relay_client.cpp
         src/client/file_service.cpp
         src/client/task_service.cpp
