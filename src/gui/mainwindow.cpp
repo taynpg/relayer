@@ -961,34 +961,23 @@ void MainWindow::showRoughCheckResult(const QUuid& compareId)
             ? QStringLiteral("全文件 SHA256 精检")
             : QStringLiteral("10 点分布式采样（每点 4 KiB）");
 
-    QString detail = QStringLiteral("检验方式：%1（由发起方指定）\n"
-                                    "本机：%2\n  大小：%3 字节\n  指纹：%4\n"
-                                    "对方：%5\n  大小：%6 字节\n  指纹：%7")
-            .arg(modeText, compare.localPath)
-            .arg(compare.localSize)
-            .arg(compare.localFingerprint.isEmpty() ? QStringLiteral("—")
-                                                    : compare.localFingerprint)
-            .arg(compare.peerPath)
-            .arg(compare.peerSize)
-            .arg(compare.peerFingerprint.isEmpty() ? QStringLiteral("—")
-                                                   : compare.peerFingerprint);
-    if (!compare.localError.isEmpty())
-        detail += QStringLiteral("\n本机失败：%1").arg(compare.localError);
-    if (!compare.peerError.isEmpty())
-        detail += QStringLiteral("\n对方失败：%1").arg(compare.peerError);
-
-    QMessageBox box(failed ? QMessageBox::Warning : QMessageBox::Information,
+    // The comparison dialog deliberately shows only the verdict. Paths,
+    // fingerprints and failure reasons stay in the log for troubleshooting.
+    QMessageBox box(same ? QMessageBox::Information : QMessageBox::Warning,
                     QStringLiteral("粗校验比对结果"),
-                    failed ? QStringLiteral("比对失败")
-                           : (same ? QStringLiteral("结果：一致")
-                                   : QStringLiteral("结果：不一致")),
+                    same ? QStringLiteral("一致") : QStringLiteral("不一致"),
                     QMessageBox::Ok, this);
-    box.setMinimumWidth(520);
-    box.setDetailedText(detail);
+    box.setMinimumWidth(240);
     box.exec();
-    appendLog(QStringLiteral("粗校验比对完成：%1")
-                  .arg(failed ? QStringLiteral("失败")
-                              : (same ? QStringLiteral("一致") : QStringLiteral("不一致"))));
+
+    QString log = QStringLiteral("粗校验比对完成：%1（%2 ↔ %3，%4）")
+            .arg(same ? QStringLiteral("一致") : QStringLiteral("不一致"))
+            .arg(compare.localPath, compare.peerPath, modeText);
+    if (!compare.localError.isEmpty())
+        log += QStringLiteral("；本机失败：%1").arg(compare.localError);
+    if (!compare.peerError.isEmpty())
+        log += QStringLiteral("；对方失败：%1").arg(compare.peerError);
+    appendLog(log);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
