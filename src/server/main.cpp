@@ -37,6 +37,14 @@ void signalHandler(int)
         QMetaObject::invokeMethod(g_app, &QCoreApplication::quit, Qt::QueuedConnection);
 }
 #endif
+
+void printLog(const QString& message)
+{
+    QTextStream out(stdout);
+    out << '[' << QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss"))
+        << "] " << message << '\n';
+    out.flush();
+}
 } // namespace
 
 int main(int argc, char* argv[])
@@ -46,7 +54,7 @@ int main(int argc, char* argv[])
     QCoreApplication app(argc, argv);
     g_app = &app;
     QCoreApplication::setApplicationName(QStringLiteral("relayerd"));
-    QCoreApplication::setApplicationVersion(applicationVersion());
+    QCoreApplication::setApplicationVersion(versionWithRevision());
 
 #ifdef Q_OS_WIN
     SetConsoleCtrlHandler(consoleHandler, TRUE);
@@ -79,12 +87,7 @@ int main(int argc, char* argv[])
 
     RelayServer server;
     server.setToken(token);
-    QObject::connect(&server, &RelayServer::log, [](const QString& message) {
-        QTextStream out(stdout);
-        out << '[' << QDateTime::currentDateTime().toString(QStringLiteral("hh:mm:ss"))
-            << "] " << message << '\n';
-        out.flush();
-    });
+    QObject::connect(&server, &RelayServer::log, &printLog);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &server, &RelayServer::stop);
 
     QString error;
@@ -93,5 +96,8 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    printLog(QStringLiteral("relayerd %1 started (bind %2:%3)")
+                 .arg(versionWithRevision(), parser.value(QStringLiteral("host")),
+                      QString::number(port)));
     return app.exec();
 }

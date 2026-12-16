@@ -93,12 +93,27 @@ QString typeName(Channel channel)
 QString applicationVersion()
 {
     // Defined by relayer_core's PUBLIC compile definition from project(VERSION)
-    // in CMakeLists.txt. Keep the GUI title, CLI banner, server RegisterAck and
-    // protocol Hello on exactly the same number as the release tag.
+    // in CMakeLists.txt. Wire messages keep the semantic version so a peer's
+    // version remains easy to compare; UI banners add buildRevision() below.
 #ifndef RELAYER_VERSION
 #define RELAYER_VERSION "0.0.0"
 #endif
     return QStringLiteral(RELAYER_VERSION);
+}
+
+QString buildRevision()
+{
+#ifndef RELAYER_COMMIT
+#define RELAYER_COMMIT "unknown"
+#endif
+    return QStringLiteral(RELAYER_COMMIT);
+}
+
+QString versionWithRevision()
+{
+    const QString revision = buildRevision();
+    return revision.isEmpty() ? applicationVersion()
+                              : QStringLiteral("%1 %2").arg(applicationVersion(), revision);
 }
 
 } // namespace relayer::core

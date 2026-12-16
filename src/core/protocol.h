@@ -151,6 +151,12 @@ QByteArray encodeFrame(const Frame& frame);
 QString typeName(MessageType type);
 QString typeName(PeerMessageType type);
 QString typeName(Channel channel);
+// Semantic release version, e.g. "0.4.0". Wire messages keep this form so a
+// peer's version remains easy to compare and parse.
 QString applicationVersion();
+// Short git commit embedded at build time, or "unknown" outside a worktree.
+QString buildRevision();
+// Human-facing version used in titles/banners: "0.4.0 469fc5c".
+QString versionWithRevision();
 
 } // namespace relayer::core

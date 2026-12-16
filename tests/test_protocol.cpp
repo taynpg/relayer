@@ -44,6 +44,7 @@ private slots:
     void configPathIsUnderHome();
     void mappingFilePathIsSiblingOfIni();
     void applicationVersionMatchesProject();
+    void buildVersionIncludesCommit();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -658,9 +659,17 @@ void TestProtocol::mappingFilePathIsSiblingOfIni()
 
 void TestProtocol::applicationVersionMatchesProject()
 {
-    // GUI title / CLI banner / RegisterAck all go through applicationVersion().
-    // It must track project(VERSION) instead of a hard-coded release number.
+    // Wire messages keep the semantic version so it must track
+    // project(VERSION) instead of a hard-coded release number.
     QCOMPARE(applicationVersion(), QStringLiteral(RELAYER_VERSION));
+}
+
+void TestProtocol::buildVersionIncludesCommit()
+{
+    // Human-facing title/banner appends the short commit embedded by CMake.
+    QVERIFY(!buildRevision().isEmpty());
+    QCOMPARE(versionWithRevision(),
+             QStringLiteral("%1 %2").arg(applicationVersion(), buildRevision()));
 }
 
 QTEST_MAIN(TestProtocol)

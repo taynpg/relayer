@@ -38,6 +38,24 @@ endif()
 find_package(Qt6 6.2 REQUIRED COMPONENTS Core Network Widgets)
 qt_standard_project_setup()
 
+# Embed the short HEAD commit into UI/startup strings so a running binary can
+# be identified without guessing which checkout it came from. Source archives
+# without .git fall back to "unknown"; RELAYER_COMMIT can be overridden by a
+# packager that builds from an exported tree.
+find_package(Git QUIET)
+set(RELAYER_COMMIT "unknown")
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short=7 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE RELAYER_GIT_COMMIT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(RELAYER_GIT_COMMIT)
+        set(RELAYER_COMMIT "${RELAYER_GIT_COMMIT}")
+    endif()
+endif()
+
 # relayer.qrc supplies the runtime window/taskbar icon (:/Resource/Gui.ico).
 # AUTORCC is not enabled by qt_standard_project_setup() here, so opt in
 # explicitly; otherwise the .qrc is silently ignored by the build.
@@ -72,8 +90,11 @@ add_library(relayer_core STATIC
 target_include_directories(relayer_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
 target_link_libraries(relayer_core PUBLIC Qt6::Core Qt6::Network)
 # Single source of truth: applicationVersion() lives in core, so every client,
-# server, test and the GUI title must see the same PROJECT_VERSION.
-target_compile_definitions(relayer_core PUBLIC RELAYER_VERSION="${PROJECT_VERSION}")
+# server, test and the GUI title must see the same PROJECT_VERSION. Commit is
+# also public so versionWithRevision() is identical in every target.
+target_compile_definitions(relayer_core PUBLIC
+    RELAYER_VERSION="${PROJECT_VERSION}"
+    RELAYER_COMMIT="${RELAYER_COMMIT}")
 
 # ---------------------------------------------------------------------------
 # relayerd: relay server
@@ -154,6 +175,7 @@ endif()
 message(STATUS "")
 message(STATUS "relayer ${PROJECT_VERSION} (${CMAKE_BUILD_TYPE})")
 message(STATUS "  compiler : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+message(STATUS "  commit   : ${RELAYER_COMMIT}")
 message(STATUS "  tests    : ${RELAYER_BUILD_TESTS}")
 message(STATUS "  werror   : ${RELAYER_WERROR}")
 message(STATUS "  output   : ${CMAKE_BINARY_DIR}/bin")

@@ -56,7 +56,7 @@ int main(int argc, char* argv[])
     QCoreApplication app(argc, argv);
     g_app = &app;
     QCoreApplication::setApplicationName(QStringLiteral("relayer-cli"));
-    QCoreApplication::setApplicationVersion(applicationVersion());
+    QCoreApplication::setApplicationVersion(versionWithRevision());
 
 #ifdef Q_OS_WIN
     SetConsoleCtrlHandler(consoleHandler, TRUE);
@@ -167,7 +167,8 @@ int main(int argc, char* argv[])
 
     client.connectToServer(parser.value(QStringLiteral("host")), port,
                            parser.value(QStringLiteral("id")), token);
-    printLog(QStringLiteral("relayer-cli %1 started (Ctrl+C to quit)").arg(applicationVersion()));
+    printLog(QStringLiteral("relayer-cli %1 started (Ctrl+C to quit)")
+                 .arg(versionWithRevision()));
     printLog(QStringLiteral("protocol: FILE_PROBE_REQ/RESP supported (peer types 26/27)"));
     return app.exec();
 }

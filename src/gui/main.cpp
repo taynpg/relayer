@@ -12,7 +12,7 @@ int main(int argc, char* argv[])
     SingleApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("relayer"));
     QCoreApplication::setOrganizationName(QStringLiteral("relayer"));
-    QCoreApplication::setApplicationVersion(relayer::core::applicationVersion());
+    QCoreApplication::setApplicationVersion(relayer::core::versionWithRevision());
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/Resource/Gui.ico")));
 
     MainWindow window;

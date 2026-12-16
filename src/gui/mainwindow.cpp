@@ -44,7 +44,7 @@ MainWindow::MainWindow(QWidget* parent)
     , m_service(&m_client)
     , m_taskService(&m_client)
 {
-    setWindowTitle(QStringLiteral("relayer %1").arg(applicationVersion()));
+    setWindowTitle(QStringLiteral("relayer %1").arg(versionWithRevision()));
     buildUi();
     loadSettings();
     restoreWindowGeometry();
@@ -372,7 +372,7 @@ void MainWindow::showSettings()
     auto* layout = new QVBoxLayout(&dialog);
 
     auto* info = new QLabel(QStringLiteral("relayer %1 · 协议版本 %2")
-                                .arg(applicationVersion()).arg(kProtocolVersion), &dialog);
+                                .arg(versionWithRevision()).arg(kProtocolVersion), &dialog);
     layout->addWidget(info);
 
     auto* idRow = new QHBoxLayout();
