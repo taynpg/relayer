@@ -118,6 +118,10 @@ private:
     void setTableEntries(const QList<MappingEntry>& entries);
     void rebuildTags();
     void applyFilter();
+    // Check/uncheck every tag in the left-hand filter list. Shared by the
+    // list's context menu and the two buttons in the action row so both entry
+    // points stay identical.
+    void setAllTagsChecked(Qt::CheckState state);
     // Resolve one selected row without starting a transfer. The caller groups
     // plans by (peer, destination) and starts one transfer per group.
     bool uploadPlan(const MappingEntry& entry, MappingTransferPlan& plan);

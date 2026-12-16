@@ -413,10 +413,21 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     auto* actionRow = new QHBoxLayout();
     auto* addRowButton = new QPushButton(QStringLiteral("添加行"), this);
     auto* removeRowButton = new QPushButton(QStringLiteral("删除行"), this);
+    // Same two commands as the tag list's context menu, now one click away.
+    // The tooltip makes it explicit that they act on the left-hand tags, not
+    // on the table's row selection.
+    auto* selectAllTagsButton = new QPushButton(
+        MenuIcons::selectAll(), QStringLiteral("全选"), this);
+    selectAllTagsButton->setToolTip(QStringLiteral("勾选左侧全部分类标记（显示全部）"));
+    auto* unselectAllTagsButton = new QPushButton(
+        MenuIcons::unselectAll(), QStringLiteral("取消全选"), this);
+    unselectAllTagsButton->setToolTip(QStringLiteral("取消勾选左侧全部分类标记"));
     auto* uploadButton = new QPushButton(QStringLiteral("上传所选"), this);
     auto* downloadButton = new QPushButton(QStringLiteral("下载所选"), this);
     actionRow->addWidget(addRowButton);
     actionRow->addWidget(removeRowButton);
+    actionRow->addWidget(selectAllTagsButton);
+    actionRow->addWidget(unselectAllTagsButton);
     actionRow->addStretch(1);
     actionRow->addWidget(uploadButton);
     actionRow->addWidget(downloadButton);
@@ -442,6 +453,10 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
             this, &MappingWidget::onTagContextMenu);
     connect(addRowButton, &QPushButton::clicked, this, &MappingWidget::addRow);
     connect(removeRowButton, &QPushButton::clicked, this, &MappingWidget::removeRow);
+    connect(selectAllTagsButton, &QPushButton::clicked, this,
+            [this] { setAllTagsChecked(Qt::Checked); });
+    connect(unselectAllTagsButton, &QPushButton::clicked, this,
+            [this] { setAllTagsChecked(Qt::Unchecked); });
     connect(uploadButton, &QPushButton::clicked, this, &MappingWidget::uploadSelected);
     connect(downloadButton, &QPushButton::clicked, this, &MappingWidget::downloadSelected);
     connect(m_table, &QTableWidget::cellChanged, this, &MappingWidget::onCellChanged);
@@ -762,7 +777,11 @@ void MappingWidget::onTagContextMenu(const QPoint& point)
     QAction* chosen = menu.exec(m_tagList->viewport()->mapToGlobal(point));
     if (!chosen)
         return;
-    const Qt::CheckState state = chosen == all ? Qt::Checked : Qt::Unchecked;
+    setAllTagsChecked(chosen == all ? Qt::Checked : Qt::Unchecked);
+}
+
+void MappingWidget::setAllTagsChecked(Qt::CheckState state)
+{
     m_tagList->blockSignals(true);
     for (int i = 0; i < m_tagList->count(); ++i)
         m_tagList->item(i)->setCheckState(state);
