@@ -317,6 +317,16 @@ void RelayClient::onSocketDisconnected(Channel channel)
 {
     if (!m_desiredConnection)
         return;
+
+    // A host name that the OS cannot resolve still disconnects like any other
+    // failure; without this check the only clue is "connection lost". Make
+    // name-resolution failures explicit, since the address box accepts host
+    // names (NetBIOS, DNS, mDNS) as well as literal IPs.
+    QTcpSocket* socket = link(channel).socket.data();
+    if (socket && socket->error() == QAbstractSocket::HostNotFoundError) {
+        fail(hostResolutionError(m_host), true);
+        return;
+    }
     closeLinks(QStringLiteral("connection lost (%1)").arg(typeName(channel)), true);
 }
 

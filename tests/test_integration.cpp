@@ -40,6 +40,8 @@ private slots:
     void remoteSha256Task();
     void localSha256Task();
     void serverWithoutTokenAcceptsClients();
+    void connectsByHostName();
+    void hostNameResolutionErrorIsExplicit();
     void clientCanRelayToItself();
     void selfTransferCopiesFileLocally();
     void selfTransferPromptsOnSameName();
@@ -417,6 +419,36 @@ void TestIntegration::serverWithoutTokenAcceptsClients()
     QVERIFY(waitFor(connected));
     QVERIFY(client.isConnected());
     QCOMPARE(client.peers().size(), 1); // sees itself
+}
+
+void TestIntegration::connectsByHostName()
+{
+    // The address box passes the string straight to connectToHost(QString,...)
+    // with no IP-only validation. "localhost" is a host name, not a literal IP,
+    // so a successful connection proves the host-name path is never filtered.
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("localhost"), server.serverPort(),
+                           QStringLiteral("byname"), QString());
+    QVERIFY(waitFor(connected));
+    QVERIFY(client.isConnected());
+    QCOMPARE(client.serverAddress(),
+             QStringLiteral("localhost:%1").arg(server.serverPort()));
+    QCOMPARE(client.peers().size(), 1);
+}
+
+void TestIntegration::hostNameResolutionErrorIsExplicit()
+{
+    // An unresolvable name must produce a message naming the host and hinting
+    // at mDNS, instead of the generic "connection lost".
+    const QString message = hostResolutionError(QStringLiteral("desk-abc"));
+    QVERIFY(message.contains(QStringLiteral("desk-abc")));
+    QVERIFY(message.contains(QStringLiteral("无法解析")));
+    QVERIFY(message.contains(QStringLiteral("mDNS")));
 }
 
 void TestIntegration::clientCanRelayToItself()

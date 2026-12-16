@@ -21,6 +21,18 @@ using core::MessageType;
 using core::PeerInfo;
 using core::PeerMessageType;
 
+// The address box accepts IP addresses and host names alike: the host string
+// goes straight to QTcpSocket::connectToHost(QString, ...), which resolves it
+// through the OS (DNS / NetBIOS / mDNS). When resolution fails, say so
+// explicitly instead of the generic "connection lost" so a mistyped or
+// unsupported name (e.g. a .local name without an mDNS resolver) is obvious.
+inline QString hostResolutionError(const QString& host)
+{
+    return QStringLiteral("无法解析服务器地址 \"%1\"：请检查名称拼写，或改用 IP 地址；"
+                          "xxx.local 名称需要系统支持 mDNS 解析")
+        .arg(host);
+}
+
 // Owns the two TCP connections (control + data) toward one relay server.
 // File payloads never travel on the control socket; the two channels are
 // independent both in framing sequence numbers and in Qt signal delivery.

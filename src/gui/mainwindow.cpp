@@ -125,6 +125,11 @@ void MainWindow::buildUi()
     m_serverCombo = new QComboBox(connectionPanel);
     m_serverCombo->setEditable(true);
     m_serverCombo->setMinimumWidth(88);
+    m_serverCombo->setToolTip(
+        QStringLiteral("可填 IP 或主机名（如 192.168.1.10、NAS、server.local）。\n"
+                       "主机名由系统解析：.local（mDNS）需要系统安装相应解析器。"));
+    if (auto* lineEdit = m_serverCombo->lineEdit())
+        lineEdit->setPlaceholderText(QStringLiteral("IP 或主机名"));
     m_portSpin = new QSpinBox(connectionPanel);
     m_portSpin->setRange(1, 65535);
     m_portSpin->setValue(kDefaultPort);
