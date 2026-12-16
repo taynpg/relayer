@@ -26,8 +26,8 @@ struct ConflictItem {
     QString localFingerprint;
     quint64 localSize = 0;
 
-    // Rough check: size + first 64 KiB. A match is never permission to
-    // overwrite silently; a mismatch may be a false alarm.
+    // Rough check: size + distributed samples across the whole file. A match
+    // is never permission to overwrite silently; a mismatch may be a false alarm.
     bool sameRough() const
     {
         return !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()

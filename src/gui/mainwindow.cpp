@@ -687,8 +687,8 @@ void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
                                   const QString& incomingFingerprint, quint64 incomingSize,
                                   const QString& localFingerprint, quint64 localSize)
 {
-    // Rough check only: size + first 64 KiB. A mismatch may be a false alarm,
-    // but a match is never treated as permission to overwrite silently.
+    // Rough check only: size + distributed samples. A mismatch may be a false
+    // alarm, but a match is never treated as permission to overwrite silently.
     const bool same = !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()
             && incomingFingerprint == localFingerprint && incomingSize == localSize;
     QMessageBox box(this);

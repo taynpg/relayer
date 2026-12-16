@@ -38,6 +38,7 @@ private slots:
     void mappingPathsResolveName();
     void commonParentDirGroupsDestinations();
     void quickFingerprintBasics();
+    void quickFingerprintSamplesWholeFile();
     void configPathIsUnderHome();
     void mappingFilePathIsSiblingOfIni();
     void applicationVersionMatchesProject();
@@ -533,6 +534,55 @@ void TestProtocol::quickFingerprintBasics()
     TransferEntry decoded;
     QVERIFY(msg::decode(msg::encode(entry), &decoded));
     QCOMPARE(decoded.fingerprint, fingerprint);
+}
+
+void TestProtocol::quickFingerprintSamplesWholeFile()
+{
+    // Sampling constants are part of the UI description and the fingerprint
+    // algorithm; guard them so a silent change cannot desync the two.
+    QCOMPARE(kQuickSampleCount, 10);
+    QCOMPARE(kQuickSampleBlockSize, 4 * 1024);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a = dir.filePath("a.bin");
+    const QString b = dir.filePath("b.bin");
+    const QString c = dir.filePath("c.bin");
+    const QString d = dir.filePath("d.bin");
+    auto writeFile = [](const QString& path, const QByteArray& data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    // 1 MiB: every copy shares the first 64 KiB, which the old head-only
+    // fingerprint could not distinguish.
+    const QByteArray payload(1024 * 1024, 'A');
+    QVERIFY(writeFile(a, payload));
+
+    QByteArray tailChanged = payload;
+    tailChanged[tailChanged.size() - 1] = 'B'; // last byte: inside the final sample block
+    QVERIFY(writeFile(b, tailChanged));
+
+    QByteArray middleChanged = payload;
+    const qsizetype middleOffset =
+            static_cast<qsizetype>((static_cast<quint64>(payload.size())
+                                    - kQuickSampleBlockSize)
+                                   * 4 / 9)
+            + 16; // inside a middle sample block
+    middleChanged[middleOffset] = 'C';
+    QVERIFY(writeFile(c, middleChanged));
+
+    QVERIFY(writeFile(d, payload)); // identical copy
+
+    const QString fa = quickFingerprint(a);
+    QVERIFY(!fa.isEmpty());
+    QCOMPARE(fa, quickFingerprint(d));  // identical content -> identical fingerprint
+    QVERIFY(fa != quickFingerprint(b)); // tail-only difference is now detected
+    QVERIFY(fa != quickFingerprint(c)); // middle-only difference is now detected
+
+    quint64 size = 0;
+    const QString fb = quickFingerprint(b, &size);
+    QCOMPARE(size, static_cast<quint64>(payload.size()));
+    QVERIFY(!quickCheckMatches(a, fb, size)); // same size, different sampled bytes
 }
 
 void TestProtocol::configPathIsUnderHome()

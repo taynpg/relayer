@@ -148,8 +148,8 @@ struct TransferEntry {
     QString relativePath;
     bool isDir = false;
     quint64 size = 0;
-    // Initiator-side quick fingerprint (size + first 64 KiB). Used when the
-    // initiator finds an existing target and asks its own user.
+    // Initiator-side quick fingerprint (size + distributed samples). Used when
+    // the initiator finds an existing target and asks its own user.
     QString fingerprint;
 };
 

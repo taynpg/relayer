@@ -26,24 +26,41 @@ QString quickFingerprint(const QString& path, quint64* size)
     if (size)
         *size = total;
 
-    constexpr quint64 kProbe = 64 * 1024;
-    const quint64 want = total < kProbe ? total : kProbe;
-    // Missing bytes are zero-filled, matching relayFile's Mem/StdFileStore:
-    // a partially downloaded file is comparable but not equal to the source.
-    QByteArray head(static_cast<qsizetype>(want), '\0');
-    quint64 got = 0;
-    while (got < want) {
-        const qint64 n = file.read(head.data() + static_cast<qsizetype>(got),
-                                   static_cast<qint64>(want - got));
-        if (n <= 0)
-            break;
-        got += static_cast<quint64>(n);
-    }
+    // Spread sample points over [0, total - blockSize] so the head AND the tail
+    // are covered: a difference anywhere in the file gets 10 chances to show up
+    // instead of only being visible in the first 64 KiB. Short files collapse
+    // onto offset 0 and are sampled in full (zero padded), so the fingerprint
+    // stays deterministic. Each sample contributes only to the digest -- the
+    // on-wire fingerprint is still one fixed-size SHA256 hex string.
+    const quint64 blockSize = static_cast<quint64>(kQuickSampleBlockSize);
+    const quint64 lastOffset = total > blockSize ? total - blockSize : 0;
 
+    QByteArray block(kQuickSampleBlockSize, '\0');
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(le64(total));
-    hash.addData(head);
-    hash.addData(le64(got));
+    for (int i = 0; i < kQuickSampleCount; ++i) {
+        const quint64 offset = kQuickSampleCount > 1
+                ? lastOffset * static_cast<quint64>(i)
+                          / static_cast<quint64>(kQuickSampleCount - 1)
+                : 0;
+        // Missing bytes stay zero (partial downloads remain comparable), but
+        // the byte count actually read also feeds the digest so a truncated
+        // file can never hash equal to a complete one.
+        quint64 got = 0;
+        if (file.seek(static_cast<qint64>(offset))) {
+            const quint64 want = qMin(blockSize, total - offset);
+            while (got < want) {
+                const qint64 n = file.read(block.data() + static_cast<qsizetype>(got),
+                                           static_cast<qint64>(want - got));
+                if (n <= 0)
+                    break;
+                got += static_cast<quint64>(n);
+            }
+        }
+        hash.addData(le64(got));
+        hash.addData(block);
+        block.fill('\0'); // clear before the next sample so short reads cannot leak data
+    }
     return QString::fromLatin1(hash.result().toHex());
 }
 

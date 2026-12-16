@@ -1,5 +1,7 @@
 #include "conflictdialog.h"
 
+#include "quick_check.h"
+
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QBrush>
@@ -86,16 +88,18 @@ ConflictDialog::ConflictDialog(const QList<client::ConflictItem>& conflicts,
         m_table->setCellWidget(row, decisionColumn(), choice);
 
         // Rough check is a hint, never permission to overwrite silently: a
-        // match may still hide differing bytes past the first 64 KiB, and a
-        // mismatch may be a false alarm. Keep it non-authoritative in both
-        // the cell colour and the tooltip.
+        // match still hides unsampled bytes, and a mismatch may be a false
+        // alarm. Keep it non-authoritative in both the cell colour and tooltip.
         const bool same = item.sameRough();
         const QString check = same ? QStringLiteral("一致") : QStringLiteral("不一致");
         auto* rough = new QTableWidgetItem(check);
         rough->setForeground(QBrush(same ? QColor(0x2e, 0x7d, 0x32)
                                          : QColor(0xc6, 0x28, 0x28)));
-        rough->setToolTip(QStringLiteral("大小 + 前 64 KiB 指纹：传入 %1 / 本地 %2")
-                              .arg(item.incomingFingerprint, item.localFingerprint));
+        rough->setToolTip(
+                QStringLiteral("大小 + %1 点分布采样（每点 %2 KiB）指纹：传入 %3 / 本地 %4")
+                        .arg(core::kQuickSampleCount)
+                        .arg(core::kQuickSampleBlockSize / 1024)
+                        .arg(item.incomingFingerprint, item.localFingerprint));
         m_table->setItem(row, 3, rough);
         m_table->item(row, 0)->setToolTip(
                 QStringLiteral("粗校验%1：传入 %2 / 本地 %3")
