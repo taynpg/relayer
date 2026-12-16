@@ -14,6 +14,10 @@ int main(int argc, char* argv[])
     QCoreApplication::setOrganizationName(QStringLiteral("relayer"));
     QCoreApplication::setApplicationVersion(relayer::core::versionWithRevision());
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/Resource/Gui.ico")));
+	
+#if _WIN32
+	app.setStyle("windows");
+#endif
 
     MainWindow window;
     // A second launch exits inside SingleApplication's constructor after
