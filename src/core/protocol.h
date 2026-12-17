@@ -28,6 +28,11 @@ inline constexpr quint32 kMaxStringBytes = 4096;
 inline constexpr quint16 kDefaultPort = 9868;
 inline constexpr int kHeartbeatIntervalMs = 15'000;
 inline constexpr int kConnectionTimeoutMs = 45'000;
+// A TCP connect to a host that accepts neither nor refuses (e.g. Windows
+// loopback with no listener) can sit in ConnectingState indefinitely and
+// never emit connected/disconnected. Without a deadline the retry counter
+// would stall forever at "1/3" because no signal restarts the retry timer.
+inline constexpr int kConnectPhaseTimeoutMs = 8'000;
 // Auto-reconnect after the server drops (e.g. an unattended relayd restart).
 // 0 attempts means "retry forever"; a successful connection resets the count.
 inline constexpr bool kDefaultAutoReconnect = true;

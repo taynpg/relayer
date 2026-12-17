@@ -76,8 +76,9 @@ signals:
     void uploadRequested(const QStringList& sourcePaths);
     void downloadRequested(const QList<core::TransferEntry>& entries);
     // peerId is empty for a local task, otherwise it runs on that peer.
+    // options is a JSON payload used by layer tasks (sources/name).
     void taskRequested(core::TaskKind kind, const QString& path,
-                       const QString& peerId);
+                       const QString& options, const QString& peerId);
     // One selected file; MainWindow asks for the counterpart path and runs a
     // rough-check comparison with the initiator's chosen FingerprintMode.
     void roughCompareRequested(const QString& path, quint64 size);
@@ -98,6 +99,7 @@ private slots:
     void onSha256();
     void onRoughCompare();
     void onCompress();
+    void onExtract();
     void onRemoteListed(const QString& peerId, const QString& path, bool ok,
                         const QString& error, const QList<core::FileEntry>& entries,
                         const QString& resolvedPath);

@@ -13,6 +13,9 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QHostAddress>
 #include <QAbstractButton>
 #include <QMessageBox>
@@ -45,6 +48,24 @@ protected:
         socket->close();
         socket->deleteLater();
     }
+};
+
+// Accepts TCP but never sends a challenge frame. The client socket therefore
+// sits in ConnectedState with no handshake and no disconnected signal - the
+// exact condition in which a connect-phase watchdog is needed to keep the
+// retry counter moving.
+class SilentServer : public QTcpServer
+{
+protected:
+    void incomingConnection(qintptr descriptor) override
+    {
+        auto* socket = new QTcpSocket(this);
+        socket->setSocketDescriptor(descriptor);
+        m_held.append(socket);
+    }
+
+private:
+    QList<QTcpSocket*> m_held;
 };
 } // namespace
 
@@ -94,6 +115,9 @@ private slots:
     void selfTransferRejectsSamePath();
     void reconnectPolicyConfiguredAndBounded();
     void reconnectStopsAfterMaxAttempts();
+    void connectWatchdogAdvancesRetryWhenHandshakeStalls();
+    void layerPackAndExtractViaTaskService();
+    void layerMultiSourceAndCustomNameViaTaskService();
     void serverRestartReconnectsAutomatically();
     void benchmarkLoopbackThroughput();
 
@@ -1997,6 +2021,161 @@ void TestIntegration::reconnectStopsAfterMaxAttempts()
     const int errorCount = errors.count();
     QTest::qWait(300);
     QCOMPARE(errors.count(), errorCount); // no further attempts after the cap
+}
+
+void TestIntegration::connectWatchdogAdvancesRetryWhenHandshakeStalls()
+{
+    // Reproduces the real hang: server is gone, and a socket that connects
+    // (or is stuck connecting) never produces a handshake or a disconnect.
+    // Without the watchdog the client would freeze at "自动重连 1/3"; with it,
+    // each stalled attempt is aborted and the retry counter reaches the cap.
+    SilentServer silent;
+    QVERIFY(silent.listen(QHostAddress::LocalHost, 0));
+    const quint16 port = silent.serverPort();
+
+    RelayClient client;
+    client.setReconnectPolicy(true, 40, 2);
+    client.setConnectTimeoutMs(200); // keep the test fast
+    QSignalSpy errors(&client, &RelayClient::errorOccurred);
+    QSignalSpy logs(&client, &RelayClient::log);
+    client.connectToServer(QStringLiteral("127.0.0.1"), port,
+                           QStringLiteral("stalled"), QString());
+
+    QVERIFY(waitUntil([&]() {
+        for (const QList<QVariant>& args : errors) {
+            if (args.value(0).toString().contains(QStringLiteral("已尝试 2 次")))
+                return true;
+        }
+        return false;
+    }, 10000));
+
+    QCOMPARE(client.reconnectAttempts(), 2);
+    bool sawTimeout = false;
+    for (const QList<QVariant>& args : logs) {
+        if (args.value(0).toString().contains(QStringLiteral("连接超时")))
+            sawTimeout = true;
+    }
+    QVERIFY(sawTimeout);
+}
+
+void TestIntegration::layerPackAndExtractViaTaskService()
+{
+    // End-to-end through the same TaskService the GUI uses: a directory is
+    // packed into <name>.layer on one machine and extracted on another. The
+    // .layer file itself would then travel via the normal upload/download path.
+    QTemporaryDir root;
+    const QString src = root.path() + QStringLiteral("/proj");
+    QDir().mkpath(src + QStringLiteral("/sub"));
+    QFile f(src + QStringLiteral("/app.exe"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(QByteArray(200000, char(0x33)));
+    f.close();
+    QFile f2(src + QStringLiteral("/sub/app.pdb"));
+    QVERIFY(f2.open(QIODevice::WriteOnly));
+    f2.write(QByteArray(300000, char(0x66)));
+    f2.close();
+    QFile srcExe(src + QStringLiteral("/app.exe"));
+    QVERIFY(srcExe.open(QIODevice::ReadOnly));
+    const QByteArray hash = QCryptographicHash::hash(srcExe.readAll(),
+                                                     QCryptographicHash::Sha256);
+    srcExe.close();
+
+    RelayClient client;
+    TaskService tasks(&client);
+    QSignalSpy updated(&tasks, &TaskService::taskUpdated);
+
+    // Pack runs on a worker thread; wait for the completion signal.
+    const QUuid packId = tasks.requestCompress(src);
+    QVERIFY(!packId.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto records = tasks.records();
+        auto it = records.find(packId);
+        return it != records.end() && it->finished;
+    }, 8000));
+    auto records = tasks.records();
+    QVERIFY(records.value(packId).ok);
+    const QString archive = records.value(packId).result;
+    QVERIFY(archive.endsWith(QLatin1String("proj.layer")));
+    QVERIFY(QFileInfo::exists(archive));
+
+    // Move archive to a sibling dir so extraction target "proj" is free.
+    QDir().mkpath(root.path() + QStringLiteral("/peer"));
+    const QString received = root.path() + QStringLiteral("/peer/proj.layer");
+    QVERIFY(QFile::rename(archive, received));
+
+    const QUuid extractId = tasks.requestExtract(received);
+    QVERIFY(!extractId.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto recs = tasks.records();
+        auto it = recs.find(extractId);
+        return it != recs.end() && it->finished;
+    }, 8000));
+    records = tasks.records();
+    QVERIFY2(records.value(extractId).ok, qPrintable(records.value(extractId).error));
+
+    QFile out(root.path() + QStringLiteral("/peer/proj/app.exe"));
+    QVERIFY(out.open(QIODevice::ReadOnly));
+    QCOMPARE(QCryptographicHash::hash(out.readAll(), QCryptographicHash::Sha256), hash);
+    QVERIFY(QFileInfo::exists(root.path() + QStringLiteral("/peer/proj/sub/app.pdb")));
+}
+
+void TestIntegration::layerMultiSourceAndCustomNameViaTaskService()
+{
+    QTemporaryDir root;
+    const QString dir = root.path() + QStringLiteral("/proj");
+    QDir().mkpath(dir + QStringLiteral("/src"));
+    QFile f(dir + QStringLiteral("/src/app.exe"));
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(QByteArray(200000, char(0x11)));
+    f.close();
+    const QString exe = root.path() + QStringLiteral("/tool.exe");
+    QFile f2(exe);
+    QVERIFY(f2.open(QIODevice::WriteOnly));
+    f2.write(QByteArray(50000, char(0x22)));
+    f2.close();
+
+    RelayClient client;
+    TaskService tasks(&client);
+
+    // Compress two mixed sources with an explicit archive name via options.
+    const QString archive = root.path() + QStringLiteral("/peer/Bundle.layer");
+    QDir().mkpath(QFileInfo(archive).absolutePath());
+    QJsonObject packJson;
+    packJson.insert(QStringLiteral("name"), QStringLiteral("Bundle"));
+    QJsonArray sources;
+    sources.append(dir);
+    sources.append(exe);
+    packJson.insert(QStringLiteral("sources"), sources);
+    const QString options = QString::fromUtf8(
+        QJsonDocument(packJson).toJson(QJsonDocument::Compact));
+    const QUuid packId = tasks.requestCompress(archive, options);
+    QVERIFY(!packId.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto records = tasks.records();
+        auto it = records.find(packId);
+        return it != records.end() && it->finished;
+    }, 8000));
+    auto records = tasks.records();
+    QVERIFY2(records.value(packId).ok, qPrintable(records.value(packId).error));
+    QVERIFY(QFileInfo::exists(archive));
+
+    // Extract with a caller-supplied target name different from the stored one.
+    QJsonObject extractJson;
+    extractJson.insert(QStringLiteral("name"), QStringLiteral("Unpacked"));
+    const QString extractOptions = QString::fromUtf8(
+        QJsonDocument(extractJson).toJson(QJsonDocument::Compact));
+    const QUuid extractId = tasks.requestExtract(archive, extractOptions);
+    QVERIFY(!extractId.isNull());
+    QVERIFY(waitUntil([&]() {
+        const auto recs = tasks.records();
+        auto it = recs.find(extractId);
+        return it != recs.end() && it->finished;
+    }, 8000));
+    records = tasks.records();
+    QVERIFY2(records.value(extractId).ok, qPrintable(records.value(extractId).error));
+    QVERIFY(records.value(extractId).result.endsWith(QStringLiteral("/Unpacked")));
+    QVERIFY(QFileInfo::exists(root.path() + QStringLiteral("/peer/Unpacked/proj/src/app.exe")));
+    QVERIFY(QFileInfo::exists(root.path() + QStringLiteral("/peer/Unpacked/tool.exe")));
 }
 
 void TestIntegration::serverRestartReconnectsAutomatically()

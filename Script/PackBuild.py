@@ -425,10 +425,14 @@ def copy_licenses(tc: Toolchain, bin_dir: Path) -> None:
     if repo_licenses.is_dir():
         shutil.copytree(repo_licenses, dst, dirs_exist_ok=True)
 
-    third = REPO_ROOT / "third_party"
-    third_dst = dst / "third_party"
     count = 0
-    if third.is_dir():
+    # 两个约定俗成的 vendored 目录都扫一遍：Third/（当前 LZ4 所在）和
+    # third_party/。vendored 源码大多被裁过，找得到几个算几个，不假装齐全。
+    for vendor_name in ("Third", "third_party"):
+        third = REPO_ROOT / vendor_name
+        third_dst = dst / vendor_name
+        if not third.is_dir():
+            continue
         for pattern in ("LICENSE*", "COPYING*", "license.txt"):
             for src in third.rglob(pattern):
                 if not src.is_file():

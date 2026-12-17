@@ -2,6 +2,7 @@
 
 #include "MenuIcons.h"
 #include "inputdialoghelper.h"
+#include "layer_archive.h"
 #include "protocol.h"
 
 #include <QAction>
@@ -330,7 +331,10 @@ void FileBrowserWidget::buildUi()
     auto* compareAction = menuAction(QStringLiteral("粗校验比对"),
                                      MenuIcons::sha256(), &FileBrowserWidget::onRoughCompare);
     compareAction->setToolTip(QStringLiteral("按发起方当前设置的检验方式，比对双方文件"));
-    menuAction(QStringLiteral("压缩目录"), MenuIcons::compress(), &FileBrowserWidget::onCompress);
+    menuAction(QStringLiteral("添加到压缩layer"), MenuIcons::compress(), &FileBrowserWidget::onCompress);
+    auto* extractAction = menuAction(QStringLiteral("解压layer"), MenuIcons::extract(),
+                                     &FileBrowserWidget::onExtract);
+    extractAction->setToolTip(QStringLiteral("将选中的 .layer 归档解压到同级目录"));
     m_contextMenu->addSeparator();
     if (m_mode == Mode::Local)
         menuAction(QStringLiteral("上传到远端"), MenuIcons::upload(),
@@ -622,7 +626,7 @@ void FileBrowserWidget::onSha256()
         emit statusMessage(QStringLiteral("请先选择通信对象"));
         return;
     }
-    emit taskRequested(core::TaskKind::Sha256, fullPath(entry.name), peer);
+    emit taskRequested(core::TaskKind::Sha256, fullPath(entry.name), {}, peer);
 }
 
 void FileBrowserWidget::onRoughCompare()
@@ -644,12 +648,68 @@ void FileBrowserWidget::onRoughCompare()
 
 void FileBrowserWidget::onCompress()
 {
+    // Collect every selected item (files and folders may be mixed). Each full
+    // path is passed to the worker so each becomes a top-level archive entry.
+    const QList<core::TransferEntry> selected = selectedTransferEntries();
+    if (selected.isEmpty())
+        return;
+    const QString peer = m_mode == Mode::Local ? QString() : m_peerId;
+    if (m_mode == Mode::Remote && peer.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择通信对象"));
+        return;
+    }
+
+    // Default archive name comes from the right-clicked (first selected) item's
+    // file name. The user may override it in the wide input dialog. Any .layer
+    // suffix is stripped below since we always append our own.
+    const QString defaultName = selected.first().relativePath;
+    bool ok = false;
+    const QString typed = getWideText(this, QStringLiteral("添加到压缩layer"),
+                                      QStringLiteral("压缩包名称（不含 .layer 后缀）："),
+                                      QLineEdit::Normal, defaultName, &ok);
+    if (!ok)
+        return;
+    QString archiveName = typed.trimmed();
+    if (archiveName.isEmpty()) {
+        emit statusMessage(QStringLiteral("压缩包名称不能为空"));
+        return;
+    }
+    if (archiveName.contains(QLatin1Char('/')) || archiveName.contains(QLatin1Char('\\'))
+        || archiveName == QStringLiteral(".") || archiveName == QStringLiteral("..")) {
+        emit statusMessage(QStringLiteral("压缩包名称不能包含路径分隔符"));
+        return;
+    }
+    // Silently drop an entered .layer suffix; we always append our own.
+    if (core::isLayerArchive(archiveName))
+        archiveName.chop(static_cast<qsizetype>(QLatin1String(core::kLayerSuffix).size()));
+
+    QStringList sources;
+    for (const core::TransferEntry& entry : selected)
+        sources.append(entry.sourcePath);
+
+    // The archive is written into the currently browsed directory.
+    const QString archivePath = fullPath(archiveName + QLatin1String(core::kLayerSuffix));
+
+    QJsonObject options;
+    options.insert(QStringLiteral("name"), archiveName);
+    QJsonArray sourceArray;
+    for (const QString& source : sources)
+        sourceArray.append(source);
+    options.insert(QStringLiteral("sources"), sourceArray);
+    const QString optionsJson = QString::fromUtf8(
+        QJsonDocument(options).toJson(QJsonDocument::Compact));
+
+    emit taskRequested(core::TaskKind::CompressDir, archivePath, optionsJson, peer);
+}
+
+void FileBrowserWidget::onExtract()
+{
     const int row = selectedRow();
     if (row < 0)
         return;
     const core::FileEntry entry = entryAtRow(row);
-    if (!entry.isDir) {
-        emit statusMessage(QStringLiteral("压缩任务请选择文件夹"));
+    if (entry.isDir || !core::isLayerArchive(entry.name)) {
+        emit statusMessage(QStringLiteral("解压请选择 .layer 归档文件"));
         return;
     }
     const QString peer = m_mode == Mode::Local ? QString() : m_peerId;
@@ -657,7 +717,32 @@ void FileBrowserWidget::onCompress()
         emit statusMessage(QStringLiteral("请先选择通信对象"));
         return;
     }
-    emit taskRequested(core::TaskKind::CompressDir, fullPath(entry.name), peer);
+
+    // Default target directory is the layer file name without its suffix.
+    const QString defaultName = QFileInfo(entry.name).completeBaseName();
+    bool ok = false;
+    const QString typed = getWideText(this, QStringLiteral("解压layer"),
+                                      QStringLiteral("解压后的目录名称："),
+                                      QLineEdit::Normal, defaultName, &ok);
+    if (!ok)
+        return;
+    const QString targetName = typed.trimmed();
+    if (targetName.isEmpty()) {
+        emit statusMessage(QStringLiteral("解压目录名称不能为空"));
+        return;
+    }
+    if (targetName.contains(QLatin1Char('/')) || targetName.contains(QLatin1Char('\\'))
+        || targetName == QStringLiteral(".") || targetName == QStringLiteral("..")) {
+        emit statusMessage(QStringLiteral("解压目录名称不能包含路径分隔符"));
+        return;
+    }
+
+    QJsonObject options;
+    options.insert(QStringLiteral("name"), targetName);
+    const QString optionsJson = QString::fromUtf8(
+        QJsonDocument(options).toJson(QJsonDocument::Compact));
+
+    emit taskRequested(core::TaskKind::ExtractLayer, fullPath(entry.name), optionsJson, peer);
 }
 
 void FileBrowserWidget::onRemoteListed(const QString& peerId, const QString& path, bool ok,

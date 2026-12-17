@@ -252,13 +252,14 @@ struct TransferCancel {
 // Background tasks run on the peer that owns the path. Results are delivered
 // later through TaskResponse so the control channel stays free for browsing.
 enum class TaskKind : quint8 {
-    Sha256 = 1,      // result is the lowercase hex digest
-    CompressDir = 2, // reserved: archive produced by a future version
+    Sha256 = 1,         // result is the lowercase hex digest
+    CompressDir = 2,    // result is the created <name>.layer path
     // Initiator-side rough check. options carries the FingerprintMode chosen
     // by the initiator (never a threshold), so both ends hash identically.
     // result is "<hex>:<size>" so the caller can show both fingerprints and
     // sizes in the comparison dialog.
     QuickCheck = 3,
+    ExtractLayer = 4,   // result is the extracted root directory path
 };
 
 struct TaskRequest {

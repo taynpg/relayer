@@ -2,12 +2,17 @@
 
 #include "messages.h"
 #include "quick_check.h"
+#include "layer_archive.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QStringView>
 #include <QtCore/QMetaObject>
 #include <QtCore/QCryptographicHash>
+#include <QtCore/QJsonArray>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <QtCore/QJsonValue>
 #include <QtCore/QThreadPool>
 #include <QtCore/QRunnable>
 
@@ -22,11 +27,40 @@ QString taskKindName(TaskKind kind)
     case TaskKind::Sha256:
         return QStringLiteral("SHA256");
     case TaskKind::CompressDir:
-        return QStringLiteral("压缩目录");
+        return QStringLiteral("添加到压缩layer");
+    case TaskKind::ExtractLayer:
+        return QStringLiteral("解压layer");
     case TaskKind::QuickCheck:
         return QStringLiteral("粗校验");
     }
     return QStringLiteral("未知任务");
+}
+
+// CompressDir/ExtractLayer carry their arguments as a small JSON object in
+// TaskRequest::options so the wire format stays unchanged. No options means
+// the legacy single-directory/single-archive behavior.
+struct CompressParams {
+    QStringList sources;
+    QString name;
+};
+
+CompressParams parseCompressOptions(const QString& options)
+{
+    CompressParams params;
+    const QJsonObject obj = QJsonDocument::fromJson(options.toUtf8()).object();
+    const QJsonArray arr = obj.value(QLatin1String("sources")).toArray();
+    for (const QJsonValue& v : arr) {
+        if (v.isString())
+            params.sources.append(v.toString());
+    }
+    params.name = obj.value(QLatin1String("name")).toString().trimmed();
+    return params;
+}
+
+QString parseExtractName(const QString& options)
+{
+    const QJsonObject obj = QJsonDocument::fromJson(options.toUtf8()).object();
+    return obj.value(QLatin1String("name")).toString().trimmed();
 }
 
 // Executes the request off the GUI thread. All signal arguments are primitive
@@ -70,9 +104,34 @@ public:
                 response.result = hash.result().toHex();
             break;
         }
-        case TaskKind::CompressDir:
-            response.error = QStringLiteral("压缩任务尚未实现（协议已预留）");
+        case TaskKind::CompressDir: {
+            LayerResult packed;
+            const CompressParams params = parseCompressOptions(m_request.options);
+            if (params.sources.isEmpty()) {
+                // Backward-compatible: no options means a single directory.
+                packed = packLayer(m_request.path);
+            } else {
+                packed = packLayers(params.sources, m_request.path, params.name);
+            }
+            if (packed.ok) {
+                response.result = packed.outputPath.toUtf8();
+                response.ok = true;
+            } else {
+                response.error = packed.error;
+            }
             break;
+        }
+        case TaskKind::ExtractLayer: {
+            const LayerResult unpacked = unpackLayer(m_request.path,
+                                                     parseExtractName(m_request.options));
+            if (unpacked.ok) {
+                response.result = unpacked.outputPath.toUtf8();
+                response.ok = true;
+            } else {
+                response.error = unpacked.error;
+            }
+            break;
+        }
         case TaskKind::QuickCheck: {
             bool valid = false;
             const int rawMode = m_request.options.toInt(&valid);
@@ -164,6 +223,12 @@ QUuid TaskService::requestCompress(const QString& path, const QString& options,
                                    const QString& peerId)
 {
     return submit(peerId, TaskKind::CompressDir, path, options);
+}
+
+QUuid TaskService::requestExtract(const QString& path, const QString& options,
+                                  const QString& peerId)
+{
+    return submit(peerId, TaskKind::ExtractLayer, path, options);
 }
 
 QUuid TaskService::requestQuickCheck(const QString& path, FingerprintMode mode,

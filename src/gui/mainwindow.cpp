@@ -273,13 +273,16 @@ void MainWindow::buildUi()
 
     // Both browsers feed the same task panel; an empty peer id means local.
     auto startTask = [this](core::TaskKind kind, const QString& path,
-                            const QString& peerId) {
+                            const QString& options, const QString& peerId) {
         switch (kind) {
         case core::TaskKind::Sha256:
             m_taskService.requestSha256(path, peerId);
             break;
         case core::TaskKind::CompressDir:
-            m_taskService.requestCompress(path, {}, peerId);
+            m_taskService.requestCompress(path, options, peerId);
+            break;
+        case core::TaskKind::ExtractLayer:
+            m_taskService.requestExtract(path, options, peerId);
             break;
         case core::TaskKind::QuickCheck:
             // Rough-check comparison is initiated by MainWindow::startRoughCheck
@@ -1017,7 +1020,17 @@ void MainWindow::showRoughCheckResult(const QUuid& compareId)
                     QStringLiteral("粗校验比对结果"),
                     same ? QStringLiteral("一致") : QStringLiteral("不一致"),
                     QMessageBox::Ok, this);
-    box.setMinimumWidth(480);
+    // QMessageBox forces SetFixedSize on show(), which discards a minimumWidth
+    // set on the dialog itself (it collapses to the two-character verdict).
+    // Widen the text label instead — that feeds the layout's fixed size, giving
+    // the title bar enough room to show the full caption.
+    const QString verdict = same ? QStringLiteral("一致") : QStringLiteral("不一致");
+    for (QLabel* label : box.findChildren<QLabel*>()) {
+        if (label->text() == verdict) {
+            label->setMinimumWidth(400);
+            break;
+        }
+    }
     box.exec();
 
     QString log = QStringLiteral("粗校验比对完成：%1（%2 ↔ %3，%4）")

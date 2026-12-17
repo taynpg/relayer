@@ -15,6 +15,8 @@ RelayClient::RelayClient(QObject* parent)
     connect(&m_heartbeatTimer, &QTimer::timeout, this, &RelayClient::onHeartbeat);
     m_reconnectTimer.setSingleShot(true);
     connect(&m_reconnectTimer, &QTimer::timeout, this, &RelayClient::onReconnectTimer);
+    m_connectWatchdog.setSingleShot(true);
+    connect(&m_connectWatchdog, &QTimer::timeout, this, &RelayClient::onConnectTimeout);
 }
 
 RelayClient::~RelayClient()
@@ -86,12 +88,18 @@ void RelayClient::establishLinks()
     }
 
     m_heartbeatTimer.start();
+    // A socket that never connects (Windows leaves loopback connects with no
+    // listener stuck in ConnectingState) emits neither connected nor
+    // disconnected. The watchdog forces that attempt to fail so retries keep
+    // advancing instead of freezing at "1/3" forever.
+    m_connectWatchdog.start(m_connectWatchdogInterval);
 }
 
 void RelayClient::disconnectFromServer()
 {
     m_desiredConnection = false;
     m_reconnectTimer.stop();
+    m_connectWatchdog.stop();
     closeLinks(QStringLiteral("disconnected"), false);
 }
 
@@ -259,6 +267,8 @@ void RelayClient::handleFrame(Channel channel, const Frame& frame)
             return;
         current.registered = true;
         emit log(QStringLiteral("%1 channel registered").arg(typeName(channel)));
+        if (isConnected())
+            m_connectWatchdog.stop();
         if (!m_emittedConnected && isConnected()) {
             m_emittedConnected = true;
             if (m_reconnectAttempts > 0)
@@ -368,6 +378,20 @@ void RelayClient::onReconnectTimer()
     tryReconnect();
 }
 
+void RelayClient::onConnectTimeout()
+{
+    if (!m_desiredConnection || isConnected())
+        return;
+    // The connect attempt produced neither a successful handshake nor a
+    // disconnected signal (e.g. Windows loopback with no listener). Treat it
+    // exactly like a dropped connection: abort the half-open sockets and let
+    // closeLinks() schedule/advance the next retry.
+    emit log(QStringLiteral("连接超时：%1:%2 未在 %3 ms 内完成握手")
+                 .arg(m_host, QString::number(m_port))
+                 .arg(m_connectWatchdogInterval));
+    closeLinks(QStringLiteral("connect timeout"), true);
+}
+
 void RelayClient::tryReconnect()
 {
     if (!m_desiredConnection || !m_reconnectEnabled)
@@ -407,6 +431,7 @@ void RelayClient::closeLinks(const QString& reason, bool allowReconnect)
 {
     const bool wasConnected = m_emittedConnected;
     m_heartbeatTimer.stop();
+    m_connectWatchdog.stop();
 
     for (Channel channel : { Channel::Control, Channel::Data }) {
         Link& current = link(channel);

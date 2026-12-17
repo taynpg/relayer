@@ -4,7 +4,7 @@ project(relayer
     VERSION 0.5.0
     DESCRIPTION "Relay server and clients for peer-to-peer file transfer"
     HOMEPAGE_URL "https://github.com/taynpg/relayer"
-    LANGUAGES CXX)
+    LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,6 +75,20 @@ set(QAPPLICATION_CLASS QApplication)
 add_subdirectory(Third/SingleApplication)
 
 # ---------------------------------------------------------------------------
+# lz4: vendored block-compression core (just lz4.c/.h, BSD-2-Clause).
+# Kept as its own target so third-party C code is not subjected to our
+# -Wall -Wextra -Wpedantic -Werror flags (which target our own C++ code).
+# ---------------------------------------------------------------------------
+add_library(lz4 STATIC Third/lz4/lz4.c)
+target_include_directories(lz4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Third/lz4")
+set_target_properties(lz4 PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(lz4 PRIVATE /W0)
+else()
+    target_compile_options(lz4 PRIVATE -w)
+endif()
+
+# ---------------------------------------------------------------------------
 # relayer_core: wire protocol, framing, authentication and shared value types
 # ---------------------------------------------------------------------------
 add_library(relayer_core STATIC
@@ -87,9 +101,10 @@ add_library(relayer_core STATIC
     src/core/instance_lock.cpp
     src/core/path_util.cpp
     src/core/quick_check.cpp
+    src/core/layer_archive.cpp
     src/core/platform.cpp)
 target_include_directories(relayer_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
-target_link_libraries(relayer_core PUBLIC Qt6::Core Qt6::Network)
+target_link_libraries(relayer_core PUBLIC Qt6::Core Qt6::Network lz4)
 # Single source of truth: applicationVersion() lives in core, so every client,
 # server, test and the GUI title must see the same PROJECT_VERSION. Commit is
 # also public so versionWithRevision() is identical in every target.
@@ -154,6 +169,10 @@ if(RELAYER_BUILD_TESTS)
     add_executable(test_protocol tests/test_protocol.cpp)
     target_link_libraries(test_protocol PRIVATE relayer_core Qt6::Test Qt6::Widgets)
     add_test(NAME protocol COMMAND test_protocol)
+
+    add_executable(test_layer tests/test_layer.cpp)
+    target_link_libraries(test_layer PRIVATE relayer_core Qt6::Test Qt6::Widgets)
+    add_test(NAME layer COMMAND test_layer)
 
     add_executable(test_integration tests/test_integration.cpp
         src/gui/transferdialog.cpp

@@ -430,6 +430,18 @@ void TestProtocol::taskMessagesRoundTrip()
     QCOMPARE(decodedQuick.kind, TaskKind::QuickCheck);
     QCOMPARE(decodedQuick.options, quick.options);
 
+    // .layer pack / extract task kinds round-trip through the same codec.
+    TaskRequest pack = request;
+    pack.kind = TaskKind::CompressDir;
+    TaskRequest decodedPack;
+    QVERIFY(msg::decode(msg::encode(pack), &decodedPack));
+    QCOMPARE(decodedPack.kind, TaskKind::CompressDir);
+    TaskRequest extract = request;
+    extract.kind = TaskKind::ExtractLayer;
+    TaskRequest decodedExtract;
+    QVERIFY(msg::decode(msg::encode(extract), &decodedExtract));
+    QCOMPARE(decodedExtract.kind, TaskKind::ExtractLayer);
+
     TaskResponse response { request.id, true, {}, QByteArray("aabbcc"), 321 };
     TaskResponse decodedResponse;
     QVERIFY(msg::decode(msg::encode(response), &decodedResponse));

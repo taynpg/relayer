@@ -57,6 +57,13 @@ public:
     int reconnectMaxAttempts() const { return m_reconnectMaxAttempts; }
     int reconnectAttempts() const { return m_reconnectAttempts; }
 
+    // Deadline for the connect+handshake phase. A socket stuck in
+    // ConnectingState never emits disconnected, so without this watchdog the
+    // retry counter would freeze. Primarily exposed so tests can use a short
+    // timeout; normal use keeps core::kConnectPhaseTimeoutMs.
+    void setConnectTimeoutMs(int ms) { m_connectWatchdogInterval = qBound(200, ms, 60'000); }
+    int connectTimeoutMs() const { return m_connectWatchdogInterval; }
+
     bool isConnected() const;
     bool isChannelReady(Channel channel) const;
     QString clientId() const { return m_id; }
@@ -88,6 +95,7 @@ private slots:
     void onDataDisconnected() { onSocketDisconnected(Channel::Data); }
     void onHeartbeat();
     void onReconnectTimer();
+    void onConnectTimeout();
 
 private:
     struct Link {
@@ -118,6 +126,8 @@ private:
     QList<PeerInfo> m_peers;
     QTimer m_heartbeatTimer;
     QTimer m_reconnectTimer;
+    QTimer m_connectWatchdog;
+    int m_connectWatchdogInterval = core::kConnectPhaseTimeoutMs;
     bool m_desiredConnection = false;
     bool m_emittedConnected = false;
     bool m_reconnectEnabled = core::kDefaultAutoReconnect;

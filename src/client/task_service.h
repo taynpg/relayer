@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QUuid>
 
 namespace relayer::client {
@@ -14,7 +15,7 @@ using core::Channel;
 using core::Envelope;
 using core::TaskKind;
 
-// Long-running peer operations (currently SHA-256, compression reserved).
+// Long-running peer operations (SHA-256, .layer pack/unpack, rough check).
 // Requests execute on a worker thread so browsing and transfers stay responsive;
 // results arrive later as a separate TaskResponse on the control channel.
 class TaskService : public QObject
@@ -28,8 +29,16 @@ public:
     // An empty peerId means the task runs on this machine; a non-empty id
     // sends the request to that peer. Both kinds are tracked in records().
     QUuid requestSha256(const QString& path, const QString& peerId = {});
+    // For CompressDir, `path` is where the .layer is written and `options`
+    // carries a JSON payload: {"sources":[...],"name":"<root name>"}.
+    // `sources` may be mixed files/directories. When empty, `path` itself is
+    // treated as a single directory (backward-compatible single-dir behavior).
     QUuid requestCompress(const QString& path, const QString& options = {},
                           const QString& peerId = {});
+    // For ExtractLayer, `options` may carry {"name":"<target dir name>"}.
+    // Empty options means use the archive's stored root name.
+    QUuid requestExtract(const QString& path, const QString& options = {},
+                         const QString& peerId = {});
     // Rough-check fingerprint for the comparison dialog. The initiator picks
     // the mode from its own selected file size and sends the mode (not a
     // threshold) to the peer; both sides compute the same digest. The task

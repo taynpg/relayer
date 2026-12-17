@@ -61,9 +61,10 @@ void TaskWidget::onTaskCreated(const QUuid& id, const QString& peerId, TaskKind 
     const int row = m_table->rowCount();
     m_table->insertRow(row);
     const QString shortId = id.toString(QUuid::WithoutBraces).left(8);
-    const QString type = kind == TaskKind::Sha256   ? QStringLiteral("SHA256")
-                         : kind == TaskKind::CompressDir ? QStringLiteral("压缩目录")
-                                                        : QStringLiteral("粗校验");
+    const QString type = kind == TaskKind::Sha256       ? QStringLiteral("SHA256")
+                         : kind == TaskKind::CompressDir  ? QStringLiteral("添加到压缩layer")
+                         : kind == TaskKind::ExtractLayer ? QStringLiteral("解压layer")
+                                                          : QStringLiteral("粗校验");
     const QString executor = peerId.isEmpty() ? QStringLiteral("本地") : peerId;
     const QList<QString> values { shortId, executor, type, path,
                                   QStringLiteral("执行中"), QStringLiteral("-"),
