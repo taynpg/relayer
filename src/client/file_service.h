@@ -164,6 +164,10 @@ signals:
     void checkStarted(const QUuid& id, const QString& description);
     void checkProgress(const QUuid& id, int done, int total);
     void checkFinished(const QUuid& id);
+    // A transfer was refused before it started (e.g. self-transfer whose
+    // source and destination resolve to the same path). No transfer id is
+    // created; the GUI shows this reason in a modal warning.
+    void transferRejected(const QString& reason);
     void log(const QString& message);
 
 private:
@@ -299,6 +303,13 @@ private:
     void finishTransfer(const QUuid& id, bool ok, const QString& error);
     void closeFile(TransferState& state);
     bool isSelfTransfer(const QString& peerId) const;
+    // For a self-transfer, refuses a batch whose destination would be the
+    // source itself (or nested inside a source directory). Returns an empty
+    // string when the batch is safe. A plain source/destination string match
+    // is not enough: canonicalise so symlinks, "./" and Windows case do not
+    // slip through, and check directory nesting as well.
+    QString selfTransferConflict(const QString& targetDir,
+                                 const QList<TransferEntry>& entries) const;
 
     RelayClient* m_client;
     // Receiving half of a self-transfer. It shares the client/sockets but owns

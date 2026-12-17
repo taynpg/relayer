@@ -84,6 +84,7 @@ add_library(relayer_core STATIC
     src/core/messages.cpp
     src/core/client_id.cpp
     src/core/config_path.cpp
+    src/core/instance_lock.cpp
     src/core/path_util.cpp
     src/core/quick_check.cpp
     src/core/platform.cpp)

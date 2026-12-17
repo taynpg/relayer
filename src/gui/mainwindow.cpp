@@ -103,6 +103,9 @@ MainWindow::MainWindow(QWidget* parent)
             this, &MainWindow::onCheckProgress);
     connect(&m_service, &FileService::checkFinished,
             this, &MainWindow::onCheckFinished);
+    connect(&m_service, &FileService::transferRejected, this, [this](const QString& reason) {
+        QMessageBox::warning(this, QStringLiteral("无法开始传输"), reason);
+    });
 
     updateControls();
 }

@@ -78,6 +78,42 @@ QString resolveRemotePath(const QString& path)
     return path.isEmpty() ? QDir::homePath() : path;
 }
 
+// Resolve symlinks/junctions and "."/".." so two spellings of the same local
+// path compare equal. canonicalFilePath() is empty when the target does not
+// exist yet (a destination), so fall back to a cleaned absolute path.
+QString normaliseLocalPath(const QString& path)
+{
+    const QFileInfo info(path);
+    const QString canonical = info.canonicalFilePath();
+    return canonical.isEmpty() ? QDir::cleanPath(info.absoluteFilePath()) : canonical;
+}
+
+bool sameLocalPath(const QString& lhs, const QString& rhs)
+{
+    const QString a = normaliseLocalPath(lhs);
+    const QString b = normaliseLocalPath(rhs);
+#ifdef Q_OS_WIN
+    return a.compare(b, Qt::CaseInsensitive) == 0;
+#else
+    return a == b;
+#endif
+}
+
+// True when `path` is `dir` itself or lives underneath it.
+bool pathInsideDir(const QString& path, const QString& dir)
+{
+    const QString p = normaliseLocalPath(path);
+    const QString d = normaliseLocalPath(dir);
+    if (p == d)
+        return true;
+    const QString prefix = d.endsWith(QLatin1Char('/')) ? d : d + QLatin1Char('/');
+#ifdef Q_OS_WIN
+    return p.startsWith(prefix, Qt::CaseInsensitive);
+#else
+    return p.startsWith(prefix);
+#endif
+}
+
 // Only transfer frames are handed to the loopback peer; directory browsing
 // and path operations are answered by the primary service on both ends.
 bool isTransferMessage(PeerMessageType type)
@@ -488,6 +524,18 @@ QUuid FileService::pushEntries(const QString& peerId, const QList<TransferEntry>
 
     const QString resolvedTarget = resolveRemotePath(targetDir);
 
+    // Selecting yourself as the peer means source and destination live on the
+    // same machine. Refuse a batch that would read and write the same path
+    // before any frame is sent, so it cannot clobber its own source.
+    if (isSelfTransfer(peerId)) {
+        const QString conflict = selfTransferConflict(resolvedTarget, entries);
+        if (!conflict.isEmpty()) {
+            emit log(conflict);
+            emit transferRejected(conflict);
+            return {};
+        }
+    }
+
     TransferOffer offer;
     offer.id = QUuid::createUuid();
     offer.role = TransferRole::Push;
@@ -552,6 +600,17 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
     if (entries.isEmpty())
         return {};
 
+    // Self-pull entries name local files on this machine; reject the batch if
+    // the destination resolves back onto a source (or inside a source dir).
+    if (isSelfTransfer(peerId)) {
+        const QString conflict = selfTransferConflict(targetDir, entries);
+        if (!conflict.isEmpty()) {
+            emit log(conflict);
+            emit transferRejected(conflict);
+            return {};
+        }
+    }
+
     TransferOffer offer;
     offer.id = QUuid::createUuid();
     offer.role = TransferRole::Pull;
@@ -613,6 +672,27 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
 bool FileService::isSelfTransfer(const QString& peerId) const
 {
     return m_client && !peerId.isEmpty() && peerId == m_client->clientId();
+}
+
+QString FileService::selfTransferConflict(const QString& targetDir,
+                                          const QList<TransferEntry>& entries) const
+{
+    const QString base = QDir::cleanPath(resolveRemotePath(targetDir));
+    for (const TransferEntry& entry : entries) {
+        if (entry.sourcePath.isEmpty() || entry.relativePath.isEmpty())
+            continue;
+        const QString dest = QDir::cleanPath(base + QStringLiteral("/") + entry.relativePath);
+        if (sameLocalPath(entry.sourcePath, dest)) {
+            return QStringLiteral("拒绝自传输：目标与源是同一个文件（夹）：%1").arg(entry.sourcePath);
+        }
+        // Copying a directory into a subdirectory of itself would nest a
+        // duplicate copy (and keep growing on repeated runs).
+        if (entry.isDir && pathInsideDir(dest, entry.sourcePath)) {
+            return QStringLiteral("拒绝自传输：目标目录位于源目录内部：%1 → %2")
+                    .arg(entry.sourcePath, dest);
+        }
+    }
+    return {};
 }
 
 bool FileService::isAwaitingConflict(const QUuid& id) const

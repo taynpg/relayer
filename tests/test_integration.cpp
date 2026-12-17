@@ -71,6 +71,7 @@ private slots:
     void checkWaitDialogSignalsAbandon();
     void roughCheckIgnoresStaleSizeSnapshot();
     void fastCompletedFileShowsSpeedFloor();
+    void selfTransferRejectsSamePath();
     void benchmarkLoopbackThroughput();
 
 private:
@@ -1847,6 +1848,73 @@ void TestIntegration::fastCompletedFileShowsSpeedFloor()
     failedDialog.updateFileState(QStringLiteral("tiny.bin"),
                                  static_cast<int>(TransferFileStatus::Failed), 0, 12);
     QCOMPARE(failedTable->item(0, 3)->text(), QStringLiteral("—"));
+}
+
+void TestIntegration::selfTransferRejectsSamePath()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient client;
+    QSignalSpy connected(&client, &RelayClient::connected);
+    client.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                           QStringLiteral("self-guard"), QString());
+    QVERIFY(waitFor(connected));
+
+    FileService service(&client);
+    QObject::connect(&client, &RelayClient::envelopeReceived,
+                     &service, &FileService::onEnvelopeReceived);
+    QSignalSpy rejected(&service, &FileService::transferRejected);
+    QSignalSpy created(&service, &FileService::transferCreated);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QTemporaryDir other;
+    QVERIFY(other.isValid());
+
+    const QString filePath = dir.path() + QStringLiteral("/same.bin");
+    QFile file(filePath);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(QByteArray(64, 'S')), qint64(64));
+    file.close();
+
+    // Uploading a file back into its own directory: source == destination.
+    QVERIFY(service.pushFiles(QStringLiteral("self-guard"), { filePath }, dir.path()).isNull());
+    QCOMPARE(rejected.count(), 1);
+    QVERIFY(rejected.at(0).at(0).toString().contains(QStringLiteral("同一个文件")));
+    QCOMPARE(created.count(), 0);
+
+    // Same path through a different spelling still resolves to one file.
+    QVERIFY(service.pushFiles(QStringLiteral("self-guard"),
+                              { dir.path() + QStringLiteral("/./same.bin") },
+                              dir.path() + QStringLiteral("/")).isNull());
+    QCOMPARE(rejected.count(), 2);
+
+    // Pulling the same file into its own directory is refused as well.
+    const QList<TransferEntry> entries = FileService::expandLocalPaths({ filePath });
+    QVERIFY(service.pullFiles(QStringLiteral("self-guard"), entries, dir.path()).isNull());
+    QCOMPARE(rejected.count(), 3);
+
+    // A directory copied into a subdirectory of itself would keep nesting.
+    const QString nested = dir.path() + QStringLiteral("/nested");
+    QVERIFY(QDir().mkpath(nested));
+    QVERIFY(service.pushFiles(QStringLiteral("self-guard"), { dir.path() }, nested).isNull());
+    QCOMPARE(rejected.count(), 4);
+
+    // A normal self-transfer to a different directory still works.
+    const QUuid ok = service.pushFiles(QStringLiteral("self-guard"), { filePath }, other.path());
+    QVERIFY(!ok.isNull());
+    QCOMPARE(rejected.count(), 4);
+
+    // Real peer transfers are unaffected, even with coincidentally equal paths.
+    RelayClient peer;
+    QSignalSpy peerConnected(&peer, &RelayClient::connected);
+    peer.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(),
+                         QStringLiteral("other-guard"), QString());
+    QVERIFY(waitFor(peerConnected));
+    QVERIFY(!service.pushFiles(QStringLiteral("other-guard"), { filePath }, dir.path()).isNull());
+    QCOMPARE(rejected.count(), 4);
 }
 
 void TestIntegration::benchmarkLoopbackThroughput()

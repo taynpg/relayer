@@ -4,6 +4,7 @@
 #include "client_id.h"
 #include "config_path.h"
 #include "framecodec.h"
+#include "instance_lock.h"
 #include "messages.h"
 #include "path_util.h"
 #include "protocol.h"
@@ -45,6 +46,7 @@ private slots:
     void mappingFilePathIsSiblingOfIni();
     void applicationVersionMatchesProject();
     void buildVersionIncludesCommit();
+    void multiInstanceOptOutIsExplicit();
 };
 
 void TestProtocol::frameEncodeDecode()
@@ -680,6 +682,24 @@ void TestProtocol::buildVersionIncludesCommit()
     QVERIFY(!buildRevision().isEmpty());
     QCOMPARE(versionWithRevision(),
              QStringLiteral("%1 %2").arg(applicationVersion(), buildRevision()));
+}
+
+void TestProtocol::multiInstanceOptOutIsExplicit()
+{
+    char arg0[] = "relayer";
+    char arg1[] = "--allow-multi-instance";
+    char* withFlag[] = { arg0, arg1 };
+    char* withoutFlag[] = { arg0 };
+
+    qunsetenv("RELAYER_ALLOW_MULTI");
+    QVERIFY(!multiInstanceAllowed(1, withoutFlag));
+    QVERIFY(multiInstanceAllowed(2, withFlag));
+
+    qputenv("RELAYER_ALLOW_MULTI", "1");
+    QVERIFY(multiInstanceAllowed(1, withoutFlag));
+    qputenv("RELAYER_ALLOW_MULTI", "0");
+    QVERIFY(!multiInstanceAllowed(1, withoutFlag));
+    qunsetenv("RELAYER_ALLOW_MULTI");
 }
 
 QTEST_MAIN(TestProtocol)

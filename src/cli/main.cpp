@@ -1,4 +1,5 @@
 #include "file_service.h"
+#include "instance_lock.h"
 #include "platform.h"
 #include "protocol.h"
 #include "relay_client.h"
@@ -80,7 +81,25 @@ int main(int argc, char* argv[])
     parser.addOption({ QStringLiteral("token"),
                        QStringLiteral("shared token (only needed when the server enables auth)"),
                        QStringLiteral("token"), QString() });
+    parser.addOption({ QStringLiteral("allow-multi-instance"),
+                       QStringLiteral("opt out of the one-client-per-device guard "
+                                      "(advanced: self-transfer testing)") });
     parser.process(app);
+
+    // Only one file-operating client per user: a second CLI with a different
+    // --id would still race the GUI on the same local paths.
+    QString lockError;
+    std::unique_ptr<QLockFile> instanceLock;
+    if (multiInstanceAllowed(argc, argv)) {
+        printLog(QStringLiteral("warning: multi-instance guard disabled; concurrent clients "
+                                "may operate on the same local files"));
+    } else {
+        instanceLock = acquireClientLock(&lockError);
+        if (!instanceLock) {
+            QTextStream(stderr) << QStringLiteral("error: %1\n").arg(lockError);
+            return 3;
+        }
+    }
 
     const QString token = parser.value(QStringLiteral("token"));
     bool portOk = false;
