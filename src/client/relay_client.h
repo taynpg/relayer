@@ -48,6 +48,15 @@ public:
                          const QString& token);
     void disconnectFromServer();
 
+    // Auto-reconnect policy, applied on the next connection attempt and on any
+    // later drop. `maxAttempts == 0` retries forever; a successful connection
+    // resets the counter so a long-lived session can reconnect again later.
+    void setReconnectPolicy(bool enabled, int intervalMs, int maxAttempts);
+    bool reconnectEnabled() const { return m_reconnectEnabled; }
+    int reconnectIntervalMs() const { return m_reconnectIntervalMs; }
+    int reconnectMaxAttempts() const { return m_reconnectMaxAttempts; }
+    int reconnectAttempts() const { return m_reconnectAttempts; }
+
     bool isConnected() const;
     bool isChannelReady(Channel channel) const;
     QString clientId() const { return m_id; }
@@ -92,6 +101,8 @@ private:
     void processChannel(Channel channel);
     void handleFrame(Channel channel, const Frame& frame);
     bool sendFrame(Channel channel, MessageType type, const QByteArray& payload);
+    void establishLinks();
+    void tryReconnect();
     void onSocketDisconnected(Channel channel);
     void fail(const QString& reason, bool allowReconnect = false);
     void closeLinks(const QString& reason, bool allowReconnect);
@@ -109,6 +120,10 @@ private:
     QTimer m_reconnectTimer;
     bool m_desiredConnection = false;
     bool m_emittedConnected = false;
+    bool m_reconnectEnabled = core::kDefaultAutoReconnect;
+    int m_reconnectIntervalMs = core::kDefaultReconnectIntervalMs;
+    int m_reconnectMaxAttempts = core::kDefaultReconnectAttempts;
+    int m_reconnectAttempts = 0;
 };
 
 } // namespace relayer::client

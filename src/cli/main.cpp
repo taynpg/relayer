@@ -84,6 +84,14 @@ int main(int argc, char* argv[])
     parser.addOption({ QStringLiteral("allow-multi-instance"),
                        QStringLiteral("opt out of the one-client-per-device guard "
                                       "(advanced: self-transfer testing)") });
+    parser.addOption({ QStringLiteral("no-reconnect"),
+                       QStringLiteral("disable auto-reconnect when the server drops") });
+    parser.addOption({ QStringLiteral("reconnect-interval"),
+                       QStringLiteral("seconds between reconnect attempts (default 3)"),
+                       QStringLiteral("sec"), QString::number(kDefaultReconnectIntervalMs / 1000) });
+    parser.addOption({ QStringLiteral("reconnect-attempts"),
+                       QStringLiteral("give up after N attempts; 0 means retry forever (default 0)"),
+                       QStringLiteral("n"), QString::number(kDefaultReconnectAttempts) });
     parser.process(app);
 
     // Only one file-operating client per user: a second CLI with a different
@@ -109,7 +117,25 @@ int main(int argc, char* argv[])
         return 2;
     }
 
+    bool intervalOk = false;
+    const int reconnectIntervalSec = parser.value(QStringLiteral("reconnect-interval"))
+                                         .toInt(&intervalOk);
+    if (!intervalOk || reconnectIntervalSec < 1 || reconnectIntervalSec > 600) {
+        QTextStream(stderr) << QStringLiteral("error: --reconnect-interval must be 1-600 seconds\n");
+        return 2;
+    }
+    bool attemptsOk = false;
+    const int reconnectAttempts = parser.value(QStringLiteral("reconnect-attempts"))
+                                      .toInt(&attemptsOk);
+    if (!attemptsOk || reconnectAttempts < 0 || reconnectAttempts > 999) {
+        QTextStream(stderr) << QStringLiteral("error: --reconnect-attempts must be 0-999 "
+                                              "(0 = forever)\n");
+        return 2;
+    }
+
     RelayClient client;
+    client.setReconnectPolicy(!parser.isSet(QStringLiteral("no-reconnect")),
+                              reconnectIntervalSec * 1000, reconnectAttempts);
     FileService fileService(&client);
     // No GUI to answer conflict prompts: keep the CLI unattended.
     fileService.setConflictPolicy(relayer::core::ConflictPolicy::Overwrite);

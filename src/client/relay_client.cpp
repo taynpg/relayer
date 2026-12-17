@@ -23,6 +23,18 @@ RelayClient::~RelayClient()
     disconnectFromServer();
 }
 
+void RelayClient::setReconnectPolicy(bool enabled, int intervalMs, int maxAttempts)
+{
+    m_reconnectEnabled = enabled;
+    m_reconnectIntervalMs = qBound(500, intervalMs, 10 * 60 * 1000);
+    m_reconnectMaxAttempts = qBound(0, maxAttempts, 999);
+    // Disabling while a retry is pending must take effect immediately.
+    if (!enabled)
+        m_reconnectTimer.stop();
+    else if (m_reconnectTimer.isActive())
+        m_reconnectTimer.setInterval(m_reconnectIntervalMs);
+}
+
 void RelayClient::connectToServer(const QString& host, quint16 port, const QString& id,
                                   const QString& token)
 {
@@ -35,12 +47,19 @@ void RelayClient::connectToServer(const QString& host, quint16 port, const QStri
     m_token = token;
     m_lastError.clear();
     m_desiredConnection = !m_id.isEmpty();
+    m_reconnectAttempts = 0;
 
     if (!m_desiredConnection) {
         emit errorOccurred(QStringLiteral("client id must not be empty"));
         return;
     }
 
+    establishLinks();
+    emit log(QStringLiteral("connecting to %1:%2 as %3").arg(m_host, QString::number(m_port), m_id));
+}
+
+void RelayClient::establishLinks()
+{
     for (Channel channel : { Channel::Control, Channel::Data }) {
         Link& current = link(channel);
         auto* socket = new QTcpSocket(this);
@@ -67,7 +86,6 @@ void RelayClient::connectToServer(const QString& host, quint16 port, const QStri
     }
 
     m_heartbeatTimer.start();
-    emit log(QStringLiteral("connecting to %1:%2 as %3").arg(m_host, QString::number(m_port), m_id));
 }
 
 void RelayClient::disconnectFromServer()
@@ -243,6 +261,11 @@ void RelayClient::handleFrame(Channel channel, const Frame& frame)
         emit log(QStringLiteral("%1 channel registered").arg(typeName(channel)));
         if (!m_emittedConnected && isConnected()) {
             m_emittedConnected = true;
+            if (m_reconnectAttempts > 0)
+                emit log(QStringLiteral("reconnected to %1:%2 after %3 attempt(s)")
+                             .arg(m_host, QString::number(m_port))
+                             .arg(m_reconnectAttempts));
+            m_reconnectAttempts = 0;
             emit connected();
             requestPeerList();
         }
@@ -342,8 +365,34 @@ void RelayClient::onHeartbeat()
 
 void RelayClient::onReconnectTimer()
 {
-    if (m_desiredConnection)
-        connectToServer(m_host, m_port, m_id, m_token);
+    tryReconnect();
+}
+
+void RelayClient::tryReconnect()
+{
+    if (!m_desiredConnection || !m_reconnectEnabled)
+        return;
+    // Attempts are counted per outage; a successful connection resets them.
+    // maxAttempts == 0 means keep trying for as long as the user wants a
+    // connection (unattended CLI use case).
+    if (m_reconnectMaxAttempts > 0 && m_reconnectAttempts >= m_reconnectMaxAttempts) {
+        m_desiredConnection = false;
+        const QString reason = QStringLiteral("自动重连失败：已尝试 %1 次，仍未连上 %2:%3")
+                                   .arg(m_reconnectMaxAttempts)
+                                   .arg(m_host, QString::number(m_port));
+        emit errorOccurred(reason);
+        emit log(reason);
+        return;
+    }
+
+    ++m_reconnectAttempts;
+    emit log(QStringLiteral("自动重连 %1/%2 → %3:%4")
+                 .arg(m_reconnectAttempts)
+                 .arg(m_reconnectMaxAttempts > 0
+                          ? QString::number(m_reconnectMaxAttempts)
+                          : QStringLiteral("∞"))
+                 .arg(m_host, QString::number(m_port)));
+    establishLinks();
 }
 
 void RelayClient::fail(const QString& reason, bool allowReconnect)
@@ -382,8 +431,9 @@ void RelayClient::closeLinks(const QString& reason, bool allowReconnect)
     if (wasConnected)
         emit disconnected(reason);
 
-    if (allowReconnect && m_desiredConnection && !m_reconnectTimer.isActive())
-        m_reconnectTimer.start(3000);
+    if (allowReconnect && m_desiredConnection && m_reconnectEnabled
+        && !m_reconnectTimer.isActive())
+        m_reconnectTimer.start(m_reconnectIntervalMs);
 }
 
 } // namespace relayer::client

@@ -8,6 +8,7 @@
 
 #include <QApplication>
 #include <QBrush>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QColor>
 #include <QGuiApplication>
@@ -310,6 +311,15 @@ void MainWindow::loadSettings()
     m_service.setFingerprintThreshold(qMin(thresholdKb, static_cast<quint64>(1024 * 1024))
                                       * 1024);
 
+    // Auto-reconnect policy: intervals are stored in seconds for readability.
+    const bool autoReconnect = settings.value(QStringLiteral("autoReconnect"),
+                                              core::kDefaultAutoReconnect).toBool();
+    const int intervalSec = settings.value(QStringLiteral("reconnectIntervalSec"),
+                                           core::kDefaultReconnectIntervalMs / 1000).toInt();
+    const int attempts = settings.value(QStringLiteral("reconnectAttempts"),
+                                        core::kDefaultReconnectAttempts).toInt();
+    m_client.setReconnectPolicy(autoReconnect, intervalSec * 1000, attempts);
+
     // First run: generate a readable identity and persist it immediately so
     // the same id is reused on later launches (same pattern as relayFile's
     // BaseConfig::getCurrentName()).
@@ -432,10 +442,37 @@ void MainWindow::showSettings()
         "以发起方设置为准，随任务发给对方，两端校验方式始终一致。"));
     thresholdSpin->setValue(static_cast<int>(m_service.fingerprintThreshold() / 1024));
 
+    auto* reconnectCheck = new QCheckBox(QStringLiteral("断线后自动重连"), &dialog);
+    reconnectCheck->setChecked(m_client.reconnectEnabled());
+    reconnectCheck->setToolTip(QStringLiteral(
+        "服务器重启或链路中断后自动重连；无人值守时建议开启。\n"
+        "关闭后需手动点「连接」。"));
+
+    auto* intervalSpin = new QSpinBox(&dialog);
+    intervalSpin->setRange(1, 600);
+    intervalSpin->setSuffix(QStringLiteral(" 秒"));
+    intervalSpin->setValue(qBound(1, m_client.reconnectIntervalMs() / 1000, 600));
+    intervalSpin->setToolTip(QStringLiteral("每次重连尝试之间的等待时间"));
+
+    auto* attemptsSpin = new QSpinBox(&dialog);
+    attemptsSpin->setRange(0, 999);
+    attemptsSpin->setSpecialValueText(QStringLiteral("无限"));
+    attemptsSpin->setValue(m_client.reconnectMaxAttempts());
+    attemptsSpin->setToolTip(QStringLiteral(
+        "连续失败多少次后停止重连；0 表示一直重试。成功连接后计数清零。"));
+
+    auto* reconnectRow = new QHBoxLayout();
+    reconnectRow->addWidget(reconnectCheck);
+    reconnectRow->addWidget(new QLabel(QStringLiteral("间隔"), &dialog));
+    reconnectRow->addWidget(intervalSpin);
+    reconnectRow->addWidget(new QLabel(QStringLiteral("次数"), &dialog));
+    reconnectRow->addWidget(attemptsSpin);
+
     auto* form = new QFormLayout();
     form->addRow(QStringLiteral("本机 ID"), idRow);
     form->addRow(QStringLiteral("同名策略"), policyCombo);
     form->addRow(QStringLiteral("精检大小上限"), thresholdSpin);
+    form->addRow(QStringLiteral("自动重连"), reconnectRow);
     form->addRow(QStringLiteral("说明"), new QLabel(
         QStringLiteral("首次启动自动生成 ID；询问时逐项弹窗，可用粗校验结果判断是否覆盖。"),
         &dialog));
@@ -462,10 +499,17 @@ void MainWindow::showSettings()
         m_service.setConflictPolicy(policy);
         const quint64 thresholdKb = static_cast<quint64>(thresholdSpin->value());
         m_service.setFingerprintThreshold(thresholdKb * 1024);
+        const bool autoReconnect = reconnectCheck->isChecked();
+        const int intervalSec = intervalSpin->value();
+        const int attempts = attemptsSpin->value();
+        m_client.setReconnectPolicy(autoReconnect, intervalSec * 1000, attempts);
         QSettings settings(core::configFilePath(), QSettings::IniFormat);
         settings.setValue(QStringLiteral("id"), m_clientId);
         settings.setValue(QStringLiteral("conflictPolicy"), static_cast<int>(policy));
         settings.setValue(QStringLiteral("fingerprintThresholdKb"), thresholdKb);
+        settings.setValue(QStringLiteral("autoReconnect"), autoReconnect);
+        settings.setValue(QStringLiteral("reconnectIntervalSec"), intervalSec);
+        settings.setValue(QStringLiteral("reconnectAttempts"), attempts);
         settings.sync();
         dialog.accept();
     });

@@ -87,6 +87,8 @@ python Script/PackBuild.py --release --pack --yes
 
 `--id` 省略时会自动生成临时 ID。
 
+断线自动重连：服务器重启或链路中断后会按配置自动重连；GUI 在「设置」中勾选「断线后自动重连」并设置间隔（秒）与次数，`0` 表示一直重试，成功连接后计数清零。CLI 用 `--no-reconnect`、`--reconnect-interval`（1–600 秒）、`--reconnect-attempts`（0–999，0 表示无限）配置，适合无人值守场景。
+
 ## 目录结构
 
 ```

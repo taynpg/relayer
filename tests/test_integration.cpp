@@ -22,11 +22,31 @@
 #include <QTableWidget>
 #include <QTimer>
 #include <QTemporaryDir>
+#include <QTcpServer>
+#include <QTcpSocket>
 
 using namespace relayer::client;
 using namespace relayer::core;
 using namespace relayer::server;
 using relayer::gui::TransferDialog;
+
+namespace {
+// Accepts a connection and immediately drops it. Unlike connecting to a port
+// nobody listens on (which can hang in ConnectingState on Windows), this
+// gives the client a prompt disconnect so a bounded retry loop terminates
+// quickly and deterministically.
+class InstantCloseServer : public QTcpServer
+{
+protected:
+    void incomingConnection(qintptr descriptor) override
+    {
+        auto* socket = new QTcpSocket(this);
+        socket->setSocketDescriptor(descriptor);
+        socket->close();
+        socket->deleteLater();
+    }
+};
+} // namespace
 
 class TestIntegration : public QObject
 {
@@ -72,6 +92,9 @@ private slots:
     void roughCheckIgnoresStaleSizeSnapshot();
     void fastCompletedFileShowsSpeedFloor();
     void selfTransferRejectsSamePath();
+    void reconnectPolicyConfiguredAndBounded();
+    void reconnectStopsAfterMaxAttempts();
+    void serverRestartReconnectsAutomatically();
     void benchmarkLoopbackThroughput();
 
 private:
@@ -1915,6 +1938,95 @@ void TestIntegration::selfTransferRejectsSamePath()
     QVERIFY(waitFor(peerConnected));
     QVERIFY(!service.pushFiles(QStringLiteral("other-guard"), { filePath }, dir.path()).isNull());
     QCOMPARE(rejected.count(), 4);
+}
+
+void TestIntegration::reconnectPolicyConfiguredAndBounded()
+{
+    RelayClient client;
+    QCOMPARE(client.reconnectEnabled(), kDefaultAutoReconnect);
+    QCOMPARE(client.reconnectIntervalMs(), kDefaultReconnectIntervalMs);
+    QCOMPARE(client.reconnectMaxAttempts(), kDefaultReconnectAttempts);
+    QCOMPARE(client.reconnectAttempts(), 0);
+
+    client.setReconnectPolicy(false, 8000, 5);
+    QVERIFY(!client.reconnectEnabled());
+    QCOMPARE(client.reconnectIntervalMs(), 8000);
+    QCOMPARE(client.reconnectMaxAttempts(), 5);
+
+    // Out-of-range values are clamped: interval 500ms..600s, attempts 0..999.
+    client.setReconnectPolicy(true, 1, -3);
+    QVERIFY(client.reconnectEnabled());
+    QCOMPARE(client.reconnectIntervalMs(), 500);
+    QCOMPARE(client.reconnectMaxAttempts(), 0);
+    client.setReconnectPolicy(true, 10 * 60 * 1000 + 1, 5000);
+    QCOMPARE(client.reconnectIntervalMs(), 10 * 60 * 1000);
+    QCOMPARE(client.reconnectMaxAttempts(), 999);
+}
+
+void TestIntegration::reconnectStopsAfterMaxAttempts()
+{
+    // Connect once to a real server, then replace it with a socket that drops
+    // every connection immediately. Each retry therefore finishes promptly
+    // instead of hanging in ConnectingState on an unlistened Windows port.
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+    const quint16 port = server.serverPort();
+
+    RelayClient client;
+    client.setReconnectPolicy(true, 60, 2);
+    QSignalSpy connected(&client, &RelayClient::connected);
+    QSignalSpy errors(&client, &RelayClient::errorOccurred);
+    client.connectToServer(QStringLiteral("127.0.0.1"), port,
+                           QStringLiteral("retry-limit"), QString());
+    QVERIFY(waitFor(connected));
+    server.stop();
+
+    InstantCloseServer closer;
+    QVERIFY(closer.listen(QHostAddress::LocalHost, port));
+
+    QVERIFY(waitUntil([&]() {
+        for (const QList<QVariant>& args : errors) {
+            if (args.value(0).toString().contains(QStringLiteral("已尝试 2 次")))
+                return true;
+        }
+        return false;
+    }, 8000));
+
+    QCOMPARE(client.reconnectAttempts(), 2);
+    const int errorCount = errors.count();
+    QTest::qWait(300);
+    QCOMPARE(errors.count(), errorCount); // no further attempts after the cap
+}
+
+void TestIntegration::serverRestartReconnectsAutomatically()
+{
+    QString error;
+    quint16 port = 0;
+    {
+        RelayServer server;
+        QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+        port = server.serverPort();
+        QVERIFY(port > 0);
+
+        RelayClient client;
+        client.setReconnectPolicy(true, 80, 0);
+        QSignalSpy connected(&client, &RelayClient::connected);
+        QSignalSpy disconnected(&client, &RelayClient::disconnected);
+        client.connectToServer(QStringLiteral("127.0.0.1"), port,
+                               QStringLiteral("reconnect-test"), QString());
+        QVERIFY(waitFor(connected));
+        QCOMPARE(connected.count(), 1);
+
+        server.stop();
+        QVERIFY(waitFor(disconnected));
+
+        // Bring the server back on the same port while the client is retrying.
+        RelayServer restarted;
+        QVERIFY2(restarted.start(QHostAddress::LocalHost, port, &error), qPrintable(error));
+        QVERIFY(waitUntil([&]() { return connected.count() >= 2; }, 10000));
+        QVERIFY(client.isConnected());
+    }
 }
 
 void TestIntegration::benchmarkLoopbackThroughput()

@@ -28,6 +28,11 @@ inline constexpr quint32 kMaxStringBytes = 4096;
 inline constexpr quint16 kDefaultPort = 9868;
 inline constexpr int kHeartbeatIntervalMs = 15'000;
 inline constexpr int kConnectionTimeoutMs = 45'000;
+// Auto-reconnect after the server drops (e.g. an unattended relayd restart).
+// 0 attempts means "retry forever"; a successful connection resets the count.
+inline constexpr bool kDefaultAutoReconnect = true;
+inline constexpr int kDefaultReconnectIntervalMs = 3000;
+inline constexpr int kDefaultReconnectAttempts = 0;
 // Chunk size: 512 KiB keeps relay frames well under the 64 MiB payload cap
 // while bounding per-transfer memory. The zero-copy path makes chunk size a
 // throughput non-issue (512 KiB / 1 MiB / 4 MiB all saturate loopback), so a
