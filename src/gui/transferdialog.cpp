@@ -202,6 +202,14 @@ void TransferDialog::setFileRow(const QString& relativePath, int status,
                 const double seconds = std::max<qint64>(1, speed.timer.elapsed()) / 1000.0;
                 average = formatSpeed(fileDone / seconds);
             }
+            // A tiny file can finish before a single progress tick starts the
+            // timer, so no sample exists. Show a fixed floor instead of "—",
+            // which is reserved for failed/cancelled transfers. This keeps a
+            // successful fast file distinguishable from a failed one.
+            if (average == QStringLiteral("—"))
+                average = QStringLiteral("1 KB/s");
+            if (instant == QStringLiteral("—"))
+                instant = average;
             break;
         case core::TransferFileStatus::Skipped:
             text = QStringLiteral("跳过");

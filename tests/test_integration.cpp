@@ -69,6 +69,8 @@ private slots:
     void abandonDuringCheckStopsBatch();
     void peerStopsProbingOnAbandon();
     void checkWaitDialogSignalsAbandon();
+    void roughCheckIgnoresStaleSizeSnapshot();
+    void fastCompletedFileShowsSpeedFloor();
     void benchmarkLoopbackThroughput();
 
 private:
@@ -1779,6 +1781,72 @@ void TestIntegration::checkWaitDialogSignalsAbandon()
     another.close(); // user closes the window => abandon
     QCOMPARE(anotherAbandoned.count(), 1);
     QCOMPARE(anotherAbandoned.at(0).at(0).toUuid(), id);
+}
+
+void TestIntegration::roughCheckIgnoresStaleSizeSnapshot()
+{
+    // Regression: the fingerprint digest already folds in the real file size,
+    // but sameRough() used to also require incomingSize == localSize. Those two
+    // sizes came from different sources (selection snapshot vs live stat), so a
+    // file changed after listing produced identical fingerprints yet a false
+    // "不一致". The verdict must depend on the fingerprint alone.
+    using relayer::client::ConflictItem;
+    ConflictItem item;
+    item.relativePath = QStringLiteral("same.bin");
+    item.fingerprintMode = FingerprintMode::Samples;
+    item.incomingFingerprint = item.localFingerprint = QStringLiteral("deadbeef");
+    item.incomingSize = 1024; // stale snapshot
+    item.localSize = 2048;    // live stat
+    QVERIFY(item.sameRough());
+
+    // The shared helper used by the single prompt / compare dialog behaves the
+    // same, and still refuses empty digests.
+    QVERIFY(fingerprintsMatch(QStringLiteral("aa"), QStringLiteral("aa")));
+    QVERIFY(!fingerprintsMatch(QString(), QStringLiteral("aa")));
+    QVERIFY(!fingerprintsMatch(QStringLiteral("aa"), QStringLiteral("bb")));
+
+    // quickCheckMatches honours the mode the incoming digest was built with;
+    // defaulting to Samples used to reject a FullHash digest for a small file.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("small.bin");
+    const QByteArray payload("0123456789ABCDEF");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(payload), payload.size());
+    file.close();
+
+    const QString fullHash = quickFingerprint(path, nullptr, FingerprintMode::FullHash);
+    QVERIFY(quickCheckMatches(path, fullHash, payload.size(), FingerprintMode::FullHash));
+    QVERIFY(!quickCheckMatches(path, fullHash, payload.size(), FingerprintMode::Samples));
+}
+
+void TestIntegration::fastCompletedFileShowsSpeedFloor()
+{
+    // A file that finishes before the first progress tick has no speed sample;
+    // a completed row must show a fixed floor, not the em-dash that means
+    // failed/cancelled.
+    TransferDialog dialog(QUuid::createUuid(), QStringLiteral("peer"), false);
+    TransferOffer offer;
+    offer.entries = { { QStringLiteral("/src/tiny.bin"), QStringLiteral("tiny.bin"),
+                        false, 12, {} } };
+    dialog.setSummary(offer);
+    auto* table = dialog.findChild<QTableWidget*>();
+    QVERIFY(table);
+
+    const int done = static_cast<int>(TransferFileStatus::Done);
+    dialog.updateFileState(QStringLiteral("tiny.bin"), done, 12, 12);
+    QCOMPARE(table->item(0, 3)->text(), QStringLiteral("1 KB/s")); // average
+    QCOMPARE(table->item(0, 4)->text(), QStringLiteral("1 KB/s")); // instant
+
+    // A failed row keeps the dash, preserving the success/failure distinction.
+    TransferDialog failedDialog(QUuid::createUuid(), QStringLiteral("peer"), false);
+    failedDialog.setSummary(offer);
+    auto* failedTable = failedDialog.findChild<QTableWidget*>();
+    QVERIFY(failedTable);
+    failedDialog.updateFileState(QStringLiteral("tiny.bin"),
+                                 static_cast<int>(TransferFileStatus::Failed), 0, 12);
+    QCOMPARE(failedTable->item(0, 3)->text(), QStringLiteral("—"));
 }
 
 void TestIntegration::benchmarkLoopbackThroughput()

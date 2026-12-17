@@ -32,9 +32,21 @@ FingerprintMode fingerprintModeForSize(quint64 size, quint64 threshold);
 QString quickFingerprint(const QString& path, quint64* size = nullptr,
                          FingerprintMode mode = FingerprintMode::Samples);
 
-// 两个文件是否"粗判一致"：任一侧算不出指纹或大小不同时一律按不一致处理，
-// 宁可多问一次，也不替用户判定"一样，覆盖也没关系"。
+// 两个指纹是否"粗判一致"。指纹摘要内部已经把文件真实大小（le64(total)）
+// 一起做了哈希，所以指纹相等即表示大小和采样/全量内容都相等。判定必须只以
+// 指纹为准：不要额外比较从目录快照带来的 size，那个值可能陈旧（文件在列目录
+// 后被改动），会让内容相同的文件被误判成不一致。
+inline bool fingerprintsMatch(const QString& incomingFingerprint,
+                              const QString& localFingerprint)
+{
+    return !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()
+            && incomingFingerprint == localFingerprint;
+}
+
+// 本地文件是否与"给定指纹 + 给定大小"匹配。调用方要保证 incomingSize 是
+// 准确的期望值（测试/校验用途）；生产传输判定请用 fingerprintsMatch()。
 bool quickCheckMatches(const QString& localPath, const QString& incomingFingerprint,
-                       quint64 incomingSize);
+                       quint64 incomingSize,
+                       FingerprintMode mode = FingerprintMode::Samples);
 
 } // namespace relayer::core

@@ -35,12 +35,15 @@ void stampFingerprintMode(TransferEntry& entry, quint64 threshold)
 }
 
 // Compute one entry's fingerprint. Split from mode selection so a large batch
-// can be hashed across event-loop frames without blocking the GUI.
+// can be hashed across event-loop frames without blocking the GUI. The size is
+// written back from the file actually hashed: the listing snapshot may be
+// stale if the source changed after the user selected it, and the fingerprint
+// digest already folds in that same size, so keeping them in sync matters.
 void fillFingerprint(TransferEntry& entry)
 {
     if (entry.isDir || entry.sourcePath.isEmpty())
         return;
-    entry.fingerprint = quickFingerprint(entry.sourcePath, nullptr, entry.fingerprintMode);
+    entry.fingerprint = quickFingerprint(entry.sourcePath, &entry.size, entry.fingerprintMode);
 }
 
 quint64 totalSizeOf(const QList<TransferEntry>& entries)

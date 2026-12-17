@@ -773,10 +773,11 @@ void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
                                   const QString& incomingFingerprint, quint64 incomingSize,
                                   const QString& localFingerprint, quint64 localSize)
 {
-    // Rough check only: size + distributed samples. A mismatch may be a false
-    // alarm, but a match is never treated as permission to overwrite silently.
-    const bool same = !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()
-            && incomingFingerprint == localFingerprint && incomingSize == localSize;
+    // Rough check only: the fingerprint already folds in the real file size.
+    // Compare fingerprints alone -- incomingSize is a stale selection snapshot
+    // while localSize is a live stat, so equality here would mislabel identical
+    // files. A mismatch may be a false alarm; a match never silently overwrites.
+    const bool same = fingerprintsMatch(incomingFingerprint, localFingerprint);
     QMessageBox box(this);
     box.setIcon(QMessageBox::Question);
     box.setWindowTitle(QStringLiteral("目标已存在"));
@@ -955,8 +956,10 @@ void MainWindow::showRoughCheckResult(const QUuid& compareId)
 {
     const RoughCompare compare = m_roughCompares.value(compareId);
     const bool failed = !compare.localError.isEmpty() || !compare.peerError.isEmpty();
-    const bool same = !failed && compare.localSize == compare.peerSize
-            && compare.localFingerprint == compare.peerFingerprint;
+    // The fingerprint digest already includes the real file size. Comparing
+    // sizes again is redundant and caused false "不一致" for identical files.
+    const bool same = !failed
+            && fingerprintsMatch(compare.localFingerprint, compare.peerFingerprint);
     const QString modeText = compare.mode == core::FingerprintMode::FullHash
             ? QStringLiteral("全文件 SHA256 精检")
             : QStringLiteral("10 点分布式采样（每点 4 KiB）");

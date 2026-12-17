@@ -31,12 +31,15 @@ struct ConflictItem {
     // user knows whether this was an exact hash or a sampled comparison.
     core::FingerprintMode fingerprintMode = core::FingerprintMode::Samples;
 
-    // Rough check: size + a fingerprint computed in fingerprintMode. A match
-    // is never permission to overwrite silently; a mismatch may be a false alarm.
+    // Rough check: a fingerprint computed in fingerprintMode, which already
+    // folds in the real file size. Compare fingerprints only -- incomingSize
+    // comes from a selection snapshot and localSize from a live stat, so
+    // requiring them to match mislabels identical files as different when the
+    // source changed after it was listed. A match is never permission to
+    // overwrite silently; a mismatch may be a false alarm.
     bool sameRough() const
     {
-        return !incomingFingerprint.isEmpty() && !localFingerprint.isEmpty()
-                && incomingFingerprint == localFingerprint && incomingSize == localSize;
+        return core::fingerprintsMatch(incomingFingerprint, localFingerprint);
     }
 };
 

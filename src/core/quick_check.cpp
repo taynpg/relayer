@@ -99,14 +99,16 @@ QString quickFingerprint(const QString& path, quint64* size, FingerprintMode mod
 }
 
 bool quickCheckMatches(const QString& localPath, const QString& incomingFingerprint,
-                       quint64 incomingSize)
+                       quint64 incomingSize, FingerprintMode mode)
 {
     if (incomingFingerprint.isEmpty())
         return false;
     quint64 localSize = 0;
-    const QString localFingerprint = quickFingerprint(localPath, &localSize);
-    return !localFingerprint.isEmpty() && localSize == incomingSize
-            && localFingerprint == incomingFingerprint;
+    // Use the same mode the incoming fingerprint was built with; defaulting to
+    // Samples here used to reject a FullHash fingerprint for a small file.
+    const QString localFingerprint = quickFingerprint(localPath, &localSize, mode);
+    return fingerprintsMatch(incomingFingerprint, localFingerprint)
+            && localSize == incomingSize;
 }
 
 } // namespace relayer::core
