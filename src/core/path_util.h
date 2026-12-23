@@ -6,6 +6,9 @@ namespace relayer::core {
 
 QString fileNamePart(const QString& path);
 QString parentPathPart(const QString& path);
+// True for paths with no parent to climb to: POSIX "/", Windows drive roots
+// ("C:/", "D:\\") and UNC share roots ("//server/share").
+bool isRootPath(const QString& path);
 QString joinPath(const QString& dir, const QString& name);
 
 // Home directory plus every drive on this machine (on Windows QDir::drives()

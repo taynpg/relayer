@@ -34,6 +34,24 @@ QString parentPathPart(const QString& path)
     return trimmed.left(slash);
 }
 
+bool isRootPath(const QString& path)
+{
+    QString trimmed = path;
+    trimmed.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (trimmed.endsWith(QLatin1Char('/')))
+        trimmed.chop(1);
+    if (trimmed.isEmpty())
+        return true; // "/" or a path with only separators
+    // Windows drive root ("C:/", "D:\\"); a bare "C:" is drive-relative, not
+    // a parent directory either, so treat it as the top of that drive.
+    if (trimmed.size() == 2 && trimmed.at(1) == QLatin1Char(':'))
+        return true;
+    // UNC share root: "//server/share".
+    if (trimmed.startsWith(QStringLiteral("//")))
+        return trimmed.mid(2).count(QLatin1Char('/')) <= 1;
+    return false;
+}
+
 QString joinPath(const QString& dir, const QString& name)
 {
     if (dir.isEmpty())

@@ -426,15 +426,14 @@ void FileBrowserWidget::goHome()
 
 void FileBrowserWidget::goUp()
 {
-    if (m_currentPath.isEmpty())
-        return;
+    if (m_currentPath.isEmpty() || core::isRootPath(m_currentPath))
+        return; // Already at a root ("/", "D:/", "//server/share"): stay put.
     // Pure string manipulation: a remote Windows path ("C:/Users/xxx") must
-    // not be reinterpreted through the local QDir on a Linux client.
+    // not be reinterpreted through the local QDir on a Linux client, and a
+    // parent is never a fallback to another drive or to the home directory.
     const QString parent = core::parentPathPart(m_currentPath);
     if (!parent.isEmpty())
         navigateTo(parent);
-    else
-        navigateTo(m_mode == Mode::Local ? QDir::rootPath() : QString());
 }
 
 void FileBrowserWidget::clear()

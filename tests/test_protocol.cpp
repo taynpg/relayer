@@ -496,6 +496,16 @@ void TestProtocol::mappingPathsResolveName()
              QStringLiteral("D:\\"));
     QCOMPARE(parentPathPart(QStringLiteral("/xx.txt")),
              QStringLiteral("/"));
+    // Roots have no parent: "上一级" must stay on D:/ or /, never jump to
+    // another drive or to the home directory.
+    QVERIFY(isRootPath(QStringLiteral("D:/")));
+    QVERIFY(isRootPath(QStringLiteral("D:\\")));
+    QVERIFY(isRootPath(QStringLiteral("D:")));
+    QVERIFY(isRootPath(QStringLiteral("/")));
+    QVERIFY(isRootPath(QStringLiteral("//server/share")));
+    QVERIFY(!isRootPath(QStringLiteral("D:/Users")));
+    QVERIFY(!isRootPath(QStringLiteral("/home")));
+    QVERIFY(!isRootPath(QStringLiteral("//server/share/dir")));
     QCOMPARE(joinPath(QStringLiteral("D:/data/"), QStringLiteral("report.txt")),
              QStringLiteral("D:/data/report.txt"));
 
