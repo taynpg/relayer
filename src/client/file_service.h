@@ -210,6 +210,7 @@ private:
         QFile* file = nullptr;
         QFile* sourceFile = nullptr; // source side of a local copy
         QString currentRelativePath;
+        QString currentOutputPath; // receiver's resolved output path (after rename)
 
         // Precheck (before any FileData): the initiator resolves every
         // existing target, then puts one decision per entry into FileOffer.

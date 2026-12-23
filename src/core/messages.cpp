@@ -166,6 +166,19 @@ bool readStringList(QDataStream& in, QStringList* out)
     return in.status() == QDataStream::Ok;
 }
 
+// Optional trailing permission field: older peers omit it, so an absent field
+// simply means "unknown" instead of failing the decode of the whole message.
+quint32 readOptionalPermissions(QDataStream& in)
+{
+    if (in.status() != QDataStream::Ok || in.atEnd())
+        return 0;
+    quint32 bits = 0;
+    in >> bits;
+    if (in.status() != QDataStream::Ok)
+        return 0;
+    return bits & 0777u;
+}
+
 } // namespace
 
 QString errorText(ErrorCode code)
@@ -457,7 +470,8 @@ QByteArray encode(const FileEntry& value)
     Writer stream(&bytes);
     if (!writeString(stream.out, value.name))
         return {};
-    stream.out << value.isDir << value.size << value.modifiedMs;
+    stream.out << value.isDir << value.size << value.modifiedMs
+               << (value.permissions & 0777u);
     return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
 }
 
@@ -469,6 +483,7 @@ bool decode(const QByteArray& bytes, FileEntry* out)
     if (!readString(stream.in, &out->name))
         return false;
     stream.in >> out->isDir >> out->size >> out->modifiedMs;
+    out->permissions = readOptionalPermissions(stream.in);
     return stream.in.status() == QDataStream::Ok;
 }
 
@@ -627,7 +642,8 @@ QByteArray encode(const TransferEntry& value)
         || !writeString(stream.out, value.fingerprint))
         return {};
     stream.out << value.isDir << value.size
-               << static_cast<quint8>(value.fingerprintMode);
+               << static_cast<quint8>(value.fingerprintMode)
+               << (value.permissions & 0777u);
     return stream.out.status() == QDataStream::Ok ? bytes : QByteArray {};
 }
 
@@ -645,6 +661,7 @@ bool decode(const QByteArray& bytes, TransferEntry* out)
     out->fingerprintMode = mode == static_cast<quint8>(FingerprintMode::FullHash)
             ? FingerprintMode::FullHash
             : FingerprintMode::Samples;
+    out->permissions = readOptionalPermissions(stream.in);
     return stream.in.status() == QDataStream::Ok;
 }
 

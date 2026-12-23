@@ -1,5 +1,6 @@
 #include "file_service.h"
 
+#include "layer_archive.h"
 #include "path_util.h"
 #include "protocol.h"
 #include "quick_check.h"
@@ -238,6 +239,7 @@ FileEntry FileService::localEntry(const QString& path, bool* ok)
     entry.isDir = info.isDir();
     entry.size = info.isDir() ? 0 : static_cast<quint64>(info.size());
     entry.modifiedMs = info.exists() ? info.lastModified().toMSecsSinceEpoch() : 0;
+    entry.permissions = info.exists() ? core::filePermissions(info, info.isDir()) : 0;
     return entry;
 }
 
@@ -251,11 +253,13 @@ QList<TransferEntry> FileService::expandLocalPaths(const QStringList& paths)
 
         if (!info.isDir()) {
             result.append({ info.absoluteFilePath(), info.fileName(), false,
-                            static_cast<quint64>(info.size()), {} });
+                            static_cast<quint64>(info.size()), {}, {},
+                            core::filePermissions(info, false) });
             continue;
         }
 
-        result.append({ info.absoluteFilePath(), info.fileName(), true, 0, {} });
+        result.append({ info.absoluteFilePath(), info.fileName(), true, 0, {}, {},
+                        core::filePermissions(info, true) });
         QDirIterator iterator(info.absoluteFilePath(),
                               QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable,
                               QDirIterator::Subdirectories);
@@ -265,7 +269,8 @@ QList<TransferEntry> FileService::expandLocalPaths(const QStringList& paths)
             const QString relative = info.fileName() + QStringLiteral("/")
                     + QDir(info.absoluteFilePath()).relativeFilePath(child.absoluteFilePath());
             result.append({ child.absoluteFilePath(), relative, child.isDir(),
-                            child.isDir() ? 0 : static_cast<quint64>(child.size()), {} });
+                            child.isDir() ? 0 : static_cast<quint64>(child.size()), {}, {},
+                            core::filePermissions(child, child.isDir()) });
         }
     }
 
@@ -1482,6 +1487,7 @@ bool FileService::prepareOutputFile(TransferState& state, const QString& relativ
     }
     state.file = file;
     state.currentRelativePath = relativePath;
+    state.currentOutputPath = finalTarget;
     return true;
 }
 
@@ -1489,9 +1495,18 @@ void FileService::createDirectories(const TransferState& state)
 {
     if (state.targetDir.isEmpty())
         return;
+    // Create every directory first, then apply modes: a read-only parent
+    // applied early would block creating its own children.
     for (const TransferEntry& entry : state.entries) {
         if (entry.isDir)
             QDir().mkpath(QDir(state.targetDir).filePath(entry.relativePath));
+    }
+    for (const TransferEntry& entry : state.entries) {
+        if (!entry.isDir || entry.permissions == 0)
+            continue;
+        const QString path = QDir(state.targetDir).filePath(entry.relativePath);
+        if (QFileInfo(path).isDir())
+            core::applyFilePermissions(path, entry.permissions, true);
     }
 }
 
@@ -1761,10 +1776,25 @@ void FileService::closeFile(TransferState& state)
     }
     if (!state.file)
         return;
+    const QString outputPath = state.currentOutputPath;
+    const QString relativePath = state.currentRelativePath;
     state.file->flush();
     state.file->close();
     delete state.file;
     state.file = nullptr;
+    state.currentOutputPath.clear();
+
+    // Apply source permissions only after the last chunk is flushed and the
+    // handle is closed: a read-only mode set earlier could block writes on
+    // some platforms. Unknown (0) leaves the OS default untouched.
+    if (state.weAreSender || outputPath.isEmpty())
+        return;
+    for (const TransferEntry& entry : state.entries) {
+        if (entry.relativePath == relativePath) {
+            core::applyFilePermissions(outputPath, entry.permissions, false);
+            break;
+        }
+    }
 }
 
 void FileService::emitProgress(TransferState& state)

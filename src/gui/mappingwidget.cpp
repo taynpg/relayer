@@ -322,7 +322,8 @@ private:
             const QString relative = m_currentPrefix.isEmpty()
                     ? entry.name
                     : m_currentPrefix + QStringLiteral("/") + entry.name;
-            m_entries.append({ childPath, relative, entry.isDir, entry.size, {} });
+            m_entries.append({ childPath, relative, entry.isDir, entry.size, {}, {},
+                               entry.permissions });
             if (entry.isDir)
                 m_queue.append({ childPath, relative });
         }

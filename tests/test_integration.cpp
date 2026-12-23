@@ -21,6 +21,7 @@
 #include <QAbstractButton>
 #include <QMessageBox>
 #include <QProgressBar>
+#include <QProcess>
 #include <QPushButton>
 #include <QSet>
 #include <QTableWidget>
@@ -28,6 +29,10 @@
 #include <QTemporaryDir>
 #include <QTcpServer>
 #include <QTcpSocket>
+
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#endif
 
 using namespace relayer::client;
 using namespace relayer::core;
@@ -117,6 +122,7 @@ private slots:
     void reconnectPolicyConfiguredAndBounded();
     void reconnectStopsAfterMaxAttempts();
     void connectWatchdogAdvancesRetryWhenHandshakeStalls();
+    void transferPreservesUnixPermissions();
     void layerPackAndExtractViaTaskService();
     void layerMultiSourceAndCustomNameViaTaskService();
     void serverRestartReconnectsAutomatically();
@@ -2065,6 +2071,96 @@ void TestIntegration::connectWatchdogAdvancesRetryWhenHandshakeStalls()
             sawTimeout = true;
     }
     QVERIFY(sawTimeout);
+}
+
+void TestIntegration::transferPreservesUnixPermissions()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("A"), {});
+    b.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("B"), {});
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir sourceA;
+    QTemporaryDir targetB;
+    QTemporaryDir sourceB;
+    QTemporaryDir targetA;
+    QVERIFY(sourceA.isValid() && targetB.isValid() && sourceB.isValid() && targetA.isValid());
+
+    const auto writeScript = [](const QString& path) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        const QByteArray script = "#!/bin/sh\necho ok\n";
+        return file.write(script) == script.size();
+    };
+    const QString exeA = sourceA.path() + QStringLiteral("/a.out");
+    const QString dirA = sourceA.path() + QStringLiteral("/scripts");
+    QVERIFY(writeScript(exeA));
+    QVERIFY(QDir().mkpath(dirA));
+#ifdef Q_OS_UNIX
+    QCOMPARE(::chmod(qPrintable(exeA), 0755), 0);
+    QCOMPARE(::chmod(qPrintable(dirA), 0750), 0);
+#endif
+
+    // Push: A -> B preserves both the executable bit and directory mode.
+    QSignalSpy pushed(&fsA, &FileService::transferFinished);
+    QSignalSpy received(&fsB, &FileService::transferFinished);
+    fsA.pushFiles(QStringLiteral("B"), { exeA, dirA }, targetB.path(),
+                  ConflictPolicy::Overwrite);
+    QVERIFY(waitFor(pushed));
+    QVERIFY2(pushed.at(0).at(1).toBool(), qPrintable(pushed.at(0).at(2).toString()));
+    QVERIFY(waitFor(received));
+    QVERIFY2(received.at(0).at(1).toBool(), qPrintable(received.at(0).at(2).toString()));
+    const QString receivedExe = targetB.path() + QStringLiteral("/a.out");
+    QVERIFY(QFileInfo(receivedExe).exists());
+#ifdef Q_OS_UNIX
+    QCOMPARE(filePermissions(QFileInfo(receivedExe), false), quint32(0755));
+    QCOMPARE(filePermissions(QFileInfo(targetB.path() + QStringLiteral("/scripts")), true),
+             quint32(0750));
+    QProcess process;
+    process.start(receivedExe);
+    QVERIFY(process.waitForFinished(5000));
+    QCOMPARE(process.exitCode(), 0);
+    QCOMPARE(process.readAllStandardOutput().trimmed(), QByteArray("ok"));
+#endif
+
+    // Pull: B -> A also carries the source permissions on the offer.
+    const QString exeB = sourceB.path() + QStringLiteral("/tool");
+    QVERIFY(writeScript(exeB));
+#ifdef Q_OS_UNIX
+    QCOMPARE(::chmod(qPrintable(exeB), 0700), 0);
+#endif
+    const QFileInfo infoB(exeB);
+    QSignalSpy pulled(&fsA, &FileService::transferFinished);
+    QSignalSpy sent(&fsB, &FileService::transferFinished);
+    fsA.pullFiles(QStringLiteral("B"),
+                  { { exeB, QStringLiteral("tool"), false,
+                      static_cast<quint64>(infoB.size()), {}, {} } },
+                  targetA.path(), ConflictPolicy::Overwrite);
+    QVERIFY(waitFor(pulled));
+    QVERIFY2(pulled.at(0).at(1).toBool(), qPrintable(pulled.at(0).at(2).toString()));
+    QVERIFY(waitFor(sent));
+    const QString pulledExe = targetA.path() + QStringLiteral("/tool");
+    QVERIFY(QFileInfo(pulledExe).exists());
+#ifdef Q_OS_UNIX
+    QCOMPARE(filePermissions(QFileInfo(pulledExe), false), quint32(0700));
+#endif
+
+    a.disconnectFromServer();
+    b.disconnectFromServer();
 }
 
 void TestIntegration::layerPackAndExtractViaTaskService()

@@ -560,3 +560,19 @@ LayerResult relayer::core::unpackLayer(const QString& archivePath,
     result.outputPath = targetRoot;
     return result;
 }
+
+namespace relayer::core {
+
+quint32 filePermissions(const QFileInfo& info, bool isDir)
+{
+    return permissionBits(info, isDir, false) & 0777u;
+}
+
+void applyFilePermissions(const QString& path, quint32 bits, bool isDir)
+{
+    if (bits == 0)
+        return;
+    applyPermissions(path, bits & 0777u, isDir ? 1 : 0);
+}
+
+} // namespace relayer::core

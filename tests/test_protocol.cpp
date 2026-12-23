@@ -248,8 +248,8 @@ void TestProtocol::fileMessagesRoundTrip()
     QCOMPARE(decodedListReq.path, listReq.path);
     QCOMPARE(decodedListReq.filter, listReq.filter);
 
-    FileEntry file { QStringLiteral("报告.txt"), false, 12345, 1700000000000LL };
-    FileEntry dir { QStringLiteral("子目录"), true, 0, 1700000000001LL };
+    FileEntry file { QStringLiteral("报告.txt"), false, 12345, 1700000000000LL, 0751u };
+    FileEntry dir { QStringLiteral("子目录"), true, 0, 1700000000001LL, 0755u };
     ListDirResponse listResp { true, {}, listReq.path, { file, dir }, QStringLiteral("C:/Users/test") };
     ListDirResponse decodedListResp;
     QVERIFY(msg::decode(msg::encode(listResp), &decodedListResp));
@@ -257,7 +257,15 @@ void TestProtocol::fileMessagesRoundTrip()
     QCOMPARE(decodedListResp.entries.size(), 2);
     QCOMPARE(decodedListResp.entries.at(0).name, file.name);
     QCOMPARE(decodedListResp.entries.at(0).size, quint64(12345));
+    QCOMPARE(decodedListResp.entries.at(0).permissions, quint32(0751));
     QVERIFY(decodedListResp.entries.at(1).isDir);
+    QCOMPARE(decodedListResp.entries.at(1).permissions, quint32(0755));
+    // Older peers omit the trailing permission field; decode stays lenient.
+    QByteArray oldEntry = msg::encode(file);
+    oldEntry.chop(4);
+    FileEntry legacyFile;
+    QVERIFY(msg::decode(oldEntry, &legacyFile));
+    QCOMPARE(legacyFile.permissions, quint32(0));
 
     PathRequest mkdirReq { QStringLiteral("/tmp/new") };
     PathRequest decodedPathReq;
@@ -290,7 +298,8 @@ void TestProtocol::fileMessagesRoundTrip()
     offer.role = TransferRole::Pull;
     offer.targetDir = QStringLiteral("D:/downloads");
     offer.conflict = ConflictPolicy::Rename;
-    offer.entries.append({ QStringLiteral("/remote/a.bin"), QStringLiteral("a.bin"), false, 99, {} });
+    offer.entries.append({ QStringLiteral("/remote/a.bin"), QStringLiteral("a.bin"),
+                           false, 99, {}, {}, 0755u });
     offer.resolutions.append({ QStringLiteral("a.bin"), TransferAction::Send,
                                QStringLiteral("a_1.bin") });
     offer.resolutions.append({ QStringLiteral("b.bin"), TransferAction::Skip, QString() });
@@ -300,6 +309,7 @@ void TestProtocol::fileMessagesRoundTrip()
     QCOMPARE(decodedOffer.role, TransferRole::Pull);
     QCOMPARE(decodedOffer.targetDir, offer.targetDir);
     QCOMPARE(decodedOffer.entries.at(0).relativePath, QStringLiteral("a.bin"));
+    QCOMPARE(decodedOffer.entries.at(0).permissions, quint32(0755));
     QCOMPARE(decodedOffer.resolutions.size(), 2);
     QCOMPARE(decodedOffer.resolutions.at(0).action, TransferAction::Send);
     QCOMPARE(decodedOffer.resolutions.at(0).targetName, QStringLiteral("a_1.bin"));

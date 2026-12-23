@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QtCore/QByteArray>
+#include <QtCore/QFileInfo>
 #include <QtCore/QString>
 
 namespace relayer::core {
@@ -83,5 +84,11 @@ LayerResult unpackLayer(const QString& archivePath, const QString& targetName = 
 // True when the path ends in the .layer suffix (case-insensitive, since the
 // browser shows files created by other tools too).
 bool isLayerArchive(const QString& path);
+
+// Shared POSIX permission helpers (low 9 rwx bits only, no setuid/setgid).
+// Used by both .layer archives and file transfers so Linux<->Linux transfers
+// keep executable bits; 0 means unknown and leaves the receiver's default.
+quint32 filePermissions(const QFileInfo& info, bool isDir = false);
+void applyFilePermissions(const QString& path, quint32 bits, bool isDir = false);
 
 } // namespace relayer::core

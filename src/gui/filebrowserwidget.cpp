@@ -94,6 +94,7 @@ void FileTableView::startDrag(Qt::DropActions)
         item.insert(QStringLiteral("relativePath"), entry.relativePath);
         item.insert(QStringLiteral("isDir"), entry.isDir);
         item.insert(QStringLiteral("size"), static_cast<qint64>(entry.size));
+        item.insert(QStringLiteral("permissions"), static_cast<qint64>(entry.permissions));
         array.append(item);
     }
     QJsonObject root;
@@ -164,6 +165,8 @@ void FileTableView::dropEvent(QDropEvent* event)
             entry.relativePath = item.value(QStringLiteral("relativePath")).toString();
             entry.isDir = item.value(QStringLiteral("isDir")).toBool();
             entry.size = static_cast<quint64>(item.value(QStringLiteral("size")).toDouble());
+            entry.permissions = static_cast<quint32>(
+                item.value(QStringLiteral("permissions")).toInt(0)) & 0777u;
             if (!entry.sourcePath.isEmpty())
                 entries.append(entry);
         }
@@ -1007,7 +1010,8 @@ QList<core::TransferEntry> FileBrowserWidget::selectedTransferEntries() const
         const core::FileEntry entry = entryAtRow(index.row());
         if (entry.name.isEmpty())
             continue;
-        result.append({ fullPath(entry.name), entry.name, entry.isDir, entry.size, {} });
+        result.append({ fullPath(entry.name), entry.name, entry.isDir, entry.size, {}, {},
+                        entry.permissions });
     }
     return result;
 }

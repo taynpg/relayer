@@ -87,6 +87,9 @@ struct FileEntry {
     bool isDir = false;
     quint64 size = 0;
     qint64 modifiedMs = 0;
+    // POSIX rwx permission bits (low 9 bits), 0 when unknown (e.g. an older
+    // peer or a platform without Unix permissions). Optional trailing field.
+    quint32 permissions = 0;
 };
 
 struct ListDirRequest {
@@ -162,6 +165,9 @@ struct TransferEntry {
     // Used when the initiator finds an existing target and asks its own user.
     QString fingerprint;
     relayer::core::FingerprintMode fingerprintMode = relayer::core::FingerprintMode::Samples;
+    // Source-side POSIX rwx bits, applied by the receiver after the file is
+    // written so Linux<->Linux transfers keep executable bits. Optional field.
+    quint32 permissions = 0;
 };
 
 // The initiating side decides every file before any bytes are sent. The
