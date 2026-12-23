@@ -8,6 +8,7 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QProgressBar;
 class QPushButton;
 class QTextEdit;
 
@@ -35,6 +36,7 @@ private slots:
     void executeFunction();
     void terminateFunction();
     void clearOutput();
+    void onProgress(int percent, const QString& text);
     void appendOutput(const QString& text);
     void appendMessage(const QString& text);
     void onRunningChanged(bool running);
@@ -45,6 +47,7 @@ private:
     void populateFunctions();
     void showPluginInfo();
     void updateControls();
+    void resetProgress(const QString& hint);
     int currentPluginIndex() const;
 
     PluginHost m_host;
@@ -58,6 +61,9 @@ private:
     QListWidget* m_functionList = nullptr;
     QLabel* m_infoTitle = nullptr;
     QTextEdit* m_descriptionView = nullptr;
+    QLabel* m_progressLabel = nullptr;
+    QProgressBar* m_progressBar = nullptr;
+    bool m_progressReported = false;
 
     QLineEdit* m_inputEdit = nullptr;
     QPushButton* m_runButton = nullptr;

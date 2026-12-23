@@ -299,6 +299,7 @@ bool PluginHost::runFunction(int pluginIndex, int functionIndex, const QString& 
         ctx.user_data = this;
         ctx.emit_output = &PluginHost::emitOutputCallback;
         ctx.is_cancelled = &PluginHost::isCancelledCallback;
+        ctx.report_progress = &PluginHost::reportProgressCallback;
 
         int rc = RELAYER_PLUGIN_ERR_FAILED;
         try {
@@ -386,6 +387,24 @@ int PluginHost::isCancelledCallback(void* userData)
 {
     auto* self = static_cast<PluginHost*>(userData);
     return self && self->m_cancel.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+void PluginHost::reportProgressCallback(void* userData, int percent,
+                                        const char* text, size_t length)
+{
+    auto* self = static_cast<PluginHost*>(userData);
+    if (!self)
+        return;
+    if (percent < -1)
+        percent = -1;
+    else if (percent > 100)
+        percent = 100;
+    const QByteArray bytes = (text && length > 0)
+            ? QByteArray(text, static_cast<qsizetype>(length))
+            : QByteArray();
+    QMetaObject::invokeMethod(self, [self, percent, bytes]() {
+        emit self->progress(percent, QString::fromUtf8(bytes));
+    }, Qt::QueuedConnection);
 }
 
 } // namespace relayer::gui

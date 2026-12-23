@@ -19,11 +19,18 @@ bool isCancelled(const RelayerPluginContext* ctx)
     return ctx && ctx->is_cancelled && ctx->is_cancelled(ctx->user_data) != 0;
 }
 
+void reportProgress(const RelayerPluginContext* ctx, int percent, std::string_view text)
+{
+    if (ctx && ctx->report_progress)
+        ctx->report_progress(ctx->user_data, percent, text.data(), text.size());
+}
+
 int echo(const RelayerPluginContext* ctx)
 {
     if (!ctx || ctx->size < sizeof(RelayerPluginContext) || !ctx->input)
         return RELAYER_PLUGIN_ERR_INVALID_ARG;
     emitText(ctx, std::string_view(ctx->input, ctx->input_length));
+    reportProgress(ctx, 100, "完成");
     return RELAYER_PLUGIN_OK;
 }
 
@@ -49,6 +56,7 @@ int textStats(const RelayerPluginContext* ctx)
     emitText(ctx, "字节数：" + std::to_string(text.size())
                  + "  行数：" + std::to_string(lines)
                  + "  词数：" + std::to_string(words));
+    reportProgress(ctx, 100, "统计完成");
     return RELAYER_PLUGIN_OK;
 }
 
@@ -69,7 +77,9 @@ int countdown(const RelayerPluginContext* ctx)
         seconds = 60;
 
     for (int i = seconds; i >= 1; --i) {
-        emitText(ctx, "倒计时：" + std::to_string(i) + " 秒（可点击「终止」）");
+        const std::string line = "倒计时：" + std::to_string(i) + " 秒（可点击「终止」）";
+        emitText(ctx, line);
+        reportProgress(ctx, (seconds - i) * 100 / seconds, line);
         for (int tick = 0; tick < 10; ++tick) {
             if (isCancelled(ctx)) {
                 emitText(ctx, "已收到取消请求，提前退出");
@@ -79,6 +89,7 @@ int countdown(const RelayerPluginContext* ctx)
         }
     }
     emitText(ctx, "倒计时结束");
+    reportProgress(ctx, 100, "倒计时结束");
     return RELAYER_PLUGIN_OK;
 }
 
@@ -92,7 +103,7 @@ const RelayerPluginFunction kFunctions[] = {
       "一段文本",
       &textStats },
     { "countdown",
-      "演示可取消的耗时任务：按输入秒数倒数，每秒输出一次并轮询终止标志。",
+      "演示可取消的耗时任务：按输入秒数倒数，每秒输出并上报进度，轮询终止标志。",
       "秒数（1~60，留空或非法时默认 10）",
       &countdown },
 };

@@ -61,6 +61,8 @@ public:
 signals:
     // 插件通过 emit_output 回调写回的文本（已切到 GUI 线程）
     void output(const QString& text);
+    // 插件通过 report_progress 回调上报的进度（percent 为 0..100，-1 表示不确定进度）
+    void progress(int percent, const QString& text);
     // 宿主自身的状态/错误提示
     void message(const QString& text);
     void runningChanged(bool running);
@@ -68,6 +70,8 @@ signals:
 private:
     static void emitOutputCallback(void* userData, const char* text, size_t length);
     static int isCancelledCallback(void* userData);
+    static void reportProgressCallback(void* userData, int percent,
+                                       const char* text, size_t length);
 
     void onThreadFinished();
     void forceTerminate();

@@ -8,6 +8,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QTextCursor>
 #include <QTextEdit>
@@ -22,6 +23,7 @@ PluginWidget::PluginWidget(QWidget* parent)
     buildUi();
 
     connect(&m_host, &PluginHost::output, this, &PluginWidget::appendOutput);
+    connect(&m_host, &PluginHost::progress, this, &PluginWidget::onProgress);
     connect(&m_host, &PluginHost::message, this, &PluginWidget::appendMessage);
     connect(&m_host, &PluginHost::runningChanged,
             this, &PluginWidget::onRunningChanged);
@@ -82,6 +84,13 @@ void PluginWidget::buildUi()
     m_descriptionView->setPlaceholderText(QStringLiteral("点击左侧函数名查看介绍"));
     infoColumn->addWidget(m_infoTitle);
     infoColumn->addWidget(m_descriptionView, 1);
+    m_progressLabel = new QLabel(QStringLiteral("进度：待执行"), this);
+    m_progressLabel->setWordWrap(true);
+    m_progressBar = new QProgressBar(this);
+    m_progressBar->setRange(0, 100);
+    m_progressBar->setValue(0);
+    infoColumn->addWidget(m_progressLabel);
+    infoColumn->addWidget(m_progressBar);
     bodyRow->addLayout(infoColumn, 2);
 
     auto* runColumn = new QVBoxLayout();
@@ -199,10 +208,19 @@ void PluginWidget::showPluginInfo()
     m_descriptionView->setPlainText(info);
 }
 
+void PluginWidget::resetProgress(const QString& hint)
+{
+    m_progressReported = false;
+    m_progressBar->setRange(0, 100);
+    m_progressBar->setValue(0);
+    m_progressLabel->setText(hint);
+}
+
 void PluginWidget::onPluginChanged(int)
 {
     m_functionList->clear();
     m_inputEdit->setPlaceholderText(QStringLiteral("输入参数（UTF-8 文本）"));
+    resetProgress(QStringLiteral("进度：待执行"));
     showPluginInfo();
     updateControls();
 }
@@ -250,10 +268,14 @@ void PluginWidget::unloadSelectedPlugin()
 {
     const int idx = currentPluginIndex();
     QString error;
-    if (!m_host.unload(idx, &error))
+    if (!m_host.unload(idx, &error)) {
         appendMessage(QStringLiteral("卸载失败：%1").arg(error));
+        return;
+    }
+    m_outputView->clear();
     m_functionList->clear();
     m_inputEdit->clear();
+    resetProgress(QStringLiteral("进度：待执行"));
     showPluginInfo();
     updateControls();
 }
@@ -272,6 +294,7 @@ void PluginWidget::executeFunction()
         return;
     const QString fnName = m_functionList->currentItem()->text();
     const QString input = m_inputEdit->text();
+    resetProgress(QStringLiteral("进度：执行中…"));
     appendOutput(QStringLiteral("[执行] %1 | 输入：%2").arg(fnName, input));
     QString error;
     if (!m_host.runFunction(pluginIdx, fnRow, input, &error))
@@ -316,8 +339,26 @@ void PluginWidget::appendMessage(const QString& text)
     emit statusMessage(QStringLiteral("[插件] %1").arg(text));
 }
 
-void PluginWidget::onRunningChanged(bool)
+void PluginWidget::onProgress(int percent, const QString& text)
 {
+    m_progressReported = true;
+    if (percent < 0) {
+        m_progressBar->setRange(0, 0);  // 不确定进度（忙碌态）
+    } else {
+        m_progressBar->setRange(0, 100);
+        m_progressBar->setValue(percent);
+    }
+    const QString label = text.isEmpty()
+            ? (percent < 0 ? QStringLiteral("执行中…")
+                           : QStringLiteral("%1%").arg(percent))
+            : text;
+    m_progressLabel->setText(QStringLiteral("进度：%1").arg(label));
+}
+
+void PluginWidget::onRunningChanged(bool running)
+{
+    if (!running && !m_progressReported)
+        m_progressLabel->setText(QStringLiteral("进度：执行结束（插件未上报进度）"));
     updateControls();
 }
 
