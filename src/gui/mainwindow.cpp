@@ -198,18 +198,22 @@ void MainWindow::buildUi()
     m_targetLabel = new QLabel(QStringLiteral("当前通信对象：未选择"), connectionPanel);
     connectionLayout->addWidget(m_targetLabel);
 
-    // --- log + future feature tabs ----------------------------------------
+    // --- log + feature tabs -----------------------------------------------
     auto* tabs = new QTabWidget(topSplit);
     m_logView = new QTextEdit(tabs);
     m_logView->setReadOnly(true);
     tabs->addTab(m_logView, QStringLiteral("日志"));
     m_mappingWidget = new MappingWidget(&m_service, tabs);
     m_taskWidget = new TaskWidget(&m_taskService, tabs);
+    m_pluginWidget = new PluginWidget(tabs);
     tabs->addTab(m_mappingWidget, QStringLiteral("对照"));
     tabs->addTab(m_taskWidget, QStringLiteral("后台任务"));
+    tabs->addTab(m_pluginWidget, QStringLiteral("插件"));
     connect(m_mappingWidget, &MappingWidget::statusMessage,
             this, &MainWindow::onStatusMessage);
     connect(m_taskWidget, &TaskWidget::statusMessage,
+            this, &MainWindow::onStatusMessage);
+    connect(m_pluginWidget, &PluginWidget::statusMessage,
             this, &MainWindow::onStatusMessage);
 
     topSplit->addWidget(connectionPanel);

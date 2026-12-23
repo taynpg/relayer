@@ -3,6 +3,7 @@
 #include "file_service.h"
 #include "filebrowserwidget.h"
 #include "mappingwidget.h"
+#include "pluginwidget.h"
 #include "relay_client.h"
 #include "task_service.h"
 #include "taskwidget.h"
@@ -116,6 +117,7 @@ protected:
     FileBrowserWidget* m_remoteBrowser = nullptr;
     MappingWidget* m_mappingWidget = nullptr;
     TaskWidget* m_taskWidget = nullptr;
+    PluginWidget* m_pluginWidget = nullptr;
     QHash<QUuid, TransferDialog*> m_dialogs;
     QHash<QUuid, CheckWaitDialog*> m_checkDialogs;
     QHash<QUuid, RoughCompare> m_roughCompares;

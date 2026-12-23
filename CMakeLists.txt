@@ -26,6 +26,7 @@ endforeach()
 # A few explicit options; packaging turns tests off and warnings into errors.
 option(RELAYER_BUILD_TESTS "Build unit and integration tests" ON)
 option(RELAYER_WERROR "Treat warnings as errors" OFF)
+option(RELAYER_BUILD_PLUGIN_EXAMPLE "Build example C ABI plugin DLL" ON)
 
 if(RELAYER_WERROR)
     if(MSVC)
@@ -149,6 +150,8 @@ add_executable(relayer WIN32
     src/gui/checkwaitdialog.cpp
     src/gui/mappingwidget.cpp
     src/gui/taskwidget.cpp
+    src/gui/pluginhost.cpp
+    src/gui/pluginwidget.cpp
     src/client/relay_client.cpp
     src/client/file_service.cpp
     src/client/task_service.cpp
@@ -158,6 +161,10 @@ target_include_directories(relayer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gui")
 target_link_libraries(relayer PRIVATE relayer_core Qt6::Widgets SingleApplication::SingleApplication)
 relayer_embed_exe_info(relayer ${RELAYER_ICON_DIR}/Gui.ico "relayer GUI client")
+
+if(RELAYER_BUILD_PLUGIN_EXAMPLE)
+    add_subdirectory(plugins/example)
+endif()
 
 # ---------------------------------------------------------------------------
 # tests
@@ -197,6 +204,7 @@ message(STATUS "relayer ${PROJECT_VERSION} (${CMAKE_BUILD_TYPE})")
 message(STATUS "  compiler : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 message(STATUS "  commit   : ${RELAYER_COMMIT}")
 message(STATUS "  tests    : ${RELAYER_BUILD_TESTS}")
+message(STATUS "  plugin ex: ${RELAYER_BUILD_PLUGIN_EXAMPLE}")
 message(STATUS "  werror   : ${RELAYER_WERROR}")
 message(STATUS "  output   : ${CMAKE_BINARY_DIR}/bin")
 message(STATUS "")
