@@ -73,6 +73,9 @@ public:
     // half; the passive half only writes logs.
 
     void listRemote(const QString& peerId, const QString& path, const QString& filter = {});
+    // Ask the peer for its own home + drive roots so a remote path dropdown
+    // shows the peer's paths, never the local machine's.
+    void requestRemoteRoots(const QString& peerId);
     void createRemoteDir(const QString& peerId, const QString& path);
     void renameRemote(const QString& peerId, const QString& from, const QString& to);
     void deleteRemote(const QString& peerId, const QString& path);
@@ -150,6 +153,7 @@ signals:
                            const QString& error, const QString& path);
     void fileInfoReceived(const QString& peerId, bool ok, const QString& error,
                           const FileEntry& entry);
+    void remoteRootsReceived(const QString& peerId, const QStringList& roots);
     void transferCreated(const QUuid& id, const TransferOffer& offer, bool outgoing);
     void transferAccepted(const QUuid& id, bool accepted, const QString& reason);
     void transferProgress(const QUuid& id, const QString& relativePath,
@@ -244,6 +248,7 @@ private:
     void respondPath(const QString& peerId, PeerMessageType type, const QString& path);
     void respondRename(const QString& peerId, const core::RenameRequest& request);
     void respondInfo(const QString& peerId, const QString& path);
+    void respondRoots(const QString& peerId);
 
     void beginRemoteProbe(const QUuid& id);
     void handleProbeRequest(const QString& peerId, const core::TransferProbeRequest& request);

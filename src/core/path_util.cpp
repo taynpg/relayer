@@ -2,6 +2,7 @@
 
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
+#include <QtCore/QStandardPaths>
 
 #include <algorithm>
 
@@ -43,6 +44,27 @@ QString joinPath(const QString& dir, const QString& name)
         return dir + name;
     const QChar separator = dir.contains('\\') && !dir.contains('/') ? QChar('\\') : QChar('/');
     return dir + separator + name;
+}
+
+QStringList localPathRoots()
+{
+    QStringList roots;
+    auto add = [&roots](QString path) {
+        path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        while (path.size() > 1 && path.endsWith(QLatin1Char('/')))
+            path.chop(1);
+        // Keep the trailing slash on a Windows drive root ("C:/") and on "/".
+        if (path.size() == 2 && path.at(1) == QLatin1Char(':'))
+            path += QLatin1Char('/');
+        if (!path.isEmpty() && !roots.contains(path))
+            roots.append(path);
+    };
+
+    const QString home = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
+    add(home.isEmpty() ? QDir::homePath() : home);
+    for (const QFileInfo& drive : QDir::drives())
+        add(drive.absoluteFilePath());
+    return roots;
 }
 
 QString resolvePathWithName(const QString& dirOrPath, const QString& name)

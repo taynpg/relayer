@@ -146,6 +146,11 @@ enum class PeerMessageType : quint16 {
     TaskRequest = 30,
     TaskResponse = 31,
 
+    // A browser asks the peer for its own path starting points (home + drives)
+    // so a remote browser never mixes the peer's paths with local ones.
+    RootsRequest = 40,
+    RootsResponse = 41,
+
     Error = 99,
 };
 

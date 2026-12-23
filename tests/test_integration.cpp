@@ -4,6 +4,7 @@
 #include "conflictdialog.h"
 #include "file_service.h"
 #include "mappingwidget.h"
+#include "path_util.h"
 #include "relay_client.h"
 #include "transferdialog.h"
 #include "relay_server.h"
@@ -377,6 +378,14 @@ void TestIntegration::fileServiceListsPushAndPull()
                      });
     fsA.listRemote(QStringLiteral("B"), sourceB.path(), QStringLiteral("*.bin"));
     QVERIFY2(waitUntil([&]() { return listed; }), qPrintable(listDetail));
+
+    // B reports its own home/drive roots so A's remote dropdown never shows
+    // A's local paths when the two peers run different operating systems.
+    QSignalSpy rootsA(&fsA, &FileService::remoteRootsReceived);
+    fsA.requestRemoteRoots(QStringLiteral("B"));
+    QVERIFY(waitFor(rootsA));
+    QCOMPARE(rootsA.at(0).at(0).toString(), QStringLiteral("B"));
+    QCOMPARE(rootsA.at(0).at(1).toStringList(), localPathRoots());
 
     a.disconnectFromServer();
     b.disconnectFromServer();

@@ -1,5 +1,6 @@
 #include "file_service.h"
 
+#include "path_util.h"
 #include "protocol.h"
 #include "quick_check.h"
 
@@ -324,6 +325,9 @@ void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
             respondInfo(envelope.fromId, request.path);
         break;
     }
+    case PeerMessageType::RootsRequest:
+        respondRoots(envelope.fromId);
+        break;
     case PeerMessageType::FileProbeRequest: {
         TransferProbeRequest request;
         if (msg::decode(envelope.body, &request))
@@ -412,6 +416,12 @@ void FileService::onEnvelopeReceived(const Envelope& envelope, Channel channel)
         }
         break;
     }
+    case PeerMessageType::RootsResponse: {
+        RootsResponse response;
+        if (msg::decode(envelope.body, &response))
+            emit remoteRootsReceived(envelope.fromId, response.roots);
+        break;
+    }
     default:
         break;
     }
@@ -423,6 +433,13 @@ void FileService::listRemote(const QString& peerId, const QString& path, const Q
         return;
     m_client->sendTo(peerId, PeerMessageType::ListDirRequest,
                      msg::encode(ListDirRequest { path, filter }), Channel::Control);
+}
+
+void FileService::requestRemoteRoots(const QString& peerId)
+{
+    if (peerId.isEmpty())
+        return;
+    m_client->sendTo(peerId, PeerMessageType::RootsRequest, {}, Channel::Control);
 }
 
 void FileService::createRemoteDir(const QString& peerId, const QString& path)
@@ -505,6 +522,16 @@ void FileService::respondInfo(const QString& peerId, const QString& path)
     if (!ok)
         response.error = QStringLiteral("路径不存在：%1").arg(path);
     m_client->sendTo(peerId, PeerMessageType::FileInfoResponse,
+                     msg::encode(response), Channel::Control);
+}
+
+void FileService::respondRoots(const QString& peerId)
+{
+    // Always report this process's own roots: the requesting browser may be on
+    // a different OS (e.g. Linux browsing a Windows peer's C:/, D:/).
+    RootsResponse response;
+    response.roots = localPathRoots();
+    m_client->sendTo(peerId, PeerMessageType::RootsResponse,
                      msg::encode(response), Channel::Control);
 }
 

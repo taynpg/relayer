@@ -279,6 +279,12 @@ void TestProtocol::fileMessagesRoundTrip()
     QVERIFY(msg::decode(msg::encode(infoResp), &decodedInfo));
     QCOMPARE(decodedInfo.entry.modifiedMs, file.modifiedMs);
 
+    RootsResponse rootsResp { { QStringLiteral("C:/Users/test"), QStringLiteral("C:/"),
+                                QStringLiteral("D:/") } };
+    RootsResponse decodedRoots;
+    QVERIFY(msg::decode(msg::encode(rootsResp), &decodedRoots));
+    QCOMPARE(decodedRoots.roots, rootsResp.roots);
+
     TransferOffer offer;
     offer.id = QUuid::createUuid();
     offer.role = TransferRole::Pull;

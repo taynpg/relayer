@@ -8,6 +8,7 @@ namespace {
 
 constexpr quint32 kMaxPeers = 4096;
 constexpr quint32 kMaxEntries = 100000;
+constexpr quint32 kMaxRoots = 64;
 
 // QDataStream is non-copyable, so these small holders create it in place.
 struct Reader {
@@ -132,6 +133,35 @@ bool readEntryList(QDataStream& in, QList<T>* out)
         if (!msg::decode(encoded, &entry))
             return false;
         out->append(std::move(entry));
+    }
+    return in.status() == QDataStream::Ok;
+}
+
+bool writeStringList(QDataStream& out, const QStringList& values)
+{
+    if (values.size() > static_cast<qsizetype>(kMaxRoots))
+        return false;
+    out << static_cast<quint32>(values.size());
+    for (const QString& value : values) {
+        if (!writeString(out, value))
+            return false;
+    }
+    return out.status() == QDataStream::Ok;
+}
+
+bool readStringList(QDataStream& in, QStringList* out)
+{
+    quint32 count = 0;
+    in >> count;
+    if (count > kMaxRoots)
+        return false;
+    out->clear();
+    out->reserve(static_cast<qsizetype>(count));
+    for (quint32 i = 0; i < count; ++i) {
+        QString value;
+        if (!readString(in, &value))
+            return false;
+        out->append(value);
     }
     return in.status() == QDataStream::Ok;
 }
@@ -570,6 +600,23 @@ bool decode(const QByteArray& bytes, FileInfoResponse* out)
     if (length > 0 && stream.in.readRawData(encoded.data(), static_cast<int>(length)) != static_cast<int>(length))
         return false;
     return decode(encoded, &out->entry) && stream.in.status() == QDataStream::Ok;
+}
+
+QByteArray encode(const RootsResponse& value)
+{
+    QByteArray bytes;
+    Writer stream(&bytes);
+    if (!writeStringList(stream.out, value.roots))
+        return {};
+    return bytes;
+}
+
+bool decode(const QByteArray& bytes, RootsResponse* out)
+{
+    if (!out)
+        return false;
+    Reader stream(bytes);
+    return readStringList(stream.in, &out->roots) && stream.in.status() == QDataStream::Ok;
 }
 
 QByteArray encode(const TransferEntry& value)

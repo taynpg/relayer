@@ -8,6 +8,12 @@ QString fileNamePart(const QString& path);
 QString parentPathPart(const QString& path);
 QString joinPath(const QString& dir, const QString& name);
 
+// Home directory plus every drive on this machine (on Windows QDir::drives()
+// includes mapped network drives), normalised to '/' and deduplicated. Used for
+// the path dropdown of a browser; a remote browser must get this list from the
+// peer instead, since the two machines may run different operating systems.
+QStringList localPathRoots();
+
 // Mapping rows keep the file/folder name in its own column and the parent
 // directory in the path column. Older profiles may already store a full path;
 // these helpers accept both without appending the name twice.

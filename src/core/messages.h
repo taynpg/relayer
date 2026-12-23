@@ -4,6 +4,7 @@
 #include "quick_check.h"
 
 #include <QtCore/QList>
+#include <QtCore/QStringList>
 #include <QtCore/QUuid>
 
 namespace relayer::core {
@@ -121,6 +122,12 @@ struct FileInfoResponse {
     QString error;
     QString path;
     FileEntry entry;
+};
+
+// Home directory plus drives on the responder, for the requester's remote
+// path dropdown. An empty body on RootsRequest asks for this list.
+struct RootsResponse {
+    QStringList roots;
 };
 
 enum class TransferRole : quint8 {
@@ -337,6 +344,9 @@ bool decode(const QByteArray& bytes, RenameRequest* out);
 
 QByteArray encode(const FileInfoResponse& value);
 bool decode(const QByteArray& bytes, FileInfoResponse* out);
+
+QByteArray encode(const RootsResponse& value);
+bool decode(const QByteArray& bytes, RootsResponse* out);
 
 QByteArray encode(const TransferEntry& value);
 bool decode(const QByteArray& bytes, TransferEntry* out);

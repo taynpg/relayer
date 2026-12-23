@@ -3,6 +3,7 @@
 #include "MenuIcons.h"
 #include "inputdialoghelper.h"
 #include "layer_archive.h"
+#include "path_util.h"
 #include "protocol.h"
 
 #include <QAction>
@@ -31,7 +32,6 @@
 #include <QPushButton>
 #include <QStandardItem>
 #include <QStandardItemModel>
-#include <QStandardPaths>
 #include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -209,7 +209,14 @@ FileBrowserWidget::FileBrowserWidget(Mode mode, client::FileService* service, QW
     , m_service(service)
 {
     buildUi();
-    fillPathRoots();
+    // Only the local browser knows its roots up front. The remote browser must
+    // wait for the peer's ROOTS_RESP so it never shows local paths for a peer
+    // running a different OS (e.g. Linux showing /home/xxx for Windows C:/, D:/).
+    if (m_mode == Mode::Local)
+        fillPathRoots();
+    else
+        connect(m_service, &client::FileService::remoteRootsReceived,
+                this, &FileBrowserWidget::onRemoteRootsReceived);
 
     connect(m_pathCombo->lineEdit(), &QLineEdit::returnPressed, this, &FileBrowserWidget::onVisit);
     // Picking a path from the dropdown navigates immediately; "访问" is only
@@ -357,11 +364,8 @@ void FileBrowserWidget::fillPathRoots()
     // the home directory plus every drive (QDir::drives() includes mapped
     // network drives). These are the only entries in the dropdown — visited
     // paths are typed/pasted in, not accumulated into the list.
-    const QString home = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
     m_pathCombo->clear();
-    m_pathCombo->addItem(home.isEmpty() ? QDir::homePath() : home);
-    for (const QFileInfo& drive : QDir::drives())
-        m_pathCombo->addItem(drive.absoluteFilePath());
+    m_pathCombo->addItems(core::localPathRoots());
     goHome();
 }
 
@@ -370,8 +374,13 @@ void FileBrowserWidget::setPeerId(const QString& peerId)
     if (m_peerId == peerId)
         return;
     m_peerId = peerId;
-    if (m_mode == Mode::Remote)
+    if (m_mode == Mode::Remote) {
+        // Discard the previous peer's roots until the new peer reports its own.
+        m_pathCombo->clear();
+        if (!peerId.isEmpty())
+            m_service->requestRemoteRoots(peerId);
         refresh();
+    }
 }
 
 void FileBrowserWidget::navigateTo(const QString& path)
@@ -419,9 +428,11 @@ void FileBrowserWidget::goUp()
 {
     if (m_currentPath.isEmpty())
         return;
-    QDir directory(m_currentPath);
-    if (directory.cdUp())
-        navigateTo(directory.path());
+    // Pure string manipulation: a remote Windows path ("C:/Users/xxx") must
+    // not be reinterpreted through the local QDir on a Linux client.
+    const QString parent = core::parentPathPart(m_currentPath);
+    if (!parent.isEmpty())
+        navigateTo(parent);
     else
         navigateTo(m_mode == Mode::Local ? QDir::rootPath() : QString());
 }
@@ -435,6 +446,8 @@ void FileBrowserWidget::clear()
     m_allEntries.clear();
     m_filterName.clear();
     m_filterExts.clear();
+    if (m_mode == Mode::Remote)
+        m_pathCombo->clear();
     m_pathCombo->clearEditText();
     m_searchEdit->clear();
     m_extCombo->setCheckedItems({});
@@ -806,7 +819,20 @@ void FileBrowserWidget::onRemoteListed(const QString& peerId, const QString& pat
         m_currentPath = resolvedPath;
         m_pathCombo->setEditText(resolvedPath);
     }
+    // Older peers do not answer ROOTS_REQ; at least offer their home path.
+    if (m_pathCombo->count() == 0 && !resolvedPath.isEmpty())
+        m_pathCombo->addItem(resolvedPath);
     cacheEntries(entries);
+}
+
+void FileBrowserWidget::onRemoteRootsReceived(const QString& peerId, const QStringList& roots)
+{
+    if (m_mode != Mode::Remote || peerId != m_peerId)
+        return;
+    const QString typed = m_pathCombo->currentText();
+    m_pathCombo->clear();
+    m_pathCombo->addItems(roots);
+    m_pathCombo->setEditText(typed.isEmpty() ? m_currentPath : typed);
 }
 
 void FileBrowserWidget::onPathOperationDone(const QString& peerId, core::PeerMessageType type,

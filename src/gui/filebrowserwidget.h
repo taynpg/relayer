@@ -105,6 +105,7 @@ private slots:
     void onRemoteListed(const QString& peerId, const QString& path, bool ok,
                         const QString& error, const QList<core::FileEntry>& entries,
                         const QString& resolvedPath);
+    void onRemoteRootsReceived(const QString& peerId, const QStringList& roots);
     void onPathOperationDone(const QString& peerId, core::PeerMessageType type,
                              bool ok, const QString& error, const QString& path);
     void onHeaderClicked(int logicalIndex);

@@ -72,6 +72,8 @@ QString typeName(PeerMessageType type)
     case PeerMessageType::FileAbandon: return QStringLiteral("FILE_ABANDON");
     case PeerMessageType::TaskRequest: return QStringLiteral("TASK_REQ");
     case PeerMessageType::TaskResponse: return QStringLiteral("TASK_RESP");
+    case PeerMessageType::RootsRequest: return QStringLiteral("ROOTS_REQ");
+    case PeerMessageType::RootsResponse: return QStringLiteral("ROOTS_RESP");
     case PeerMessageType::Error: return QStringLiteral("PEER_ERROR");
     case PeerMessageType::Invalid: break;
     }
