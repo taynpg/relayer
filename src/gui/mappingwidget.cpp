@@ -350,8 +350,8 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
 {
     auto* root = new QVBoxLayout(this);
 
-    // Header row follows relayFile's ComparisonControl.ui: config combo,
-    // load/new/copy/delete/save, then a search-replace pair on the right.
+    // Header row follows relayFile's ComparisonControl.ui: config combo and
+    // load/new/copy/delete/save buttons.
     auto* profileRow = new QHBoxLayout();
     m_profileCombo = new QComboBox(this);
     profileRow->addWidget(m_profileCombo, 1);
@@ -365,17 +365,6 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     profileRow->addWidget(duplicateButton);
     profileRow->addWidget(deleteProfileButton);
     profileRow->addWidget(m_saveButton);
-    profileRow->addStretch(1);
-    m_replaceFrom = new QLineEdit(this);
-    m_replaceFrom->setFixedWidth(90);
-    m_replaceFrom->setPlaceholderText(QStringLiteral("查找"));
-    m_replaceTo = new QLineEdit(this);
-    m_replaceTo->setFixedWidth(90);
-    m_replaceTo->setPlaceholderText(QStringLiteral("替换为"));
-    auto* replaceButton = new QPushButton(QStringLiteral("搜索替换"), this);
-    profileRow->addWidget(m_replaceFrom);
-    profileRow->addWidget(m_replaceTo);
-    profileRow->addWidget(replaceButton);
     root->addLayout(profileRow);
 
     auto* body = new QHBoxLayout();
@@ -442,7 +431,6 @@ MappingWidget::MappingWidget(client::FileService* service, QWidget* parent)
     connect(duplicateButton, &QPushButton::clicked, this, &MappingWidget::duplicateProfile);
     connect(deleteProfileButton, &QPushButton::clicked, this, &MappingWidget::removeProfile);
     connect(m_saveButton, &QPushButton::clicked, this, &MappingWidget::saveProfile);
-    connect(replaceButton, &QPushButton::clicked, this, &MappingWidget::replaceInPaths);
     connect(m_tagList, &QListWidget::itemChanged,
             this, &MappingWidget::onTagToggled);
     connect(m_tagList, &QListWidget::itemDoubleClicked, this,
@@ -572,36 +560,6 @@ void MappingWidget::saveProfile()
     writeProfiles();
     emit statusMessage(QStringLiteral("配置「%1」已保存（%2 条）")
                            .arg(m_currentProfile).arg(entries.size()));
-}
-
-void MappingWidget::replaceInPaths()
-{
-    const QString from = m_replaceFrom->text();
-    if (from.isEmpty()) {
-        emit statusMessage(QStringLiteral("请先填写查找内容"));
-        return;
-    }
-    const QString to = m_replaceTo->text();
-    int replaced = 0;
-    m_table->blockSignals(true);
-    for (int row = 0; row < m_table->rowCount(); ++row) {
-        for (int column : { 3, 4 }) { // 本地目录 / 远端目录
-            QTableWidgetItem* item = m_table->item(row, column);
-            if (item && item->text().contains(from)) {
-                item->setText(item->text().replace(from, to));
-                ++replaced;
-            }
-        }
-    }
-    m_table->blockSignals(false);
-    if (replaced == 0) {
-        emit statusMessage(QStringLiteral("没有找到匹配的路径"));
-        return;
-    }
-    m_dirty = true;
-    rebuildTags();
-    applyFilter();
-    emit statusMessage(QStringLiteral("已替换 %1 处路径").arg(replaced));
 }
 
 void MappingWidget::persist()
