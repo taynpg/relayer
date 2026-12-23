@@ -3,6 +3,7 @@
 #include "checkwaitdialog.h"
 #include "conflictdialog.h"
 #include "file_service.h"
+#include "layer_archive.h"
 #include "mappingwidget.h"
 #include "path_util.h"
 #include "relay_client.h"
@@ -31,6 +32,7 @@
 #include <QTcpSocket>
 
 #ifdef Q_OS_UNIX
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
