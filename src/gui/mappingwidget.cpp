@@ -819,7 +819,6 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
     const QJsonObject root = QJsonDocument::fromJson(
         mime->data(QString::fromLatin1(kMappingDragMime))).object();
     const QString sourceMode = root.value(QStringLiteral("sourceMode")).toString();
-    const QString sourcePeer = root.value(QStringLiteral("sourcePeer")).toString();
 
     // Column 3 = 本地目录, column 4 = 远端目录. A drop on either column fills
     // that column; a drop elsewhere follows the drag source's mode.
@@ -849,26 +848,19 @@ void MappingWidget::fillDroppedEntries(int dropRow, int dropColumn, const QMimeD
         // Dragging a folder only replaces the directory column the drop landed
         // on, leaving the row's file name / type / mark / peer untouched (that
         // is how you repoint an existing mapping at another folder). Dragging
-        // a file overwrites the whole row with that file, whether or not the
-        // row already had content.
+        // a file replaces only the name, type/mark and the directory column
+        // under the cursor — the other directory and the peer id are preserved.
         m_table->blockSignals(true);
-        if (isDir) {
-            QTableWidgetItem* dirCell = m_table->item(row, targetColumn);
-            if (!dirCell) {
-                dirCell = new QTableWidgetItem();
-                m_table->setItem(row, targetColumn, dirCell);
-            }
-            dirCell->setText(dirPart);
-        } else {
+        QTableWidgetItem* dirCell = m_table->item(row, targetColumn);
+        if (!dirCell) {
+            dirCell = new QTableWidgetItem();
+            m_table->setItem(row, targetColumn, dirCell);
+        }
+        dirCell->setText(dirPart);
+        if (!isDir) {
             m_table->setItem(row, 0, new QTableWidgetItem(name));
             m_table->setItem(row, 1, new QTableWidgetItem(QStringLiteral("File")));
             m_table->setItem(row, 2, new QTableWidgetItem(mark));
-            m_table->setItem(row, targetColumn, new QTableWidgetItem(dirPart));
-            m_table->setItem(row, targetColumn == 3 ? 4 : 3,
-                             new QTableWidgetItem(QString()));
-            const QString peer = targetColumn == 4 && sourceMode == QStringLiteral("remote")
-                    ? sourcePeer : QString();
-            m_table->setItem(row, 5, new QTableWidgetItem(peer));
             makeReadOnly(row, 1); // type is derived, not user-editable
         }
         m_table->blockSignals(false);
@@ -1143,6 +1135,80 @@ void MappingWidget::downloadSelected()
     }
 }
 
+void MappingWidget::roughCompareSelected()
+{
+    const QList<int> rows = selectedRows();
+    if (rows.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择对照条目"));
+        return;
+    }
+    if (m_fallbackPeerId.isEmpty()) {
+        const QString reason = QStringLiteral("粗校验比对需要先选择通信对象");
+        emit statusMessage(reason);
+        QMessageBox::warning(this, QStringLiteral("粗校验比对"), reason);
+        return;
+    }
+
+    const QList<MappingEntry> entries = tableEntries();
+    QList<RoughCompareItem> items;
+    QList<RoughCompareSkip> skipped;
+    for (int row : rows) {
+        const MappingEntry entry = entries.value(row);
+        const QString displayName = core::fileNamePart(entry.name);
+        const QString label = displayName.isEmpty()
+                ? QStringLiteral("(未命名)")
+                : displayName;
+        auto skip = [&](const QString& reason) {
+            skipped.append({ label, reason });
+        };
+        if (!entry.remoteId.isEmpty() && entry.remoteId != m_fallbackPeerId) {
+            skip(QStringLiteral("远端ID（%1）与当前通信对象（%2）不一致")
+                     .arg(entry.remoteId, m_fallbackPeerId));
+            continue;
+        }
+        if (entry.type.contains(QStringLiteral("Dir"), Qt::CaseInsensitive)
+            || entry.type.contains(QStringLiteral("目录"))) {
+            skip(QStringLiteral("目录条目不支持粗校验比对"));
+            continue;
+        }
+        const QString name = core::fileNamePart(entry.name);
+        if (name.isEmpty()) {
+            skip(QStringLiteral("未填写文件名"));
+            continue;
+        }
+        const QString localPath = core::resolvePathWithName(entry.localPath, name);
+        const QString peerPath = core::resolvePathWithName(entry.remotePath, name);
+        if (localPath.isEmpty() || !QFileInfo::exists(localPath)) {
+            skip(QStringLiteral("本地路径不存在：%1").arg(localPath));
+            continue;
+        }
+        if (peerPath.isEmpty()) {
+            skip(QStringLiteral("远端路径不完整"));
+            continue;
+        }
+        RoughCompareItem item;
+        item.label = name;
+        item.localPath = localPath;
+        item.peerPath = peerPath;
+        item.peerId = m_fallbackPeerId;
+        items.append(item);
+    }
+
+    if (items.isEmpty()) {
+        QString reason = QStringLiteral("没有可比对的文件条目");
+        for (const RoughCompareSkip& s : skipped)
+            reason += QStringLiteral("\n%1：%2").arg(s.label, s.reason);
+        emit statusMessage(reason);
+        QMessageBox::warning(this, QStringLiteral("粗校验比对"), reason);
+        return;
+    }
+    emit statusMessage(QStringLiteral("已提交 %1 项粗校验比对%2")
+                           .arg(items.size()).arg(
+                               skipped.isEmpty() ? QString()
+                                                 : QStringLiteral("，跳过 %1 项").arg(skipped.size())));
+    emit roughCompareRequested(items, skipped);
+}
+
 void MappingWidget::onTableContextMenu(const QPoint& point)
 {
     const int clickedRow = m_table->indexAt(point).row();
@@ -1160,6 +1226,7 @@ void MappingWidget::onTableContextMenu(const QPoint& point)
     };
     QAction* upload = addItem(MenuIcons::upload(), QStringLiteral("上传选中"));
     QAction* download = addItem(MenuIcons::download(), QStringLiteral("下载选中"));
+    QAction* roughCheck = addItem(MenuIcons::check(), QStringLiteral("粗校验比对"));
     menu.addSeparator();
     QAction* newRow = addItem(MenuIcons::newRow(), QStringLiteral("新行"));
     QAction* deleteRows = addItem(MenuIcons::del(), QStringLiteral("删除选中行"));
@@ -1200,6 +1267,10 @@ void MappingWidget::onTableContextMenu(const QPoint& point)
     }
     if (chosen == download) {
         downloadSelected();
+        return;
+    }
+    if (chosen == roughCheck) {
+        roughCompareSelected();
         return;
     }
     if (chosen == newRow) {

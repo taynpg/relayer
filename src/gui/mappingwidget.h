@@ -74,6 +74,20 @@ struct MappingTransferPlan {
     QString localName;
 };
 
+// One mapping row resolved for a batch rough comparison.
+struct RoughCompareItem {
+    QString label;     // file name shown in the result dialog
+    QString localPath; // full local file path
+    QString peerPath;  // full remote file path
+    QString peerId;
+};
+
+// A mapping row that could not be prepared for rough comparison.
+struct RoughCompareSkip {
+    QString label;  // file name shown in the result dialog
+    QString reason; // why it was skipped
+};
+
 // Stores reusable local/remote path pairs in profiles and turns one selected
 // row into a push or pull transfer. Remote ids may override the current peer.
 class MappingWidget : public QWidget
@@ -91,6 +105,10 @@ signals:
     // Ask the main window to navigate a file browser to a path.
     void exploreLocal(const QString& path);
     void exploreRemote(const QString& path, const QString& peerId);
+    // One-click rough comparison of every selected mapping row. Rows that
+    // cannot be compared are reported in skipped with a human-readable reason.
+    void roughCompareRequested(const QList<RoughCompareItem>& items,
+                               const QList<RoughCompareSkip>& skipped);
 
 private slots:
     void onProfileChanged();
@@ -105,6 +123,7 @@ private slots:
     void removeRow();
     void uploadSelected();
     void downloadSelected();
+    void roughCompareSelected();
     void onCellChanged(int row, int column);
     void onTableContextMenu(const QPoint& point);
 

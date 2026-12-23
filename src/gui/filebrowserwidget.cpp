@@ -7,8 +7,10 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDrag>
 #include <QDragEnterEvent>
@@ -326,6 +328,11 @@ void FileBrowserWidget::buildUi()
     menuAction(QStringLiteral("删除"), MenuIcons::del(), &FileBrowserWidget::onDelete);
     m_contextMenu->addSeparator();
     menuAction(QStringLiteral("详细信息"), MenuIcons::detail(), &FileBrowserWidget::onDetails);
+    menuAction(QStringLiteral("复制全路径"), MenuIcons::copyPath(),
+               &FileBrowserWidget::onCopyFullPath);
+    if (m_mode == Mode::Local)
+        menuAction(QStringLiteral("在文件管理器中打开"), MenuIcons::openDir(),
+                   &FileBrowserWidget::onOpenInExplorer);
     m_contextMenu->addSeparator();
     menuAction(QStringLiteral("SHA256 校验"), MenuIcons::sha256(), &FileBrowserWidget::onSha256);
     auto* compareAction = menuAction(QStringLiteral("粗校验比对"),
@@ -593,6 +600,41 @@ void FileBrowserWidget::onDetails()
                            .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
                      : QStringLiteral("—"));
     QMessageBox::information(this, QStringLiteral("详细信息"), text);
+}
+
+void FileBrowserWidget::onCopyFullPath()
+{
+    const QList<core::TransferEntry> selected = selectedTransferEntries();
+    if (selected.isEmpty())
+        return;
+    QStringList paths;
+    for (const core::TransferEntry& entry : selected)
+        paths << entry.sourcePath;
+    QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
+    emit statusMessage(paths.size() == 1
+                           ? QStringLiteral("已复制路径：%1").arg(paths.first())
+                           : QStringLiteral("已复制 %1 个路径").arg(paths.size()));
+}
+
+void FileBrowserWidget::onOpenInExplorer()
+{
+    if (m_mode != Mode::Local)
+        return;
+    QString target = m_currentPath;
+    const QModelIndexList rows = m_view->selectionModel()->selectedRows();
+    if (rows.size() == 1) {
+        const core::FileEntry entry = entryAtRow(rows.first().row());
+        if (entry.isDir)
+            target = fullPath(entry.name);
+    }
+    if (target.isEmpty())
+        target = QDir::homePath();
+
+    const QFileInfo info(target);
+    if (!info.isDir()
+        || !QDesktopServices::openUrl(QUrl::fromLocalFile(info.absoluteFilePath()))) {
+        emit statusMessage(QStringLiteral("无法打开目录：%1").arg(target));
+    }
 }
 
 void FileBrowserWidget::onUpload()

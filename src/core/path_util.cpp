@@ -22,7 +22,15 @@ QString parentPathPart(const QString& path)
     while (trimmed.endsWith('/') || trimmed.endsWith('\\'))
         trimmed.chop(1);
     const int slash = std::max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-    return slash < 0 ? QString() : trimmed.left(slash);
+    if (slash < 0)
+        return QString();
+    // A file directly under a root keeps that root's separator; "D:" alone is
+    // a drive-relative reference, not the directory "D:\" / "D:/".
+    if (slash == 2 && trimmed.at(1) == QLatin1Char(':'))
+        return trimmed.left(2) + QString(path.at(slash));
+    if (slash == 0)
+        return QString(trimmed.at(0));
+    return trimmed.left(slash);
 }
 
 QString joinPath(const QString& dir, const QString& name)

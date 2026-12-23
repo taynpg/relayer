@@ -6,6 +6,9 @@
 #include "protocol.h"
 #include "quick_check.h"
 
+#include <algorithm>
+
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QBrush>
 #include <QCheckBox>
@@ -40,6 +43,78 @@ using namespace relayer::core;
 using namespace relayer::client;
 
 namespace relayer::gui {
+
+namespace {
+
+// Per-item verdict table for a batch rough comparison, so the user can tell
+// exactly which entries matched and which ones did not.
+class RoughCompareResultDialog : public QDialog
+{
+public:
+    RoughCompareResultDialog(const QString& summary,
+                             const QList<RoughCompareResult>& results,
+                             QWidget* parent = nullptr)
+        : QDialog(parent)
+    {
+        setWindowTitle(QStringLiteral("粗校验比对结果"));
+        auto* layout = new QVBoxLayout(this);
+        layout->addWidget(new QLabel(summary, this));
+
+        auto* table = new QTableWidget(results.size(), 3, this);
+        table->setHorizontalHeaderLabels({ QStringLiteral("项目"),
+                                           QStringLiteral("结果"),
+                                           QStringLiteral("说明") });
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setAlternatingRowColors(true);
+        table->verticalHeader()->setVisible(false);
+        table->setShowGrid(true);
+        table->setGridStyle(Qt::SolidLine);
+        // Make the row/column separators clearly visible in both light and
+        // dark themes by following the palette's Mid role.
+        table->setStyleSheet(QStringLiteral(
+            "QTableView::item { border-right: 1px solid palette(mid); "
+            "border-bottom: 1px solid palette(mid); }"
+            "QHeaderView::section { border-right: 1px solid palette(mid); "
+            "border-bottom: 1px solid palette(mid); }"));
+        for (int row = 0; row < results.size(); ++row) {
+            const RoughCompareResult& r = results.at(row);
+            auto* label = new QTableWidgetItem(r.label.isEmpty() ? QStringLiteral("-") : r.label);
+            auto* status = new QTableWidgetItem(r.status);
+            auto* detail = new QTableWidgetItem(r.detail);
+            for (QTableWidgetItem* item : { label, status, detail })
+                item->setToolTip(r.detail);
+            QColor color;
+            if (r.status == QStringLiteral("一致"))
+                color = QColor(0x1B, 0x8A, 0x4B);
+            else if (r.status == QStringLiteral("不一致")
+                     || r.status == QStringLiteral("校验失败"))
+                color = QColor(0xC0, 0x39, 0x2B);
+            else
+                color = QColor(0xB7, 0x79, 0x1F);
+            status->setForeground(QBrush(color));
+            QFont bold = status->font();
+            bold.setBold(true);
+            status->setFont(bold);
+            table->setItem(row, 0, label);
+            table->setItem(row, 1, status);
+            table->setItem(row, 2, detail);
+            table->setRowHeight(row, 28);
+        }
+        table->setColumnWidth(0, 180);
+        table->setColumnWidth(1, 90);
+        table->horizontalHeader()->setStretchLastSection(true);
+        layout->addWidget(table, 1);
+
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::accept);
+        layout->addWidget(buttons);
+
+        resize(900, 260 + static_cast<int>(std::min<qsizetype>(results.size(), 12)) * 28);
+    }
+};
+
+} // namespace
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -251,6 +326,8 @@ void MainWindow::buildUi()
                     m_remoteBrowser->setPeerId(peerId);
                 m_remoteBrowser->navigateTo(path);
             });
+    connect(m_mappingWidget, &MappingWidget::roughCompareRequested, this,
+            &MainWindow::launchRoughCompareBatch);
 
     m_rootSplit->addWidget(topSplit);
     m_rootSplit->addWidget(bottomSplit);
@@ -267,12 +344,12 @@ void MainWindow::buildUi()
     connect(m_remoteBrowser, &FileBrowserWidget::downloadRequested,
             this, &MainWindow::onDownloadRequested);
     connect(m_localBrowser, &FileBrowserWidget::roughCompareRequested, this,
-            [this](const QString& path, quint64 size) {
-                startRoughCheck(path, size, true);
+            [this](const QString& path, quint64) {
+                startRoughCheck(path, true);
             });
     connect(m_remoteBrowser, &FileBrowserWidget::roughCompareRequested, this,
-            [this](const QString& path, quint64 size) {
-                startRoughCheck(path, size, false);
+            [this](const QString& path, quint64) {
+                startRoughCheck(path, false);
             });
 
     // Both browsers feed the same task panel; an empty peer id means local.
@@ -869,8 +946,7 @@ void MainWindow::onConflictPrompt(const QUuid& id, const QString& relativePath,
     m_service.resolveConflict(id, decision);
 }
 
-void MainWindow::startRoughCheck(const QString& selectedPath, quint64 selectedSize,
-                                 bool fromLocalBrowser)
+void MainWindow::startRoughCheck(const QString& selectedPath, bool fromLocalBrowser)
 {
     const QString remotePeerId = m_remoteBrowser->peerId();
     if (remotePeerId.isEmpty()) {
@@ -914,21 +990,47 @@ void MainWindow::startRoughCheck(const QString& selectedPath, quint64 selectedSi
                     ? dir + name
                     : dir + QStringLiteral("/") + name;
 
-    // The initiator decides the check mode from the selected file's size and
-    // sends the mode itself (not the threshold) to the peer, so both sides
-    // hash the same way even if the two files are on different size boundaries.
-    const core::FingerprintMode mode =
-            fingerprintModeForSize(selectedSize, m_service.fingerprintThreshold());
+    RoughCompareItem item;
+    item.label = core::fileNamePart(fromLocalBrowser ? selectedPath : counterpartPath);
+    item.localPath = fromLocalBrowser ? selectedPath : counterpartPath;
+    item.peerPath = fromLocalBrowser ? counterpartPath : selectedPath;
+    item.peerId = remotePeerId;
+    launchRoughCompareBatch({ item }, {});
+}
 
-    RoughCompare compare;
-    if (fromLocalBrowser) {
-        compare.localPath = selectedPath;
-        compare.peerPath = counterpartPath;
-    } else {
-        compare.localPath = counterpartPath;
-        compare.peerPath = selectedPath;
+void MainWindow::launchRoughCompareBatch(const QList<RoughCompareItem>& items,
+                                         const QList<RoughCompareSkip>& skipped)
+{
+    const QUuid batchId = QUuid::createUuid();
+    RoughCompareBatch batch;
+    batch.total = items.size();
+    for (const RoughCompareSkip& s : skipped)
+        batch.results.append({ s.label, QStringLiteral("已跳过"), s.reason });
+    m_roughCompareBatches.insert(batchId, batch);
+
+    if (items.isEmpty()) {
+        showRoughCheckResult(batchId);
+        m_roughCompareBatches.remove(batchId);
+        return;
     }
-    compare.peerId = remotePeerId;
+    for (const RoughCompareItem& item : items) {
+        const core::FingerprintMode mode = fingerprintModeForSize(
+            QFileInfo(item.localPath).size(), m_service.fingerprintThreshold());
+        launchRoughCompare(item.localPath, item.peerPath, item.peerId, mode,
+                           item.label, batchId);
+    }
+}
+
+void MainWindow::launchRoughCompare(const QString& localPath, const QString& peerPath,
+                                    const QString& peerId, core::FingerprintMode mode,
+                                    const QString& label, const QUuid& batchId)
+{
+    RoughCompare compare;
+    compare.batchId = batchId;
+    compare.label = label.isEmpty() ? core::fileNamePart(localPath) : label;
+    compare.localPath = localPath;
+    compare.peerPath = peerPath;
+    compare.peerId = peerId;
     compare.mode = mode;
 
     // A synchronous send failure emits taskUpdated inside requestQuickCheck(),
@@ -936,7 +1038,7 @@ void MainWindow::startRoughCheck(const QString& selectedPath, quint64 selectedSi
     // the result slot runs.
     const QUuid compareId = QUuid::createUuid();
     compare.localTask = m_taskService.requestQuickCheck(compare.localPath, mode);
-    compare.peerTask = m_taskService.requestQuickCheck(compare.peerPath, mode, remotePeerId);
+    compare.peerTask = m_taskService.requestQuickCheck(compare.peerPath, mode, peerId);
     m_roughCompares.insert(compareId, compare);
     m_roughCompareTasks.insert(compare.localTask, compareId);
     m_roughCompareTasks.insert(compare.peerTask, compareId);
@@ -947,12 +1049,11 @@ void MainWindow::startRoughCheck(const QString& selectedPath, quint64 selectedSi
             m_roughCompares[compareId].peerError = QStringLiteral("对方检验任务未创建");
         m_roughCompares[compareId].localDone = true;
         m_roughCompares[compareId].peerDone = true;
-        showRoughCheckResult(compareId);
-        m_roughCompares.remove(compareId);
+        finishRoughCompare(compareId);
         return;
     }
-    appendLog(QStringLiteral("粗校验比对已发起：%1 ↔ %2（%3）")
-                  .arg(compare.localPath, compare.peerPath,
+    appendLog(QStringLiteral("粗校验比对已发起：%1（%2 ↔ %3，%4）")
+                  .arg(compare.label, compare.localPath, compare.peerPath,
                        mode == core::FingerprintMode::FullHash
                            ? QStringLiteral("全文件 SHA256")
                            : QStringLiteral("10 点采样")));
@@ -998,53 +1099,92 @@ void MainWindow::onRoughCheckTaskFinished(const QUuid& id, bool ok,
         }
     }
 
-    if (compare.localDone && compare.peerDone) {
-        showRoughCheckResult(compareId);
-        m_roughCompareTasks.remove(compare.localTask);
-        m_roughCompareTasks.remove(compare.peerTask);
-        m_roughCompares.remove(compareId);
-    }
+    if (compare.localDone && compare.peerDone)
+        finishRoughCompare(compareId);
 }
 
-void MainWindow::showRoughCheckResult(const QUuid& compareId)
+void MainWindow::finishRoughCompare(const QUuid& compareId)
 {
     const RoughCompare compare = m_roughCompares.value(compareId);
+    m_roughCompareTasks.remove(compare.localTask);
+    m_roughCompareTasks.remove(compare.peerTask);
+    m_roughCompares.remove(compareId);
+
+    auto batchIt = m_roughCompareBatches.find(compare.batchId);
+    if (batchIt == m_roughCompareBatches.end())
+        return;
+    RoughCompareBatch& batch = *batchIt;
+
     const bool failed = !compare.localError.isEmpty() || !compare.peerError.isEmpty();
     // The fingerprint digest already includes the real file size. Comparing
     // sizes again is redundant and caused false "不一致" for identical files.
     const bool same = !failed
             && fingerprintsMatch(compare.localFingerprint, compare.peerFingerprint);
     const QString modeText = compare.mode == core::FingerprintMode::FullHash
-            ? QStringLiteral("全文件 SHA256 精检")
-            : QStringLiteral("10 点分布式采样（每点 4 KiB）");
+            ? QStringLiteral("全文件 SHA256")
+            : QStringLiteral("10 点采样");
+    const QString localShort = compare.localFingerprint.left(12);
+    const QString peerShort = compare.peerFingerprint.left(12);
 
-    // The comparison dialog deliberately shows only the verdict. Paths,
-    // fingerprints and failure reasons stay in the log for troubleshooting.
-    QMessageBox box(same ? QMessageBox::Information : QMessageBox::Warning,
-                    QStringLiteral("粗校验比对结果"),
-                    same ? QStringLiteral("一致") : QStringLiteral("不一致"),
-                    QMessageBox::Ok, this);
-    // QMessageBox forces SetFixedSize on show(), which discards a minimumWidth
-    // set on the dialog itself (it collapses to the two-character verdict).
-    // Widen the text label instead — that feeds the layout's fixed size, giving
-    // the title bar enough room to show the full caption.
-    const QString verdict = same ? QStringLiteral("一致") : QStringLiteral("不一致");
-    for (QLabel* label : box.findChildren<QLabel*>()) {
-        if (label->text() == verdict) {
-            label->setMinimumWidth(400);
-            break;
-        }
+    RoughCompareResult row;
+    row.label = compare.label;
+    if (failed) {
+        row.status = QStringLiteral("校验失败");
+        QStringList reasons;
+        if (!compare.localError.isEmpty())
+            reasons << QStringLiteral("本机：%1").arg(compare.localError);
+        if (!compare.peerError.isEmpty())
+            reasons << QStringLiteral("对方：%1").arg(compare.peerError);
+        row.detail = QStringLiteral("本地 %1 ↔ 远端 %2；%3")
+                         .arg(compare.localPath, compare.peerPath,
+                              reasons.join(QStringLiteral("；")));
+    } else if (same) {
+        row.status = QStringLiteral("一致");
+        row.detail = QStringLiteral("本地 %1 ↔ 远端 %2（%3，指纹 %4，%5 字节）")
+                         .arg(compare.localPath, compare.peerPath, modeText,
+                              localShort, QString::number(compare.localSize));
+    } else {
+        row.status = QStringLiteral("不一致");
+        row.detail = QStringLiteral("本地 %1（%2，%3 字节）↔ 远端 %4（%5，%6 字节）；指纹不同")
+                         .arg(compare.localPath, localShort,
+                              QString::number(compare.localSize),
+                              compare.peerPath, peerShort,
+                              QString::number(compare.peerSize));
     }
-    box.exec();
+    batch.results.append(row);
+    ++batch.finished;
+    appendLog(QStringLiteral("粗校验比对完成：%1 | %2 | %3")
+                  .arg(row.status, row.label, row.detail));
 
-    QString log = QStringLiteral("粗校验比对完成：%1（%2 ↔ %3，%4）")
-            .arg(same ? QStringLiteral("一致") : QStringLiteral("不一致"))
-            .arg(compare.localPath, compare.peerPath, modeText);
-    if (!compare.localError.isEmpty())
-        log += QStringLiteral("；本机失败：%1").arg(compare.localError);
-    if (!compare.peerError.isEmpty())
-        log += QStringLiteral("；对方失败：%1").arg(compare.peerError);
-    appendLog(log);
+    if (batch.finished >= batch.total) {
+        showRoughCheckResult(compare.batchId);
+        m_roughCompareBatches.remove(compare.batchId);
+    }
+}
+
+void MainWindow::showRoughCheckResult(const QUuid& batchId)
+{
+    const RoughCompareBatch batch = m_roughCompareBatches.value(batchId);
+    int same = 0;
+    int diff = 0;
+    int failed = 0;
+    int skipped = 0;
+    for (const RoughCompareResult& row : batch.results) {
+        if (row.status == QStringLiteral("一致"))
+            ++same;
+        else if (row.status == QStringLiteral("不一致"))
+            ++diff;
+        else if (row.status == QStringLiteral("校验失败"))
+            ++failed;
+        else
+            ++skipped;
+    }
+    const QString summary = QStringLiteral("共 %1 项：一致 %2，不一致 %3，校验失败 %4，跳过 %5")
+                                .arg(batch.total)
+                                .arg(same).arg(diff).arg(failed).arg(skipped);
+    appendLog(QStringLiteral("粗校验比对汇总：%1").arg(summary));
+    RoughCompareResultDialog dialog(summary, batch.results, this);
+    dialog.exec();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)

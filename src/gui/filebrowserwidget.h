@@ -94,6 +94,8 @@ private slots:
     void onRename();
     void onDelete();
     void onDetails();
+    void onCopyFullPath();
+    void onOpenInExplorer();
     void onUpload();
     void onDownload();
     void onSha256();

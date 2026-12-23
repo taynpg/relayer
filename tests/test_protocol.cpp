@@ -483,6 +483,13 @@ void TestProtocol::mappingPathsResolveName()
              QStringLiteral("report.txt"));
     QCOMPARE(parentPathPart(QStringLiteral("D:/data/report.txt")),
              QStringLiteral("D:/data"));
+    // Files directly under a root keep the root separator.
+    QCOMPARE(parentPathPart(QStringLiteral("D:/xx.txt")),
+             QStringLiteral("D:/"));
+    QCOMPARE(parentPathPart(QStringLiteral("D:\\xx.txt")),
+             QStringLiteral("D:\\"));
+    QCOMPARE(parentPathPart(QStringLiteral("/xx.txt")),
+             QStringLiteral("/"));
     QCOMPARE(joinPath(QStringLiteral("D:/data/"), QStringLiteral("report.txt")),
              QStringLiteral("D:/data/report.txt"));
 

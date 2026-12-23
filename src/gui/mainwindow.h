@@ -34,6 +34,13 @@ using core::PeerInfo;
 using core::TransferEntry;
 using core::TransferOffer;
 
+// One row in the rough-compare result dialog.
+struct RoughCompareResult {
+    QString label;
+    QString status; // 一致 / 不一致 / 校验失败 / 已跳过
+    QString detail;
+};
+
 // Connection panel + log/tabs on top; exactly two instances of the same
 // FileBrowserWidget class at the bottom (Local and Remote).
 class MainWindow : public QMainWindow
@@ -80,8 +87,10 @@ private slots:
 
 private:
     struct RoughCompare {
+        QUuid batchId;
         QUuid localTask;
         QUuid peerTask;
+        QString label;
         QString localPath;
         QString peerPath;
         QString peerId; // empty when the counterpart is this machine
@@ -96,14 +105,25 @@ private:
         bool peerDone = false;
     };
 
+    struct RoughCompareBatch {
+        int total = 0;
+        int finished = 0;
+        QList<RoughCompareResult> results;
+    };
+
     void buildUi();
     void loadSettings();
     void restoreWindowGeometry();
     void saveConnection();
     void appendLog(const QString& message);
-    void startRoughCheck(const QString& selectedPath, quint64 selectedSize,
-                         bool fromLocalBrowser);
-    void showRoughCheckResult(const QUuid& compareId);
+    void startRoughCheck(const QString& selectedPath, bool fromLocalBrowser);
+    void launchRoughCompareBatch(const QList<RoughCompareItem>& items,
+                                 const QList<RoughCompareSkip>& skipped);
+    void launchRoughCompare(const QString& localPath, const QString& peerPath,
+                            const QString& peerId, core::FingerprintMode mode,
+                            const QString& label = {}, const QUuid& batchId = {});
+    void finishRoughCompare(const QUuid& compareId);
+    void showRoughCheckResult(const QUuid& batchId);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -122,6 +142,7 @@ protected:
     QHash<QUuid, CheckWaitDialog*> m_checkDialogs;
     QHash<QUuid, RoughCompare> m_roughCompares;
     QHash<QUuid, QUuid> m_roughCompareTasks; // task id -> compare id
+    QHash<QUuid, RoughCompareBatch> m_roughCompareBatches; // batch id -> batch
 
     QComboBox* m_serverCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;
