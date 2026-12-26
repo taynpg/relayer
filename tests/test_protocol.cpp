@@ -37,6 +37,7 @@ private slots:
     void taskMessagesRoundTrip();
     void generatedClientIdIsValid();
     void mappingPathsResolveName();
+    void transferRelativePathSafety();
     void commonParentDirGroupsDestinations();
     void quickFingerprintBasics();
     void quickFingerprintSamplesWholeFile();
@@ -538,6 +539,23 @@ void TestProtocol::mappingPathsResolveName()
              QStringLiteral("/srv/my.dir"));
     QCOMPARE(pathDirectory(QStringLiteral("/srv/my.dir"), QStringLiteral("my.dir")),
              QStringLiteral("/srv"));
+}
+
+void TestProtocol::transferRelativePathSafety()
+{
+    // Consecutive dots inside a name are legal; only "." / ".." segments are
+    // path traversal. A substring check used to reject "A.K.D..flac".
+    QVERIFY(isSafeTransferRelativePath(QStringLiteral("A.K.D..flac")));
+    QVERIFY(isSafeTransferRelativePath(QStringLiteral("dir/A.K.D..flac")));
+    QVERIFY(isSafeTransferRelativePath(QStringLiteral("dir..name/file.")));
+    QVERIFY(isSafeTransferRelativePath(QStringLiteral(".hidden")));
+
+    QVERIFY(!isSafeTransferRelativePath(QStringLiteral("")));
+    QVERIFY(!isSafeTransferRelativePath(QStringLiteral("../evil")));
+    QVERIFY(!isSafeTransferRelativePath(QStringLiteral("dir/../evil")));
+    QVERIFY(!isSafeTransferRelativePath(QStringLiteral("dir\\..\\evil")));
+    QVERIFY(!isSafeTransferRelativePath(QStringLiteral("dir/./evil")));
+    QVERIFY(!isSafeTransferRelativePath(QStringLiteral("/abs/file")));
 }
 
 void TestProtocol::commonParentDirGroupsDestinations()

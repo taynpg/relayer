@@ -125,6 +125,7 @@ private slots:
     void reconnectStopsAfterMaxAttempts();
     void connectWatchdogAdvancesRetryWhenHandshakeStalls();
     void transferPreservesUnixPermissions();
+    void pullDirectoryTransfersContents();
     void layerPackAndExtractViaTaskService();
     void layerMultiSourceAndCustomNameViaTaskService();
     void serverRestartReconnectsAutomatically();
@@ -2073,6 +2074,66 @@ void TestIntegration::connectWatchdogAdvancesRetryWhenHandshakeStalls()
             sawTimeout = true;
     }
     QVERIFY(sawTimeout);
+}
+
+void TestIntegration::pullDirectoryTransfersContents()
+{
+    RelayServer server;
+    QString error;
+    QVERIFY2(server.start(QHostAddress::LocalHost, 0, &error), qPrintable(error));
+
+    RelayClient a;
+    RelayClient b;
+    QSignalSpy connectedA(&a, &RelayClient::connected);
+    QSignalSpy connectedB(&b, &RelayClient::connected);
+    a.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("A"), {});
+    b.connectToServer(QStringLiteral("127.0.0.1"), server.serverPort(), QStringLiteral("B"), {});
+    QVERIFY(waitFor(connectedA));
+    QVERIFY(waitFor(connectedB));
+
+    FileService fsA(&a);
+    FileService fsB(&b);
+    QObject::connect(&a, &RelayClient::envelopeReceived, &fsA, &FileService::onEnvelopeReceived);
+    QObject::connect(&b, &RelayClient::envelopeReceived, &fsB, &FileService::onEnvelopeReceived);
+
+    QTemporaryDir sourceB;
+    QTemporaryDir targetA;
+    QVERIFY(sourceB.isValid() && targetA.isValid());
+    const QString album = sourceB.path() + QStringLiteral("/album");
+    QVERIFY(QDir().mkpath(album + QStringLiteral("/sub")));
+    const auto writeText = [](const QString& path, const QByteArray& data) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
+    };
+    // "A.K.D..flac" contains ".." inside a single file name: legal, and used to
+    // be rejected by the receiver's substring check.
+    QVERIFY(writeText(album + QStringLiteral("/A.K.D..flac"), "audio-bytes"));
+    QVERIFY(writeText(album + QStringLiteral("/sub/track.txt"), "note-bytes"));
+
+    QSignalSpy created(&fsA, &FileService::transferCreated);
+    QSignalSpy finishedA(&fsA, &FileService::transferFinished);
+    QSignalSpy finishedB(&fsB, &FileService::transferFinished);
+    fsA.pullFiles(QStringLiteral("B"),
+                  { { album, QStringLiteral("album"), true, 0, {}, {}, 0 } },
+                  targetA.path(), ConflictPolicy::Overwrite);
+    // Pulling a directory expands it via ListDir before the offer is sent.
+    QVERIFY(waitFor(created));
+    QVERIFY(waitFor(finishedA));
+    QVERIFY(waitFor(finishedB));
+    QVERIFY2(finishedA.at(0).at(1).toBool(), qPrintable(finishedA.at(0).at(2).toString()));
+    QVERIFY2(finishedB.at(0).at(1).toBool(), qPrintable(finishedB.at(0).at(2).toString()));
+
+    const auto readText = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    QCOMPARE(readText(targetA.path() + QStringLiteral("/album/A.K.D..flac")),
+             QByteArray("audio-bytes"));
+    QCOMPARE(readText(targetA.path() + QStringLiteral("/album/sub/track.txt")),
+             QByteArray("note-bytes"));
+
+    a.disconnectFromServer();
+    b.disconnectFromServer();
 }
 
 void TestIntegration::transferPreservesUnixPermissions()

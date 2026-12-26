@@ -10,6 +10,10 @@ QString parentPathPart(const QString& path);
 // ("C:/", "D:\\") and UNC share roots ("//server/share").
 bool isRootPath(const QString& path);
 QString joinPath(const QString& dir, const QString& name);
+// True when a transfer's relative path stays inside its target directory:
+// no "." or ".." path segments. Consecutive dots inside a file name
+// ("A.K.D..flac") are legal, so this must not be a substring check.
+bool isSafeTransferRelativePath(const QString& relativePath);
 
 // Home directory plus every drive on this machine (on Windows QDir::drives()
 // includes mapped network drives), normalised to '/' and deduplicated. Used for

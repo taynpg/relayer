@@ -134,6 +134,115 @@ bool isTransferMessage(PeerMessageType type)
         return false;
     }
 }
+
+// Expand remote directories selected for a pull before starting the transfer.
+// The file browser only lists one level, so a folder selection carries a single
+// isDir entry; without expansion the peer would skip it and only the empty
+// directory would be created on the initiator. Walks run one ListDir at a time
+// so concurrent responses cannot be confused with each other.
+class RemotePullExpander : public QObject
+{
+    Q_OBJECT
+
+public:
+    RemotePullExpander(FileService* service, QString peerId,
+                       const QList<TransferEntry>& entries, QObject* parent)
+        : QObject(parent), m_service(service), m_peerId(std::move(peerId))
+    {
+        for (const TransferEntry& entry : entries) {
+            if (!entry.isDir) {
+                m_entries.append(entry);
+                continue;
+            }
+            // Keep the directory itself so empty folders and directory modes
+            // are still reproduced on the receiver.
+            m_entries.append(entry);
+            QString relative = entry.relativePath;
+            relative.replace(QLatin1Char('\\'), QLatin1Char('/'));
+            while (relative.startsWith(QLatin1Char('/')))
+                relative.remove(0, 1);
+            m_queue.append({ entry.sourcePath, relative });
+        }
+        connect(service, &FileService::remoteListed, this,
+                &RemotePullExpander::onListed);
+        m_timer.setSingleShot(true);
+        connect(&m_timer, &QTimer::timeout, this, [this]() {
+            m_waiting = false;
+            emit finished({}, QStringLiteral("展开远端目录超时"));
+            deleteLater();
+        });
+    }
+
+    void start() { next(); }
+
+signals:
+    void finished(const QList<TransferEntry>& entries, const QString& error);
+
+private:
+    struct Pending {
+        QString path;
+        QString prefix;
+    };
+
+    void next()
+    {
+        m_timer.stop();
+        m_waiting = false;
+        if (m_queue.isEmpty()) {
+            emit finished(m_entries, {});
+            deleteLater();
+            return;
+        }
+        const Pending pending = m_queue.takeFirst();
+        m_currentPath = pending.path;
+        m_currentPrefix = pending.prefix;
+        m_waiting = true;
+        m_timer.start(kExpandTimeoutMs);
+        m_service->listRemote(m_peerId, pending.path);
+    }
+
+    void onListed(const QString& peerId, const QString& path, bool ok,
+                  const QString& error, const QList<FileEntry>& listed,
+                  const QString& resolvedPath)
+    {
+        Q_UNUSED(resolvedPath)
+        if (!m_waiting || peerId != m_peerId || path != m_currentPath)
+            return;
+        m_waiting = false;
+        m_timer.stop();
+        if (!ok) {
+            emit finished({}, error);
+            deleteLater();
+            return;
+        }
+        for (const FileEntry& entry : listed) {
+            const QString childPath = joinPath(m_currentPath, entry.name);
+            const QString relative = m_currentPrefix.isEmpty()
+                    ? entry.name
+                    : m_currentPrefix + QStringLiteral("/") + entry.name;
+            TransferEntry child;
+            child.sourcePath = childPath;
+            child.relativePath = relative;
+            child.isDir = entry.isDir;
+            child.size = entry.isDir ? 0 : entry.size;
+            child.permissions = entry.permissions;
+            m_entries.append(child);
+            if (entry.isDir)
+                m_queue.append({ childPath, relative });
+        }
+        next();
+    }
+
+    static constexpr int kExpandTimeoutMs = 30000;
+    FileService* m_service;
+    QString m_peerId;
+    QString m_currentPath;
+    QString m_currentPrefix;
+    QList<Pending> m_queue;
+    QList<TransferEntry> m_entries;
+    QTimer m_timer;
+    bool m_waiting = false;
+};
 } // namespace
 
 FileService::FileService(RelayClient* client, QObject* parent)
@@ -632,9 +741,10 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
     if (entries.isEmpty())
         return {};
 
+    const bool selfPull = isSelfTransfer(peerId);
     // Self-pull entries name local files on this machine; reject the batch if
     // the destination resolves back onto a source (or inside a source dir).
-    if (isSelfTransfer(peerId)) {
+    if (selfPull) {
         const QString conflict = selfTransferConflict(targetDir, entries);
         if (!conflict.isEmpty()) {
             emit log(conflict);
@@ -643,62 +753,115 @@ QUuid FileService::pullFiles(const QString& peerId, const QList<TransferEntry>& 
         }
     }
 
-    TransferOffer offer;
-    offer.id = QUuid::createUuid();
-    offer.role = TransferRole::Pull;
-    offer.targetDir = targetDir;
-    offer.conflict = policy;
-    offer.entries = entries;
-    // For a self-pull the entries name local files. Hash them in frames so the
-    // receiving half can run the same rough check without freezing the GUI.
-    const bool selfPull = isSelfTransfer(peerId);
-    if (selfPull) {
-        for (TransferEntry& entry : offer.entries)
-            stampFingerprintMode(entry, m_fingerprintThreshold);
-    }
+    const auto startPull = [this, peerId, targetDir, policy, selfPull](
+                                   const QList<TransferEntry>& resolved) -> QUuid {
+        if (resolved.isEmpty()) {
+            emit log(QStringLiteral("没有可下载的文件"));
+            return {};
+        }
+        TransferOffer offer;
+        offer.id = QUuid::createUuid();
+        offer.role = TransferRole::Pull;
+        offer.targetDir = targetDir;
+        offer.conflict = policy;
+        offer.entries = resolved;
+        // For a self-pull the entries name local files. Hash them in frames so
+        // the receiving half can run the same rough check without freezing the GUI.
+        if (selfPull) {
+            for (TransferEntry& entry : offer.entries)
+                stampFingerprintMode(entry, m_fingerprintThreshold);
+        }
 
-    TransferState state;
-    state.id = offer.id;
-    state.peerId = peerId;
-    state.targetDir = targetDir;
-    state.entries = offer.entries;
-    state.weAreSender = false;
-    state.outgoing = true;
-    state.role = TransferRole::Pull;
-    state.awaitingAccept = true;
-    state.conflict = policy;
-    state.totalBytes = totalSizeOf(offer.entries);
-    state.timer.start();
-    m_transfers.insert(offer.id, state);
+        TransferState state;
+        state.id = offer.id;
+        state.peerId = peerId;
+        state.targetDir = targetDir;
+        state.entries = offer.entries;
+        state.weAreSender = false;
+        state.outgoing = true;
+        state.role = TransferRole::Pull;
+        state.awaitingAccept = true;
+        state.conflict = policy;
+        state.totalBytes = totalSizeOf(offer.entries);
+        state.timer.start();
+        m_transfers.insert(offer.id, state);
 
-    emit transferCreated(offer.id, offer, true);
-    announceFiles(state);
-    // The pull initiator is the receiver: precheck local targets first, then
-    // send the offer with decisions. Nothing is requested until then. For a
-    // self-pull, hash the source files first so incoming fingerprints match.
-    const QUuid pullId = offer.id;
-    auto runPullPrecheck = [this, pullId](bool completed) {
-        if (!completed)
-            return;
-        auto cur = m_transfers.find(pullId);
-        if (cur == m_transfers.end() || cur->cancelled)
-            return;
-        beginPrecheck(pullId, true); // wait dialog already open from source hashing
+        emit transferCreated(offer.id, offer, true);
+        announceFiles(state);
+        // The pull initiator is the receiver: precheck local targets first, then
+        // send the offer with decisions. Nothing is requested until then. For a
+        // self-pull, hash the source files first so incoming fingerprints match.
+        const QUuid pullId = offer.id;
+        auto runPullPrecheck = [this, pullId](bool completed) {
+            if (!completed)
+                return;
+            auto cur = m_transfers.find(pullId);
+            if (cur == m_transfers.end() || cur->cancelled)
+                return;
+            beginPrecheck(pullId, true); // wait dialog already open from source hashing
+        };
+        if (selfPull) {
+            startCheck(pullId, state.entries.size(), QStringLiteral("正在校验本地文件…"),
+                       [this, pullId](int index) {
+                           auto cur = m_transfers.find(pullId);
+                           if (cur == m_transfers.end())
+                               return false;
+                           fillFingerprint(cur->entries[index]);
+                           return true;
+                       },
+                       runPullPrecheck);
+        } else {
+            beginPrecheck(pullId);
+        }
+        return offer.id;
     };
-    if (selfPull) {
-        startCheck(pullId, state.entries.size(), QStringLiteral("正在校验本地文件…"),
-                   [this, pullId](int index) {
-                       auto cur = m_transfers.find(pullId);
-                       if (cur == m_transfers.end())
-                           return false;
-                       fillFingerprint(cur->entries[index]);
-                       return true;
-                   },
-                   runPullPrecheck);
-    } else {
-        beginPrecheck(pullId);
+
+    bool hasDir = false;
+    for (const TransferEntry& entry : entries) {
+        if (entry.isDir) {
+            hasDir = true;
+            break;
+        }
     }
-    return offer.id;
+    if (!hasDir)
+        return startPull(entries);
+
+    if (selfPull) {
+        // Expand local directories under the same relative prefix as the entry.
+        QList<TransferEntry> resolved;
+        for (const TransferEntry& entry : entries) {
+            if (!entry.isDir) {
+                resolved.append(entry);
+                continue;
+            }
+            const QList<TransferEntry> expanded = expandLocalPaths({ entry.sourcePath });
+            for (TransferEntry child : expanded) {
+                if (child.relativePath != entry.relativePath)
+                    child.relativePath = entry.relativePath + QStringLiteral("/")
+                            + child.relativePath;
+                resolved.append(child);
+            }
+        }
+        return startPull(resolved);
+    }
+
+    // A remote directory must be expanded through ListDir before the offer is
+    // built, so the sender knows every file to stream and the receiver's
+    // precheck/conflict dialog sees one row per file.
+    emit log(QStringLiteral("正在展开远端目录，准备下载…"));
+    auto* expander = new RemotePullExpander(this, peerId, entries, this);
+    connect(expander, &RemotePullExpander::finished, this,
+            [this, startPull](const QList<TransferEntry>& resolved, const QString& error) {
+                if (!error.isEmpty()) {
+                    const QString message = QStringLiteral("展开远端目录失败：%1").arg(error);
+                    emit log(message);
+                    emit transferRejected(message);
+                    return;
+                }
+                startPull(resolved);
+            });
+    expander->start();
+    return {};
 }
 
 bool FileService::isSelfTransfer(const QString& peerId) const
@@ -1451,7 +1614,7 @@ bool FileService::prepareOutputFile(TransferState& state, const QString& relativ
     relative.replace('\\', '/');
     while (relative.startsWith('/'))
         relative.remove(0, 1);
-    if (relative.isEmpty() || relative.contains(QStringLiteral(".."))) {
+    if (!isSafeTransferRelativePath(relative)) {
         emit log(QStringLiteral("拒绝非法相对路径：%1").arg(relativePath));
         return false;
     }
@@ -1848,3 +2011,5 @@ void FileService::finishTransfer(const QUuid& id, bool ok, const QString& error)
 }
 
 } // namespace relayer::client
+
+#include "file_service.moc"

@@ -64,6 +64,21 @@ QString joinPath(const QString& dir, const QString& name)
     return dir + separator + name;
 }
 
+bool isSafeTransferRelativePath(const QString& relativePath)
+{
+    if (relativePath.isEmpty())
+        return false;
+    QString normalized = relativePath;
+    normalized.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    if (normalized.startsWith(QLatin1Char('/')))
+        return false;
+    for (const QString& part : normalized.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+        if (part == QStringLiteral("..") || part == QStringLiteral("."))
+            return false;
+    }
+    return true;
+}
+
 QStringList localPathRoots()
 {
     QStringList roots;
